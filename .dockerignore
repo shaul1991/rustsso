@@ -1,0 +1,24 @@
+# Everything is excluded; the build context is exactly what the Dockerfile copies.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!migrations/
+!policies/
+
+# Never part of a build context, wherever they are.
+**/.git
+**/target
+**/.env*
+**/*.pem
+**/*.key
+**/*.pk8
+**/*.p12
+**/*.pfx
+**/secrets
+**/.DS_Store
+**/*.dump
+**/*.enc
+**/backups
+**/nhi-keys.json
+**/resource-servers.json

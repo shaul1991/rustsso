@@ -1,0 +1,6 @@
+import { redirect } from "next/navigation";
+import { HOME } from "@/lib/api";
+
+export default function Page() {
+  redirect(HOME);
+}

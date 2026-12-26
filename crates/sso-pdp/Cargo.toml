@@ -1,0 +1,32 @@
+[package]
+name = "sso-pdp"
+description = "Authorization decision point (RBAC/ABAC/ReBAC, delegated admin)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# HMAC-SHA256 for the subject digests on the invalidation channel.
+aws-lc-rs.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+sso-domain = { path = "../sso-domain" }
+sso-storage = { path = "../sso-storage" }
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tower = { workspace = true, features = ["util"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[lints]
+workspace = true

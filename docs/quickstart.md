@@ -1,0 +1,187 @@
+# Quickstart: 로컬 Docker로 첫 NHI 토큰까지
+
+이 문서의 명령은 커밋 `97f768e`에서 빌드한 이미지로 2026-12-27에 macOS(arm64) Docker에서 끝까지 실행해 확인했다. 운영 배포는 [`deploy/README.md`](../deploy/README.md)를 따른다. 여기서는 그 compose 파일에 로컬용 덮어쓰기([`quickstart.compose.yml`](quickstart.compose.yml))를 얹는다.
+
+로컬 구성이 운영과 다른 점은 세 가지다. API를 `http://localhost:8080`으로 열고, TLS가 없으며, admin API를 루프백 개발 모드로 켠다. 셋 다 운영에서 쓰면 안 된다.
+
+필요한 것: Docker(compose 포함), OpenSSL 3 이상, Python 3과 `cryptography`(토큰 요청 스크립트용). 명령은 저장소 루트에서 실행한다.
+
+## 1. 이미지와 환경 파일
+
+```sh
+docker build -t rustsso:selfhost .
+docker network create rustsso_quickstart_edge   # compose가 외부 네트워크로 참조한다
+
+cp deploy/.env.auth.example deploy/.env.quickstart && chmod 600 deploy/.env.quickstart
+```
+
+Quickstart는 운영 배포와 이름이 겹치지 않는다. 환경 파일은 `deploy/.env.quickstart`(Git이 무시한다)이고, 덮어쓰기 파일이 compose 프로젝트를 `rustsso-quickstart`, DB 볼륨을 `rustsso_quickstart_pg_data`, 내부 네트워크를 `rustsso_quickstart_internal`로 바꾼다. 같은 호스트에 `deploy/README.md`대로 띄운 스택(`rustsso-auth`, `rustsso_pg_data`, `deploy/.env.auth`)이 있어도 아래의 `down -v`가 그 볼륨을 지우지 않는다.
+
+`deploy/.env.quickstart`에서 `CADDY_DOCKER_NETWORK=rustsso_quickstart_edge`로 바꾸고, 비밀번호 3개(`RUSTSSO_PG_SUPERUSER_PASSWORD`, `RUSTSSO_APP_DB_PASSWORD`, `RUSTSSO_REALM_ADMIN_DB_PASSWORD`)를 각각 `openssl rand -hex 32`로 채우고, 아래 두 줄을 더한다.
+
+```sh
+RUSTSSO_STATE_DIR=/absolute/path/to/rustsso-quickstart     # 원하는 빈 디렉터리의 절대 경로
+RUSTSSO_ADMIN_COOKIE_SECRET=<openssl rand -base64 48 의 출력>
+```
+
+이후 명령에서 쓰는 줄임과 변수다.
+
+```sh
+dc() { docker compose --env-file deploy/.env.quickstart \
+    -f deploy/docker-compose.auth.yml -f docs/quickstart.compose.yml "$@"; }
+S=/absolute/path/to/rustsso-quickstart     # RUSTSSO_STATE_DIR과 같은 값
+
+dc config --format json | grep -E '"name": "rustsso'    # 모두 rustsso-quickstart / rustsso_quickstart_* 여야 한다
+```
+
+이름에 `rustsso-auth`나 `rustsso_pg_data`가 보이면 `-f docs/quickstart.compose.yml`이 빠진 것이다. 멈추고 `dc` 정의를 고친다.
+
+## 2. 설정과 키
+
+`serve`는 설정 번들이 가드레일을 통과하고, 번들이 선언한 realm마다 키가 있어야 기동한다. 예제 번들(`examples/config`)은 realm 두 개를 선언한다: 운영자용 `admin`(`workforce_admin`)과 서비스용 `ecosystem`.
+
+```sh
+install -d -m 0755 $S $S/config && cp -R examples/config/. $S/config/
+install -d -m 0700 $S/secrets $S/secrets/realms $S/registry
+for realm in admin ecosystem; do
+    install -d -m 0700 $S/secrets/realms/$realm
+    openssl genpkey -algorithm ed25519 -outform DER -out $S/secrets/realms/$realm/signing.pk8
+    openssl rand -out $S/secrets/realms/$realm/mac.key 32
+done
+openssl rand -out $S/secrets/re-enrollment.key 32
+openssl rand -out $S/secrets/subject-digest.key 32
+
+docker run --rm -v $S/config:/c:ro rustsso:selfhost check /c
+# check passed: 7 resources, config_sha256 ...
+```
+
+`check`가 `OPA-08`로 실패하면 `nhi/agent-triage.yaml`의 `expires_at`이 지났거나 365일보다 멀다. 오늘부터 1년 이내 날짜로 고친다.
+
+## 3. 첫 머신 신원과 자원 서버 등록
+
+에이전트의 Ed25519 키를 만든다. 서버에는 공개키만 준다.
+
+```sh
+openssl genpkey -algorithm ed25519 -out agent.pem
+X=$(openssl pkey -in agent.pem -pubout -outform DER | tail -c 32 | base64 | tr '+/' '-_' | tr -d '=')
+NHI_ID=$(uuidgen | tr A-Z a-z)
+OWNER=$(uuidgen | tr A-Z a-z)              # 이 신원을 소유하는 사람(subject)
+RS_SECRET=$(openssl rand -base64 32)       # 자원 서버가 조회할 때 내는 비밀값
+RS_SHA=$(printf %s "$RS_SECRET" | openssl dgst -sha256 -r | cut -d' ' -f1)
+
+cat > $S/registry/nhi-keys.json <<EOF
+[{"realm": "ecosystem", "nhi_id": "$NHI_ID",
+  "keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "agent-1", "x": "$X"}]}]
+EOF
+cat > $S/registry/resource-servers.json <<EOF
+[{"realm": "ecosystem", "audience": "api:orders", "secret_sha256": "$RS_SHA"}]
+EOF
+find $S/secrets $S/registry -type f -exec chmod 0600 {} +
+```
+
+Linux에서는 컨테이너의 uid `10001`이 읽을 수 있도록 `sudo chown -R 10001:10001 $S/secrets $S/registry`도 실행한다. 파일이 `0600`/`0400`이 아니거나 경로에 심볼릭 링크가 있으면 `serve`가 기동을 거부한다.
+
+## 4. 데이터베이스와 첫 realm
+
+```sh
+dc up -d rustsso-postgres
+RUSTSSO_ENV_FILE=deploy/.env.quickstart \
+COMPOSE_FILE=deploy/docker-compose.auth.yml:docs/quickstart.compose.yml deploy/apply-migrations.sh
+# ... ok: schema, roles and grants are in place
+```
+
+저장소에는 아직 설정을 DB에 반영하는 `apply` 명령이 없다. 필요한 행은 스키마 소유자 롤로 넣는다. 강제 RLS는 소유자에게도 적용되므로 `app.realm_id`를 지정해야 한다.
+
+```sh
+dc exec -T rustsso-postgres psql -X -v ON_ERROR_STOP=1 --single-transaction -U rustsso_owner -d rustsso <<SQL
+INSERT INTO realms (realm_id, kind, mfa_policy, session_idle_sec, allow_self_recovery)
+VALUES ('admin', 'workforce_admin', 'required_passkey', 900, FALSE),
+       ('ecosystem', 'ecosystem', 'optional_step_up', 1800, TRUE)
+ON CONFLICT (realm_id) DO NOTHING;
+SELECT set_config('app.realm_id', 'ecosystem', TRUE);
+-- 토큰의 aud가 될 API
+INSERT INTO clients (client_id, realm_id, tier, audience, redirect_uris, allowed_scopes,
+                     region_policy_json, auth_methods, access_ttl_sec, config_sha256)
+VALUES ('orders-api', 'ecosystem', 'first_party', 'api:orders', '{}', '{orders:read}',
+        '{"supported_regions": ["KR"], "cross_region_access": "deny"}', '{passkey}', 300, repeat('0', 64));
+-- 신원의 소유자. 비활성이 되면 신원은 영구 회수된다.
+INSERT INTO subjects (sub, realm_id, status, home_region, declared_country)
+VALUES ('$OWNER', 'ecosystem', 'active', 'KR', 'KR');
+INSERT INTO nhi_principals (nhi_id, realm_id, kind, name, owner_sub, allowed_scopes,
+                            allowed_audiences, expires_at)
+VALUES ('$NHI_ID', 'ecosystem', 'ai_agent', 'orders-agent', '$OWNER',
+        '{orders:read}', '{api:orders}', now() + interval '90 days');
+SQL
+```
+
+## 5. 기동과 첫 토큰
+
+```sh
+dc up -d --build
+dc ps                                                   # api와 postgres가 healthy
+dc logs rustsso-api | grep 'is serving'                 # machine_identities=true resource_servers=true
+
+curl -s http://localhost:8080/readyz                    # {"status":"ready"}
+curl -s http://localhost:8080/realms/ecosystem/.well-known/openid-configuration
+```
+
+에이전트가 `private_key_jwt`로 토큰을 받는다. [`nhi_token.py`](../examples/integrations/mcp-agent/nhi_token.py)가 assertion을 만들어 토큰 엔드포인트에 보낸다.
+
+```sh
+python3 -m venv /tmp/rustsso-venv && /tmp/rustsso-venv/bin/pip install cryptography
+export NHI_ID NHI_KID=agent-1 NHI_KEY_FILE=agent.pem NHI_AUDIENCE=api:orders NHI_SCOPE=orders:read
+export RUSTSSO_ISSUER=http://localhost:8080/realms/ecosystem
+TOKEN=$(/tmp/rustsso-venv/bin/python examples/integrations/mcp-agent/nhi_token.py)
+```
+
+자원 서버 입장에서 그 토큰을 조회한다.
+
+```sh
+curl -s http://localhost:8080/realms/ecosystem/oauth2/introspect \
+    -H "Authorization: Bearer $RS_SECRET" --data-urlencode "token=$TOKEN"
+# {"active":true,"aud":"api:orders","client_id":"<NHI_ID>","iss":"http://localhost:8080/realms/ecosystem",
+#  "nhi_kind":"ai_agent","scope":"orders:read","sub":"<NHI_ID>","token_type":"Bearer",...}
+```
+
+자격 증명 없이 조회하면 401이다. 신원을 회수하면 이미 발급된 토큰도 다음 조회에서 바로 비활성이 된다.
+
+```sh
+dc exec -T rustsso-postgres psql -X -q -U rustsso_owner -d rustsso <<SQL
+BEGIN;
+SELECT set_config('app.realm_id', 'ecosystem', TRUE);
+UPDATE nhi_principals SET revoked_at = now() WHERE nhi_id = '$NHI_ID';
+COMMIT;
+SQL
+curl -s http://localhost:8080/realms/ecosystem/oauth2/introspect \
+    -H "Authorization: Bearer $RS_SECRET" --data-urlencode "token=$TOKEN"     # {"active":false}
+```
+
+회수는 되돌릴 수 없다. 계속하려면 새 `nhi_id`로 3~4단계의 신원 부분을 다시 한다. 개념과 보증은 [`ai-native-nhi.md`](ai-native-nhi.md)에 있다.
+
+## 6. 콘솔
+
+덮어쓰기 파일은 `apps/console`을 빌드해 API 컨테이너와 같은 네트워크 네임스페이스에 띄운다. 루프백 개발 모드에서는 admin 리스너가 `127.0.0.1:8081`에만 묶이기 때문이다.
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:3000/login          # 200
+curl -s http://localhost:3000/api/admin/session                               # {"error":"unauthenticated"}
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/admin/v1/status   # 404: 공개 리스너에는 admin 라우트가 없다
+```
+
+브라우저에서 `http://localhost:3000/login`을 열면 Passkey 로그인 화면이 나온다. **실제 로그인까지는 이 Quickstart로 되지 않는다.** 로그인하려면 `admin` realm에 활성 운영자 subject, `admin` 네임스페이스 권한을 가진 테넌트 멤버십, 그 subject가 `localhost` RP ID로 등록한 Passkey가 있어야 하는데, 이 커밋에는 첫 운영자를 만드는 부트스트랩 명령이 없다. 운영자와 Passkey를 준비한 환경에서 콘솔이 하는 일은 [`apps/console/README.md`](../apps/console/README.md)와 [`architecture.md`](architecture.md)에 있다.
+
+## 정리
+
+```sh
+dc down -v --rmi local                      # rustsso-quickstart 프로젝트와 rustsso_quickstart_pg_data만 지운다
+docker network rm rustsso_quickstart_edge
+rm -rf $S agent.pem /tmp/rustsso-venv deploy/.env.quickstart
+```
+
+`dc`는 반드시 1단계에서 정의한 것(덮어쓰기 파일 포함)을 쓴다. `-f deploy/docker-compose.auth.yml`만으로 `down -v`를 실행하면 운영용 `rustsso_pg_data` 볼륨이 대상이 된다.
+
+## 다음 단계
+
+- 자원 서버에 검증 붙이기: [`examples/integrations/fastapi-nhi`](../examples/integrations/fastapi-nhi/README.md)
+- 에이전트에 NHI 토큰과 MCP 연결하기: [`examples/integrations/mcp-agent`](../examples/integrations/mcp-agent/README.md)
+- TLS 프록시 뒤 운영 배포: [`deploy/README.md`](../deploy/README.md), Kubernetes: [`deploy/helm/rustsso`](../deploy/helm/rustsso/README.md)

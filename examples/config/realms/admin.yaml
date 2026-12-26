@@ -1,0 +1,10 @@
+# 운영자(Workforce) 전용 Realm. Passkey MFA 필수, 셀프 복구 불가(2인 승인 복구만).
+schema_version: 1
+realm_id: admin
+kind: workforce_admin
+mfa_policy: required_passkey
+session_idle_sec: 900
+prevent_email_merge: true
+allow_self_recovery: false
+impersonation_max_sec: 900        # 대리 접속 최대 15분
+sms_daily_cap: 0                  # SMS 미사용

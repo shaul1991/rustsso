@@ -1,0 +1,22 @@
+[package]
+name = "sso-policy"
+description = "Declarative YAML config loading, OPA policy evaluation, plan/diff/drift"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+regorus.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+time.workspace = true

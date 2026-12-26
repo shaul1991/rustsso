@@ -1,0 +1,43 @@
+[package]
+name = "sso-webauthn"
+description = "Passkey sign-in, step-up MFA and account recovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+aws-lc-rs.workspace = true
+axum.workspace = true
+# Same release sso-crypto uses; base64url credential ids, as in the WebAuthn JSON format.
+base64 = "0.23"
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+sso-crypto = { path = "../sso-crypto" }
+sso-domain = { path = "../sso-domain" }
+sso-storage = { path = "../sso-storage" }
+# Constant-time comparison of TOTP codes.
+subtle = "2.6"
+thiserror.workspace = true
+time.workspace = true
+tracing.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+# `conditional-ui`: discoverable-credential sign-in, which sends no `allowCredentials`.
+# `danger-allow-state-serialisation`: ceremony state is kept server-side only (see `challenge`).
+# `danger-credential-internals`: read access to the stored signature counter (see `passkey`).
+zeroize.workspace = true
+webauthn-rs = { workspace = true, features = [
+    "conditional-ui",
+    "danger-allow-state-serialisation",
+    "danger-credential-internals",
+] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

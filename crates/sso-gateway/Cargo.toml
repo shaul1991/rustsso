@@ -1,0 +1,29 @@
+[package]
+name = "sso-gateway"
+description = "Legacy API key to JWT normalization and outbound key broker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+# Same release sso-crypto uses; spots a provider key echoed back in Base64.
+base64 = "0.23"
+serde.workspace = true
+sso-crypto = { path = "../sso-crypto" }
+sso-domain = { path = "../sso-domain" }
+thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower = { workspace = true, features = ["util"] }

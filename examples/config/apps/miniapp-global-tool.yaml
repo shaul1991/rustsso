@@ -1,0 +1,34 @@
+# KR·US·EU에 여는 3rd-party 도구 미니앱. Pairwise sub + Consent 필수, US 이용약관·EU GDPR 약관 설정.
+schema_version: 1
+app_id: miniapp-global-tool
+realm: ecosystem
+tier: third_party_untrusted
+
+region_policy:
+  supported_regions: ["KR", "US", "EU"]
+  allowed_countries: ["KR", "US", "DE", "FR", "NL"]
+  cross_region_access: require_transfer_consent
+
+auth_methods: ["passkey", "google", "apple", "sms_otp"]
+verification_requirements:
+  KR:
+    min_age: 14
+  US:
+    min_age: 13
+    terms_version: "us-3"
+  EU:
+    min_age: 16
+    gdpr_terms_version: "2026-01"
+
+oidc:
+  pkce_required: true
+  pkce_method: S256
+  audience: "api:miniapp-global-tool"
+  access_token_ttl_sec: 300
+  refresh_token_rotation: true
+  redirect_uris:
+    - "https://tool.example.org/oauth/callback"
+    - "http://localhost:5173/oauth/callback"                  # 로컬 개발용 loopback만 http 허용
+  allowed_scopes: ["openid", "tool:documents:read"]
+  pairwise_sector: "tool.example.org"
+  consent_required: true

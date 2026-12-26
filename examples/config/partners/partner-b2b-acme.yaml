@@ -1,0 +1,12 @@
+# B2B 파트너 테넌트와 외부 IdP Federation.
+schema_version: 1
+partner_id: partner-b2b-acme
+realm: ecosystem
+tenant_kind: b2b_partner
+home_region: KR
+
+federation:
+  protocol: oidc
+  issuer_url: "https://idp.acme.example/"
+  client_secret_ref: "secret://cell-kr/partner-b2b-acme-oidc"  # 비밀값이 아닌 보관 위치
+  scim_enabled: true

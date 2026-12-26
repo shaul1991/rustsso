@@ -1,0 +1,12 @@
+{
+  "region_policy_json": {
+    "supported_regions": ["EU", "KR", "US"],
+    "allowed_countries": ["DE", "FR", "KR", "NL", "US"],
+    "cross_region_access": "require_transfer_consent"
+  },
+  "verification_rules": {
+    "EU": { "min_age": 16, "gdpr_terms_version": "2026-01", "require_claims_on_actions": {} },
+    "KR": { "min_age": 14, "gdpr_terms_version": null, "require_claims_on_actions": {} },
+    "US": { "min_age": 13, "gdpr_terms_version": null, "terms_version": "us-3", "require_claims_on_actions": {} }
+  }
+}

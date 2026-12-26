@@ -1,0 +1,59 @@
+[package]
+name = "sso-cli"
+description = "Server binary and plan/diff/check/verify operator CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "rustsso"
+path = "src/main.rs"
+
+[dependencies]
+aws-lc-rs.workspace = true
+axum.workspace = true
+# Same release sso-crypto uses; custodian keys and signatures are exchanged as base64.
+base64 = "0.23"
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+sso-crypto = { path = "../sso-crypto" }
+sso-domain = { path = "../sso-domain" }
+sso-federation = { path = "../sso-federation" }
+sso-gateway = { path = "../sso-gateway" }
+sso-mcp = { path = "../sso-mcp" }
+sso-oidc = { path = "../sso-oidc" }
+sso-pdp = { path = "../sso-pdp" }
+sso-policy = { path = "../sso-policy" }
+sso-storage = { path = "../sso-storage" }
+sso-webauthn = { path = "../sso-webauthn" }
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "signal", "time", "sync"] }
+tower = { workspace = true, features = ["util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+# The assertion type the admin sign-in hands to sso-webauthn.
+webauthn-rs.workspace = true
+zeroize.workspace = true
+
+# Handle-relative `openat` with `O_NOFOLLOW` for the custodian registry, without unsafe code.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jsonwebtoken.workspace = true
+rmcp.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+url = "2"
+
+[lints]
+workspace = true

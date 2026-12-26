@@ -1,0 +1,111 @@
+# rustsso Helm values. PostgreSQL 16 is not part of this chart: bring a database that has
+# migrations/*.sql applied and the roles of deploy/apply-migrations.sh in place.
+
+image:
+  # No public registry is assumed: push the image built from the repository Dockerfile.
+  repository: rustsso
+  tag: ""            # defaults to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Every instance shares state through PostgreSQL (jti replay store, authorization codes,
+# sessions), so more than one replica is safe.
+replicaCount: 2
+
+# Public https origin of the API, e.g. https://auth.example.com (RUSTSSO_BASE_URL). Required.
+baseUrl: ""
+# WebAuthn relying party id (RUSTSSO_RP_ID). Empty: the host of baseUrl.
+rpId: ""
+
+database:
+  # Secret with two keys, each a postgres:// URL:
+  #   DATABASE_URL                       role rustsso_app
+  #   RUSTSSO_REALM_ADMIN_DATABASE_URL   role rustsso_realm_admin
+  # `serve` refuses a superuser, a BYPASSRLS role, or the two roles swapped.
+  existingSecret: ""
+
+config:
+  # ConfigMap holding the declarative configuration. A key is `<dir>__<file>`, e.g.
+  # `realms__admin.yaml`, `apps__orders.yaml`, `nhi__agent.yaml`; the init container turns
+  # `__` back into `/` below RUSTSSO_CONFIG_DIR. Required.
+  existingConfigMap: ""
+
+secrets:
+  # Secret holding the key files, with `__` for `/` as above. For every realm of the config:
+  #   realms__<realm>__signing.pk8   Ed25519 private key, PKCS#8 DER
+  #   realms__<realm>__mac.key       32 random bytes
+  # and once: re-enrollment.key, subject-digest.key (32 random bytes each). Required.
+  existingSecret: ""
+
+registry:
+  # Optional Secret with nhi-keys.json and/or resource-servers.json. Empty: both machine
+  # identities (client_credentials) and introspection stay off, whatever the flags say.
+  existingSecret: ""
+  # One flag per file. Each one that is true points `serve` at the file, and `serve`
+  # refuses to start if that file is not in the Secret. A Secret with only one of the two
+  # files therefore needs the other flag set to false:
+  #   only nhi-keys.json          nhiKeys: true,  resourceServers: false
+  #   only resource-servers.json  nhiKeys: false, resourceServers: true
+  nhiKeys: true
+  resourceServers: true
+
+admin:
+  # The private /admin/v1 listener (port 8081). Never routed by the public Service.
+  enabled: false
+  # Browser origin of the console, exactly as sent in `Origin` (RUSTSSO_ADMIN_RP_ORIGIN).
+  # It must belong to the relying party id.
+  origin: ""
+  # Secret with key RUSTSSO_ADMIN_COOKIE_SECRET (at least 32 bytes, `openssl rand -base64 48`).
+  existingSecret: ""
+
+resources:
+  requests: { cpu: 100m, memory: 128Mi }
+  limits: { cpu: 500m, memory: 512Mi }
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+service:
+  type: ClusterIP
+  port: 8080
+
+podDisruptionBudget:
+  # Rendered only when replicaCount > 1.
+  enabled: true
+  minAvailable: 1
+
+networkPolicy:
+  enabled: true
+  # Who may reach the public listener (8080): normally the ingress controller. An empty
+  # list admits nobody; kubelet probes are not subject to NetworkPolicy.
+  ingressFrom: []
+  #  - namespaceSelector:
+  #      matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+  # Where PostgreSQL is. An empty list allows no database egress, and the pod never
+  # becomes ready.
+  databaseTo: []
+  #  - ipBlock: { cidr: 10.0.12.34/32 }
+  databasePort: 5432
+  # Who may scrape /metrics on 8080 in addition to ingressFrom.
+  metricsFrom: []
+
+console:
+  # apps/console: Next.js standalone BFF in front of the admin listener. Needs admin.enabled.
+  enabled: false
+  image:
+    repository: rustsso-console
+    tag: ""          # defaults to .Chart.AppVersion
+    pullPolicy: IfNotPresent
+  replicaCount: 1
+  # CONSOLE_ALLOWED_ORIGIN. Empty: admin.origin (they are the same browser origin).
+  allowedOrigin: ""
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 250m, memory: 256Mi }
+  service:
+    type: ClusterIP
+    port: 3000
+  # Who may reach the console (3000): the ingress controller or an access proxy.
+  ingressFrom: []

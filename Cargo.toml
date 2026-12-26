@@ -1,0 +1,89 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+repository = "https://github.com/shaul1991/rustsso"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+redundant_clone = "deny"
+
+# Versions shared by every crate. A crate opts in with `<name>.workspace = true`
+# and adds the features it needs; nothing here is linked until a crate does so.
+[workspace.dependencies]
+argon2 = "0.6"
+aws-lc-rs = "1.20"
+axum = "0.8"
+clap = { version = "4.6", features = ["derive"] }
+# aws-lc-rs is the only crypto backend; `rust_crypto` must stay off.
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+proptest = "1.12"
+# chrono is unmaintained (RUSTSEC-2026-0543) and must stay out of Cargo.lock; `time` is the
+# workspace date/time crate. regorus and rmcp only reach chrono through default features, so
+# both list their defaults explicitly minus that one. For regorus this drops the `time`
+# feature, i.e. the Rego `time.*` builtins are not available to policies.
+regorus = { version = "0.15", default-features = false, features = [
+    "arc",
+    "rvm",
+    "std",
+    "opa-runtime",
+    "base64",
+    "base64url",
+    "cache",
+    "coverage",
+    "glob",
+    "graph",
+    "hex",
+    "http",
+    "jsonpatch",
+    "jsonschema",
+    "net",
+    "regex",
+    "semver",
+    "urlquery",
+    "uuid",
+    "yaml",
+] }
+rmcp = { version = "3.17", default-features = false, features = [
+    "base64",
+    "macros",
+    "server",
+    "skill-digest",
+] }
+rustls = "0.23"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+# PostgreSQL only, TLS through rustls + aws-lc-rs (no native-tls / OpenSSL).
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-aws-lc-rs",
+    "postgres",
+    "macros",
+    "migrate",
+    "json",
+    "uuid",
+    "time",
+] }
+thiserror = "2"
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
+tokio = "1.55"
+tower = "0.5"
+tower-http = "0.7"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+utoipa = "6"
+uuid = { version = "1.30", features = ["v7", "serde"] }
+webauthn-rs = "0.6"
+zeroize = "1.9"

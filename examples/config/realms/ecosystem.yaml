@@ -1,0 +1,10 @@
+# 소비자·셀러·파트너가 쓰는 Ecosystem Realm.
+schema_version: 1
+realm_id: ecosystem
+kind: ecosystem
+mfa_policy: optional_step_up
+session_idle_sec: 1800
+prevent_email_merge: true         # 이메일 일치만으로 계정 자동 병합 금지
+allow_self_recovery: true
+impersonation_max_sec: 900
+sms_daily_cap: 5                  # sms_otp를 쓰는 앱이 있으므로 사용자당 일간 상한 필수

@@ -1,0 +1,440 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { handleBff, matchRoute, MAX_BODY_BYTES, MAX_UPSTREAM_BYTES } from "@/lib/bff";
+
+const ORIGIN = "https://console.test";
+const ENV = { RUSTSSO_ADMIN_INTERNAL_URL: "http://admin.internal:8081/", CONSOLE_ALLOWED_ORIGIN: ORIGIN };
+const UUID = "0b9c1c1e-6f0a-4d7e-9a53-1f2e3d4c5b6a";
+const POST_HEADERS = { Origin: ORIGIN, "Content-Type": "application/json", "X-CSRF-Token": "csrf-1" };
+
+const upstream = vi.fn<typeof fetch>();
+
+function call(method: string, path: string, init: RequestInit = {}, env: Record<string, string | undefined> = ENV) {
+  const req = new Request(`${ORIGIN}/api/admin/${path}`, { method, ...init });
+  return handleBff(req, path.split("?")[0]!.split("/"), env);
+}
+
+function sent(): { url: string; init: RequestInit; headers: Headers } {
+  const [url, init] = upstream.mock.calls[0]!;
+  return { url: String(url), init: init!, headers: new Headers(init!.headers) };
+}
+
+beforeEach(() => {
+  upstream.mockReset().mockImplementation(async () => Response.json({ ok: true }));
+  vi.stubGlobal("fetch", upstream);
+});
+afterEach(() => vi.unstubAllGlobals());
+
+describe("allowlist", () => {
+  it.each([
+    ["GET", "session"],
+    ["POST", "session/start"],
+    ["POST", "session/finish"],
+    ["POST", "session/logout"],
+    ["GET", "status"],
+    ["GET", "realms"],
+    ["GET", "realms/acme/clients"],
+    ["GET", "realms/ac_me-2/nhi"], // the upstream realm slug allows `_`
+    ["GET", "realms/acme/nhi"],
+    ["POST", `realms/acme/nhi/${UUID}/revoke`],
+    ["GET", "realms/acme/resource-servers"],
+    ["GET", "realms/acme/audit/triage"],
+    ["GET", "realms/acme/policy-requests"],
+    ["POST", `realms/acme/policy-requests/${UUID}/approve`],
+  ])("forwards %s /%s to upstream /admin/v1/<same path>", async (method, path) => {
+    const res = await call(method, path, method === "POST" ? { headers: POST_HEADERS, body: "{}" } : {});
+    expect(res.status).toBe(200);
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(sent().url).toBe(`http://admin.internal:8081/admin/v1/${path}`);
+    expect(sent().init.method).toBe(method);
+  });
+
+  it.each([
+    [[]],
+    [["users"]],
+    [["realms", "acme"]],
+    [["realms", "acme", "keys"]],
+    [["realms", "acme", "clients", "extra"]],
+    [["realms", "acme", "nhi", UUID]],
+    [["realms", "..", "status"]],
+    [["realms", "%2e%2e", "status"]],
+    [["..", "status"]],
+    [["realms", "acme/nhi"]], // %2f arrives decoded inside one segment
+    [["realms", "acme%2fnhi"]],
+    [["realms", "acme", "nhi", "..%2f..%2fstatus"]],
+    [["realms", "", "clients"]],
+    [["realms", "ACME", "clients"]],
+    [["realms", "-acme", "clients"]],
+    [["realms", "1realm", "clients"]], // realm names start with a lowercase letter
+    [["realms", "9", "nhi", UUID, "revoke"]],
+    [["realms", "acme", "policy-requests", "req_42", "approve"]], // request ids are UUIDs
+    [["realms", "a".repeat(64), "clients"]],
+    [["realms", "acme", "nhi", "not-a-uuid", "revoke"]],
+    [["realms", "acme", "nhi", UUID.toUpperCase(), "revoke"]],
+    [["realms", "acme", "nhi", `${UUID}0`, "revoke"]],
+    [["realms", "acme", "policy-requests", "a.b", "approve"]],
+    [["status;v=1"]],
+    [["status\n"]],
+  ])("rejects %j as not found for every method", (segments) => {
+    expect(matchRoute("GET", segments)).toEqual({ kind: "not_found" });
+    expect(matchRoute("POST", segments)).toEqual({ kind: "not_found" });
+  });
+
+  it("returns 404 without contacting the upstream for unknown paths and any query string", async () => {
+    expect((await call("GET", "realms/acme/keys")).status).toBe(404);
+    expect((await call("GET", "realms/../status")).status).toBe(404);
+    expect((await call("GET", "status?verbose=1")).status).toBe(404);
+    expect((await call("GET", "realms/acme/nhi?owner=x%26admin=1")).status).toBe(404);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("forwards only the query parameters the upstream route reads, once each", async () => {
+    await call("GET", `realms/acme/nhi?limit=10&cursor=${UUID}`);
+    await call("GET", "realms/acme/audit/triage?since=2026-12-01T00:00:00Z&action_prefix=admin.&limit=5");
+    expect(upstream.mock.calls.map(([url]) => String(url).split("/admin/v1")[1])).toEqual([
+      `/realms/acme/nhi?limit=10&cursor=${UUID}`,
+      "/realms/acme/audit/triage?since=2026-12-01T00%3A00%3A00Z&action_prefix=admin.&limit=5",
+    ]);
+    upstream.mockClear();
+    for (const query of ["since=x", "limit=1&limit=2", "cursor=", `cursor=${"a".repeat(129)}`, "limit=1&realm=other"]) {
+      expect((await call("GET", `realms/acme/clients?${query}`)).status).toBe(404);
+    }
+    expect((await call("GET", "realms/acme/resource-servers?limit=1")).status).toBe(404);
+    expect((await call("POST", "session/logout?limit=1", { headers: POST_HEADERS, body: "{}" })).status).toBe(404);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["POST", "status", "GET"],
+    ["PUT", "realms", "GET"],
+    ["DELETE", "session", "GET"],
+    ["OPTIONS", "realms/acme/clients", "GET"],
+    ["GET", `realms/acme/nhi/${UUID}/revoke`, "POST"],
+    ["GET", "session/start", "POST"],
+    ["PATCH", `realms/acme/policy-requests/${UUID}/approve`, "POST"],
+  ])("answers %s /%s with 405 and Allow: %s", async (method, path, allow) => {
+    const res = await call(method, path, { headers: POST_HEADERS });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("allow")).toBe(allow);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+});
+
+describe("mutation guards", () => {
+  it.each([
+    ["origin", undefined, "origin_mismatch"],
+    ["origin", "https://evil.test", "origin_mismatch"],
+    ["origin", `${ORIGIN}.evil.test`, "origin_mismatch"],
+    ["origin", `${ORIGIN}/`, "origin_mismatch"],
+    ["origin", "http://console.test", "origin_mismatch"],
+    ["origin", "null", "origin_mismatch"],
+    ["x-csrf-token", undefined, "csrf_required"],
+    ["x-csrf-token", "", "csrf_required"],
+    ["x-csrf-token", "   ", "csrf_required"],
+  ])("rejects a POST whose %s is %j with 403 %s", async (name, value, error) => {
+    const headers = new Headers(POST_HEADERS);
+    if (value === undefined) headers.delete(name);
+    else headers.set(name, value);
+    for (const path of ["session/logout", `realms/acme/nhi/${UUID}/revoke`, `realms/acme/policy-requests/${UUID}/approve`]) {
+      const res = await call("POST", path, { headers, body: "{}" });
+      expect([res.status, await res.json()]).toEqual([403, { error }]);
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it.each(["session/start", "session/finish"])("lets POST /%s through without a CSRF token", async (path) => {
+    const res = await call("POST", path, { headers: { Origin: ORIGIN, "Content-Type": "application/json" }, body: "{}" });
+    expect(res.status).toBe(200);
+    expect(sent().headers.has("x-csrf-token")).toBe(false);
+    const foreign = { Origin: "https://evil.test", "Content-Type": "application/json" };
+    expect((await call("POST", path, { headers: foreign, body: "{}" })).status).toBe(403);
+  });
+
+  it("rejects non-JSON bodies with 415", async () => {
+    const headers = { ...POST_HEADERS, "Content-Type": "application/x-www-form-urlencoded" };
+    expect((await call("POST", "session/logout", { headers, body: "a=1" })).status).toBe(415);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("rejects bodies over 256 KiB with 413, declared or streamed", async () => {
+    expect(MAX_BODY_BYTES).toBe(256 * 1024);
+    const declared = { ...POST_HEADERS, "Content-Length": String(MAX_BODY_BYTES + 1) };
+    expect((await call("POST", "session/finish", { headers: declared, body: "{}" })).status).toBe(413);
+
+    const body = new Blob([new Uint8Array(MAX_BODY_BYTES + 1)]).stream(); // no Content-Length
+    const streamed = await call("POST", "session/finish", { headers: POST_HEADERS, body, duplex: "half" } as RequestInit);
+    expect(streamed.status).toBe(413);
+    expect(upstream).not.toHaveBeenCalled();
+
+    const atLimit = await call("POST", "session/finish", { headers: POST_HEADERS, body: new Uint8Array(MAX_BODY_BYTES) });
+    expect(atLimit.status).toBe(200);
+  });
+});
+
+describe("fail-closed configuration", () => {
+  it.each([
+    { ...ENV, RUSTSSO_ADMIN_INTERNAL_URL: undefined },
+    { ...ENV, RUSTSSO_ADMIN_INTERNAL_URL: "" },
+    { ...ENV, RUSTSSO_ADMIN_INTERNAL_URL: "http://admin.internal:8081/admin" }, // a path would bypass /admin/v1
+    { ...ENV, RUSTSSO_ADMIN_INTERNAL_URL: "http://admin.internal:8081/?x=1" },
+    { ...ENV, RUSTSSO_ADMIN_INTERNAL_URL: "file:///etc/passwd" },
+    { ...ENV, RUSTSSO_ADMIN_INTERNAL_URL: "not a url" },
+    { ...ENV, CONSOLE_ALLOWED_ORIGIN: undefined },
+    { ...ENV, CONSOLE_ALLOWED_ORIGIN: "" },
+  ])("returns 503 for reads and writes when %j", async (env) => {
+    expect((await call("GET", "status", {}, env)).status).toBe(503);
+    expect((await call("POST", "session/start", { headers: { ...POST_HEADERS, Origin: "" }, body: "{}" }, env)).status).toBe(503);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("leaves Cloudflare Access off by default and denies everything when enabled without config", async () => {
+    expect((await call("GET", "status")).status).toBe(200);
+    expect((await call("GET", "status", {}, { ...ENV, CLOUDFLARE_ACCESS_ENABLED: "false" })).status).toBe(200);
+    upstream.mockClear();
+
+    const res = await call("GET", "status", {}, { ...ENV, CLOUDFLARE_ACCESS_ENABLED: "true" });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "access_denied" });
+    expect(upstream).not.toHaveBeenCalled();
+  });
+});
+
+describe("forwarding", () => {
+  it("forwards only the session cookie, CSRF token, and JSON body, and holds no credential of its own", async () => {
+    const Cookie = "sid=s3cret; __Host-rustsso_admin=tok; rustsso_admin_dev=dev; rustsso_admin=old; x__Host-rustsso_admin=y";
+    const headers = { ...POST_HEADERS, Cookie, Authorization: "Bearer leaked", "X-Forwarded-For": "1.2.3.4" };
+    await call("POST", `realms/acme/nhi/${UUID}/revoke`, { headers, body: '{"reason":"rotation"}' });
+
+    const { init, headers: out } = sent();
+    expect(Object.fromEntries(out)).toEqual({
+      accept: "application/json",
+      "content-type": "application/json",
+      cookie: "__Host-rustsso_admin=tok",
+      origin: ORIGIN,
+      "x-csrf-token": "csrf-1",
+    });
+    expect(new TextDecoder().decode(init.body as Uint8Array)).toBe('{"reason":"rotation"}');
+    expect(init.redirect).toBe("manual");
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("relays status and body with no-store and no CORS or upstream headers", async () => {
+    upstream.mockImplementation(async () =>
+      new Response('{"error":"step_up_required"}', {
+        status: 403,
+        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", Server: "x", "Set-Cookie": "rustsso_admin=evil; Path=/" },
+      }),
+    );
+    const res = await call("GET", "session", { headers: { Cookie: "sid=old" } });
+
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "step_up_required" });
+    expect(Object.fromEntries(res.headers)).toEqual({ "cache-control": "no-store", "content-type": "application/json" });
+  });
+
+  it("forwards only the admin session cookie, only from 2xx /session/finish and /session/logout", async () => {
+    const cookies = [
+      "__Host-rustsso_admin=abc; HttpOnly; Secure; SameSite=Strict; Path=/",
+      "rustsso_admin_dev=abc; HttpOnly; SameSite=Strict; Path=/",
+      "rustsso_admin=; Max-Age=0; Path=/",
+      "__Host-rustsso_admin_extra=1; Path=/",
+      "tracker=1; Path=/",
+    ];
+    const respond = (status: number) => async () => {
+      const headers = new Headers({ "Content-Type": "application/json" });
+      for (const cookie of cookies) headers.append("Set-Cookie", cookie);
+      return new Response(status === 204 ? null : "{}", { status, headers });
+    };
+    const setCookies = async (status: number, method: string, path: string) => {
+      upstream.mockImplementation(respond(status));
+      return (await call(method, path, method === "POST" ? { headers: POST_HEADERS, body: "{}" } : {})).headers.getSetCookie();
+    };
+
+    expect(await setCookies(200, "POST", "session/finish")).toEqual(cookies.slice(0, 1));
+    expect(await setCookies(204, "POST", "session/logout")).toEqual(cookies.slice(0, 1));
+    expect(await setCookies(401, "POST", "session/finish")).toEqual([]);
+    expect(await setCookies(403, "POST", "session/logout")).toEqual([]);
+    expect(await setCookies(200, "POST", "session/start")).toEqual([]);
+    expect(await setCookies(200, "GET", "session")).toEqual([]);
+    expect(await setCookies(200, "POST", `realms/acme/nhi/${UUID}/revoke`)).toEqual([]);
+    expect(await setCookies(403, "GET", "realms/acme/clients")).toEqual([]);
+  });
+
+  it.each([
+    [{ RUSTSSO_ADMIN_DEV_LOOPBACK: "true", CONSOLE_ALLOWED_ORIGIN: "http://127.0.0.1:3000" }, true],
+    [{ RUSTSSO_ADMIN_DEV_LOOPBACK: "true", CONSOLE_ALLOWED_ORIGIN: "http://localhost" }, true],
+    [{ RUSTSSO_ADMIN_DEV_LOOPBACK: "true" }, false], // an https origin is production
+    [{ RUSTSSO_ADMIN_DEV_LOOPBACK: "true", CONSOLE_ALLOWED_ORIGIN: "http://localhost.evil.test" }, false],
+    [{ RUSTSSO_ADMIN_DEV_LOOPBACK: "true", CONSOLE_ALLOWED_ORIGIN: "http://10.0.0.5:3000" }, false],
+    [{ RUSTSSO_ADMIN_DEV_LOOPBACK: "true", CONSOLE_ALLOWED_ORIGIN: "https://localhost" }, false],
+    [{ RUSTSSO_ADMIN_DEV_LOOPBACK: "TRUE", CONSOLE_ALLOWED_ORIGIN: "http://127.0.0.1:3000" }, false],
+    [{ RUSTSSO_ADMIN_DEV_LOOPBACK: "false", CONSOLE_ALLOWED_ORIGIN: "http://127.0.0.1:3000" }, false],
+    [{ CONSOLE_ALLOWED_ORIGIN: "http://127.0.0.1:3000" }, false],
+  ])("sends and sets rustsso_admin_dev only with the explicit loopback opt-in: %j", async (overrides, dev) => {
+    const env = { ...ENV, ...overrides };
+    const set = ["rustsso_admin_dev=new; Path=/; HttpOnly; SameSite=Strict", "__Host-rustsso_admin=new; Path=/; Secure"];
+    upstream.mockImplementation(async () => new Response("{}", { headers: set.map((cookie) => ["Set-Cookie", cookie] as [string, string]) }));
+    const headers = { ...POST_HEADERS, Origin: env.CONSOLE_ALLOWED_ORIGIN, Cookie: "other=1; rustsso_admin_dev=old" };
+    const res = await call("POST", "session/finish", { headers, body: "{}" }, env);
+
+    expect(res.status).toBe(200);
+    expect(sent().headers.get("cookie")).toBe(dev ? "rustsso_admin_dev=old" : null);
+    expect(res.headers.getSetCookie()).toEqual(dev ? set : set.slice(1));
+  });
+
+  it("maps upstream timeout to 504, other failures and redirects to 502, without logging secrets", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const headers = { ...POST_HEADERS, Cookie: "sid=s3cret" };
+
+    upstream.mockRejectedValueOnce(new DOMException("timed out", "TimeoutError"));
+    const timeout = await call("POST", "session/logout", { headers, body: "{}" });
+    expect(timeout.status).toBe(504);
+    expect(timeout.headers.get("cache-control")).toBe("no-store");
+
+    upstream.mockRejectedValueOnce(new TypeError("fetch failed"));
+    expect((await call("GET", "status", { headers })).status).toBe(502);
+
+    upstream.mockResolvedValueOnce(new Response(null, { status: 302, headers: { Location: "http://elsewhere/" } }));
+    expect((await call("GET", "status")).status).toBe(502);
+
+    const logged = log.mock.calls.flat().join(" ");
+    expect(logged).toContain("timeout POST /session/logout");
+    expect(logged).not.toMatch(/s3cret|csrf-1/);
+  });
+
+  it("returns 504 with no-store when the upstream stalls mid-body", async () => {
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => realTimeout(10));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    upstream.mockImplementation(async (_url, init) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"items":['));
+          init!.signal!.addEventListener("abort", () => controller.error(init!.signal!.reason));
+        },
+      });
+      return new Response(body, { headers: { "Content-Type": "application/json", "Set-Cookie": "rustsso_admin=x" } });
+    });
+
+    const res = await call("POST", "session/finish", { headers: POST_HEADERS, body: "{}" });
+    expect(res.status).toBe(504);
+    expect(await res.json()).toEqual({ error: "upstream_timeout" });
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.getSetCookie()).toEqual([]);
+    expect(timeout).toHaveBeenCalledWith(15_000);
+  });
+
+  it("caps the upstream response body and answers unexpected failures with a no-store 500", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    upstream.mockImplementation(async () => new Response(new Uint8Array(MAX_UPSTREAM_BYTES + 1)));
+    const tooLarge = await call("GET", "realms");
+    expect([tooLarge.status, tooLarge.headers.get("cache-control")]).toEqual([502, "no-store"]);
+
+    const broken = new ReadableStream<Uint8Array>({ pull: (controller) => controller.error(new Error("client reset")) });
+    const failed = await call("POST", "session/finish", { headers: POST_HEADERS, body: broken, duplex: "half" } as RequestInit);
+    expect([failed.status, failed.headers.get("cache-control")]).toEqual([500, "no-store"]);
+    expect(await failed.json()).toEqual({ error: "internal_error" });
+  });
+});
+
+describe("self-service /me routes", () => {
+  const CRED = "AbC_def-0123456789";
+  const ME: [string, string][] = [
+    ["GET", "me/security"],
+    ["POST", "me/passkeys/register/start"],
+    ["POST", "me/passkeys/register/finish"],
+    ["DELETE", `me/passkeys/${CRED}`],
+    ["POST", "me/recovery-codes/regenerate"],
+    ["POST", "me/totp/enroll/start"],
+    ["POST", "me/totp/enroll/confirm"],
+    ["POST", "me/totp/verify"],
+    ["POST", "me/totp/disable"],
+  ];
+  const init = (method: string): RequestInit => (method === "GET" ? {} : { headers: POST_HEADERS, body: method === "POST" ? "{}" : undefined });
+
+  it.each(ME)("forwards %s /%s as no-store, strips every Set-Cookie, and takes no query", async (method, path) => {
+    for (const status of [200, 403]) {
+      upstream.mockClear().mockImplementation(async () => {
+        const headers = new Headers({ "Content-Type": "application/json" });
+        for (const cookie of ["__Host-rustsso_admin=swapped; Path=/; Secure", "rustsso_admin_dev=x; Path=/", "tracker=1"]) headers.append("Set-Cookie", cookie);
+        return new Response("{}", { status, headers });
+      });
+      const res = await call(method, path, init(method));
+      expect(res.status).toBe(status);
+      expect(sent().url).toBe(`http://admin.internal:8081/admin/v1/${path}`);
+      expect(sent().init.method).toBe(method);
+      expect(Object.fromEntries(res.headers)).toEqual({ "cache-control": "no-store", "content-type": "application/json" });
+      expect(res.headers.getSetCookie()).toEqual([]);
+    }
+    upstream.mockClear();
+    for (const query of ["limit=1", "cursor=abc", "code=123456", "credential_id=x"]) {
+      const res = await call(method, `${path}?${query}`, init(method));
+      expect([res.status, res.headers.get("cache-control")]).toEqual([404, "no-store"]);
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it.each(ME.filter(([method]) => method !== "GET"))("requires the exact origin and a CSRF token for %s /%s", async (method, path) => {
+    const without = (name: string) => {
+      const headers = new Headers(POST_HEADERS);
+      headers.delete(name);
+      return { ...init(method), headers };
+    };
+    const foreign = { ...init(method), headers: { ...POST_HEADERS, Origin: "https://evil.test" } };
+    expect(await (await call(method, path, without("origin"))).json()).toEqual({ error: "origin_mismatch" });
+    expect(await (await call(method, path, foreign)).json()).toEqual({ error: "origin_mismatch" });
+    const noCsrf = await call(method, path, without("x-csrf-token"));
+    expect([noCsrf.status, await noCsrf.json()]).toEqual([403, { error: "csrf_required" }]);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("passes the CSRF token, origin and session cookie of a DELETE through, and no body", async () => {
+    const headers = { ...POST_HEADERS, Cookie: "sid=1; __Host-rustsso_admin=tok", Authorization: "Bearer leaked" };
+    const res = await call("DELETE", `me/passkeys/${CRED}`, { headers, body: '{"credential_id":"other"}' });
+    expect(res.status).toBe(200);
+    expect(Object.fromEntries(sent().headers)).toEqual({ accept: "application/json", cookie: "__Host-rustsso_admin=tok", origin: ORIGIN, "x-csrf-token": "csrf-1" });
+    expect(sent().init.body).toBeUndefined();
+  });
+
+  it.each([
+    [".."],
+    ["%2e%2e"],
+    ["abcdefg"], // 7 characters
+    ["a".repeat(257)],
+    ["abcd efgh"],
+    ["abcdefgh\n"],
+    ["abcd/efgh"],
+    ["abcd%2fefgh"],
+    ["abcdefgh.json"],
+    ["abcdefgh="], // padded base64
+    ["abcd+efgh"],
+    ["abcdefgh;x=1"],
+    ["abcdéfgh"],
+    [""],
+  ])("rejects DELETE of credential id %j with 404 before the upstream", async (id) => {
+    expect(matchRoute("DELETE", ["me", "passkeys", id])).toEqual({ kind: "not_found" });
+    const req = new Request(`${ORIGIN}/api/admin/me/passkeys/x`, { method: "DELETE", headers: POST_HEADERS });
+    expect((await handleBff(req, ["me", "passkeys", id], ENV)).status).toBe(404);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("accepts credential ids of 8 to 256 base64url characters and nothing nested under them", () => {
+    for (const id of ["abcdefgh", "A-_9".repeat(64)]) expect(matchRoute("DELETE", ["me", "passkeys", id])).toMatchObject({ kind: "ok" });
+    for (const segments of [["me"], ["me", "passkeys"], ["me", "totp"], ["me", "totp", "enroll"], ["me", "recovery-codes"], ["me", "passkeys", CRED, "extra"], ["me", "passkeys", "..", "security"], ["me", "totp", "enroll", "start", "x"], ["me", "sessions"]]) {
+      for (const method of ["GET", "POST", "DELETE"]) expect(matchRoute(method, segments)).toEqual({ kind: "not_found" });
+    }
+  });
+
+  it.each([
+    ["GET", `me/passkeys/${CRED}`, "DELETE"],
+    ["POST", `me/passkeys/${CRED}`, "DELETE"],
+    ["POST", "me/security", "GET"],
+    ["DELETE", "me/security", "GET"],
+    ["GET", "me/totp/disable", "POST"],
+    ["DELETE", "me/recovery-codes/regenerate", "POST"],
+    ["PUT", "me/totp/enroll/confirm", "POST"],
+  ])("answers %s /%s with 405 and Allow: %s", async (method, path, allow) => {
+    const res = await call(method, path, { headers: POST_HEADERS });
+    expect([res.status, res.headers.get("allow")]).toEqual([405, allow]);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+});

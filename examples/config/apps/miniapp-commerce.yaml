@@ -1,0 +1,41 @@
+# 국내(KR) 전용 1st-party 커머스 미니앱.
+schema_version: 1
+app_id: miniapp-commerce
+realm: ecosystem
+tier: first_party
+
+region_policy:
+  supported_regions: ["KR"]
+  allowed_countries: ["KR"]
+  cross_region_access: deny
+
+auth_methods: ["passkey", "kakao", "naver", "apple", "google"]
+verification_requirements:
+  KR:
+    min_age: 14
+    require_claims_on_actions:
+      payout: ["kr_ci"]
+
+oidc:
+  pkce_required: true
+  pkce_method: S256
+  audience: "api:miniapp-commerce"
+  access_token_ttl_sec: 300
+  refresh_token_rotation: true
+  redirect_uris: ["https://commerce.example.com/auth/callback"]
+  backchannel_logout_uri: "https://commerce.example.com/auth/backchannel-logout"
+  allowed_scopes: ["openid", "commerce:orders:read", "commerce:orders:write"]
+  token_exchange:
+    enabled: true
+    allowed_target_audiences: ["api:miniapp-legacy-bridge"]   # 같은 Realm의 앱 aud만 허용
+    require_actor_claim: true
+
+authz:
+  delegated_admin_enabled: true
+  cache_ttl_sec: 30
+  authoritative_actions: ["payout:execute", "role:grant", "key:rotate"]
+
+legacy_migration:
+  allow_inbound_api_key: false
+  sunset_date: null
+  outbound_key_refs: ["secret://cell-kr/provider-shipping-api"]

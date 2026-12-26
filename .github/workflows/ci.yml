@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.99"
+  DATABASE_URL: postgres://rustsso:rustsso_test_pw@127.0.0.1:5432/rustsso_test
+
+jobs:
+  check:
+    name: fmt · clippy · test (PG16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Without debuginfo and incremental data, target/ fits on the runner disk.
+      # rust-cache hashes CARGO_* into its key, so older, larger caches are not restored.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: rustsso
+          POSTGRES_PASSWORD: rustsso_test_pw
+          POSTGRES_DB: rustsso_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rustsso -d rustsso_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          docker image prune -af || true
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version && cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: PostgreSQL 16 smoke
+        run: |
+          pg_isready -h 127.0.0.1 -p 5432 -U rustsso -d rustsso_test
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SHOW server_version_num" | tee /dev/stderr | grep -Eq '^16[0-9]{4}$'
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Disk usage after tests
+        if: always()
+        run: |
+          df -h /
+          du -sh target || true
+
+  web:
+    name: web · ${{ matrix.app }} (Node 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [apps/console, apps/account]
+    defaults:
+      run:
+        working-directory: ${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ${{ matrix.app }}/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run lint
+      - run: npx tsc --noEmit
+      - run: npm run build
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check all

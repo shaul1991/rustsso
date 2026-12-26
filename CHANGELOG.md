@@ -1,0 +1,86 @@
+# 변경 이력
+
+형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따른다. 괄호 안 번호는 이 저장소의 PR이다.
+
+## v1.0.0-rc.1 — 미배포
+
+첫 릴리스 후보다. 태그를 찍기 전까지 크레이트 버전은 `0.1.0`이고 `rustsso --version`도 그렇게 답한다. 아직 없는 기능은 [`README.md`](README.md#아직-없는-것)에 있다.
+
+### Wave 0 — 뼈대
+
+- 11개 크레이트 Cargo 워크스페이스, 워크스페이스 단일 린트(`unsafe_code = "forbid"`, clippy `all`·`pedantic` deny), PostgreSQL 16 서비스 컨테이너를 쓰는 CI와 `cargo-deny` (#1)
+
+### Wave 1 — 기반
+
+- `sso-domain`: I/O 없는 도메인 모델과 proptest 불변식 (#3)
+- `sso-policy`: 선언형 YAML 로더, JSON Schema 내보내기, `regorus`로 평가하는 가드레일 `OPA-01`~`OPA-12` (#2)
+- `sso-crypto`: EdDSA/ES256 서명과 엄격한 검증, JWKS 3단계 회전(`staged`→`active`→`retiring`), Argon2id, 사용자별 PII 데이터 키 (#4)
+- `sso-storage`: 통합 스키마(`0001`), 강제 RLS와 WORM 감사 로그(`0002`) (#5)
+
+### Wave 2 — 인증 코어
+
+- `sso-oidc` 코어: 이중 realm, 인가 코드 + PKCE `S256`, refresh token 패밀리 회전과 재사용 탐지, `aud` 격리 (#8)
+- `sso-webauthn`: 사용자 검증 필수 Passkey, 복구 코드·쿨다운·2인 승인 복구, crypto-shredding 탈퇴 (#7)
+- `sso-gateway`: 레거시 API 키와 JWT를 하나의 principal로 정규화, `act` 가드, outbound 키 브로커 (#6)
+
+### Wave 3 — 위임·인가·연합·제어면
+
+- `sso-oidc` 확장: RFC 8693 토큰 교환, Back-Channel Logout, 읽기 전용 impersonation(`imp_ro`), NHI `client_credentials` (#12)
+- `sso-pdp`: fail-closed 인가 결정, 권한 상한 위임, `LISTEN/NOTIFY` 캐시 무효화 (#9)
+- `sso-federation`: B2B OIDC·SAML 브로커, 동의와 pairwise `sub`, SCIM 2.0 회수, opt-in 지역 정책 (#11)
+- `sso-mcp`: 읽기 전용 MCP 도구, `diff_sha256`에 묶인 사람 승인 게이트, break-glass CLI (#10)
+
+### Wave 4 — 바이너리와 릴리스 게이트
+
+- `sso-cli`(`rustsso`): `check`, `schema`, `plan`, `drift`, `serve`, `verify --all`, `break-glass`와 다단계 Dockerfile (#13)
+- 고아 NHI 영구 회수(`SEC-19`), 위임 스코프 가드(`SEC-20`), 가입 연령 게이트(`SEC-23`) (#19)
+- PostgreSQL 릴리스 게이트와 OIDC 적합성·공격 시나리오 테스트 (#18)
+
+### 보안 강화
+
+- 승인 헤더 바인딩과 키 반사 검사 (#14), SAML 키 핀을 RFC 7638로 통일 (#15)
+- 인가 코드 발급·재사용 판정을 여러 인스턴스에 걸쳐 직렬화 (#16)
+- admin 재등록 전달 경로 분리와 잠금 아래 WebAuthn 상태 재확인 (#17)
+- MCP 결과 크기 제한, break-glass 소비 기록을 전용 테이블로 분리(`0003`) (#20)
+
+### NHI R1–R3 — `serve`에서의 머신 신원
+
+- R1: `RUSTSSO_NHI_KEYS_DIR`로 공개키 레지스트리와 `PgJtiReplayStore`를 opt-in 연결 (#21)
+- R2: `RUSTSSO_RESOURCE_SERVERS_DIR`에 등록된 자원 서버에게만 토큰 조회 허용 (#22)
+- R3: 격리된 `serve`에서 발급·조회·회수·재사용 거부 E2E, 설정이 일부만 있으면 기동 거부 (#23)
+
+### ARM64 배포 패키지
+
+- `linux/arm64` 이미지 빌드 스크립트, 전용 PostgreSQL 16 compose, Caddy 경로 허용 목록, 권한까지 검증하는 마이그레이션 적용 스크립트, 백업·복원 검증, 운영 가이드 (#24)
+
+### Next.js 운영 콘솔
+
+- 기본 꺼짐인 별도 리스너의 `/admin/v1`과 workforce Passkey 세션 인증(`0004`) (#26)
+- `apps/console`: Next.js 16 standalone 콘솔과 허용 목록 BFF (#25, #28)
+- 읽기 전용 인벤토리, 감사 triage, 정책 요청 조회 (#27)
+- 변경 2종: NHI 회수, 정책 요청 승인(실행은 하지 않음) (#29)
+
+### TOTP 2단계 인증과 운영자 보안 설정
+
+- `sso-webauthn`: RFC 6238 TOTP. 비밀값은 realm·주체·키 id를 묶은 AES-256-GCM 암호문으로만 저장하고, 코드 재사용을 거부하며, 연속 5회 실패하면 5분 잠근다. 강제 RLS(`0005`) (#30)
+- `/admin/v1/me/*`: 운영자 본인의 Passkey, 복구 코드, TOTP 관리. TOTP는 `RUSTSSO_TOTP_ENCRYPTION_KEY`가 있을 때만 동작한다 (#36)
+- `apps/console`의 `/security`: 의존성 없는 클라이언트 측 SVG QR을 쓰는 TOTP 등록과 Passkey 관리 (#35)
+
+### v1.0 라이브러리 모듈
+
+아래는 `main`에 병합되고 테스트되지만 `rustsso serve`가 아직 연결하지 않는다. 호스트가 배선해야 한다.
+
+- `sso-oidc`: 대화형 `/oauth2/authorize` 동의 엔진(요청에 MAC으로 묶인 동의, 1회용 재인증 바인딩), `end_session` 검증, SSRF를 막는 `BackchannelLogoutDispatcher`. HTTPS 전송은 호스트 몫 (#32)
+- `sso-federation`: PKCE를 쓰는 외부 OIDC IdP 브로커와 SAML 2.0 assertion 브리지, 클레임·역할 매핑. HTTPS 전송과 XML 서명 검증기는 호스트 몫 (#34)
+- `sso-mcp`: 승인된 realm·클라이언트 변경을 게이트의 트랜잭션 안에서 반영하는 `PgChangeApplier`, HMAC-SHA256으로 서명하고 SSRF를 막는 `WebhookDispatcher`. HTTPS 전송은 호스트 몫 (#33)
+- `sso-crypto`: 게시 → 승격 → 만료 제거 순서로 무중단 JWKS 회전을 하는 `KeyRotationManager` (#33)
+
+### 최종 사용자 인증과 계정 포털
+
+- `sso-cli::portal`의 `build_portal_router`: 가입(닫힘·초대·공개), Passkey 로그인, TOTP·복구 코드 2단계, 동의(`/auth/v1/*`)와 계정 관리(`/account/v1/*`). 세션과 초대는 강제 RLS(`0006`). `serve`는 아직 마운트하지 않는다 (#39)
+- `apps/account`: Next.js 16.5.3 standalone 포털(`/login`, `/signup`, `/mfa`, `/consent`, `/account/security`)과 허용 목록 21개 경로의 BFF (#38)
+
+### 문서와 패키징
+
+- 공개용 README, `SECURITY.md`, `CONTRIBUTING.md`, 기술 가이드(`docs/`), 연동 예제(`examples/integrations/`), 최소 Helm 차트(`deploy/helm/rustsso`) (#31)
+- 병합된 v1.0 기능에 맞춘 문서 갱신, `apps/console`과 `apps/account`의 Node 22 CI(테스트, 린트, 타입 검사, 빌드)

@@ -1,0 +1,54 @@
+# Local quickstart overlay for deploy/docker-compose.auth.yml. Not for production: it
+# publishes the API on this machine's loopback, serves it over plain http://localhost, and
+# turns on the admin API's loopback development mode for the console.
+#
+#   docker compose --env-file deploy/.env.quickstart \
+#       -f deploy/docker-compose.auth.yml -f docs/quickstart.compose.yml up -d
+#
+# Nothing here shares a name with a deployment made from the base file alone: the project,
+# the database volume and the internal network are the quickstart's own, so `down -v` on
+# this stack cannot remove a self-hosted database. Set CADDY_DOCKER_NETWORK in the env file
+# to a network of its own too (docs/quickstart.md).
+name: rustsso-quickstart
+
+volumes:
+  rustsso_pg_data:
+    name: rustsso_quickstart_pg_data
+
+networks:
+  rustsso_internal:
+    name: rustsso_quickstart_internal
+
+services:
+  rustsso-api:
+    environment:
+      # `http://` is accepted for a loopback host only. The issuer of every realm follows.
+      RUSTSSO_BASE_URL: http://localhost:8080
+      RUSTSSO_ADMIN_LISTEN_ADDR: 127.0.0.1:8081
+      RUSTSSO_ADMIN_RP_ORIGIN: http://localhost:3000
+      RUSTSSO_ADMIN_COOKIE_SECRET: ${RUSTSSO_ADMIN_COOKIE_SECRET:?set RUSTSSO_ADMIN_COOKIE_SECRET}
+      RUSTSSO_ADMIN_DEV_LOOPBACK: "true"
+    ports:
+      - "127.0.0.1:8080:8080"
+      # The console shares this container's network namespace (see below).
+      - "127.0.0.1:3000:3000"
+
+  rustsso-console:
+    build: ../apps/console
+    restart: unless-stopped
+    depends_on:
+      rustsso-api: { condition: service_healthy }
+    # In loopback development mode the admin listener must bind 127.0.0.1, so the console
+    # has to live in the same network namespace to reach it.
+    network_mode: "service:rustsso-api"
+    user: "10001:10001"
+    read_only: true
+    tmpfs: [/tmp, /app/.next/cache]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    cpus: 0.25
+    environment:
+      RUSTSSO_ADMIN_INTERNAL_URL: http://127.0.0.1:8081
+      CONSOLE_ALLOWED_ORIGIN: http://localhost:3000
+      RUSTSSO_ADMIN_DEV_LOOPBACK: "true"

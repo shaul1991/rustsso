@@ -1,0 +1,220 @@
+{{- $name := include "rustsso.fullname" . -}}
+{{- $baseUrl := required "baseUrl is required, e.g. https://auth.example.com" .Values.baseUrl -}}
+{{- $dbSecret := required "database.existingSecret is required" .Values.database.existingSecret -}}
+{{- $config := required "config.existingConfigMap is required" .Values.config.existingConfigMap -}}
+{{- $keys := required "secrets.existingSecret is required" .Values.secrets.existingSecret -}}
+{{- if and .Values.console.enabled (not .Values.admin.enabled) -}}
+{{- fail "console.enabled needs admin.enabled" -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "rustsso.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "rustsso.selector" (dict "ctx" . "component" "api") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rustsso.selector" (dict "ctx" . "component" "api") | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # `serve` reads keys and registries only from regular 0600/0400 files reached
+        # through no symbolic link. Kubernetes projects Secrets and ConfigMaps as links,
+        # so they are copied into an in-memory volume first; `__` in a key becomes `/`.
+        - name: materialize
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/bash", "-euc"]
+          args:
+            - |
+              umask 077
+              copy() { # copy <source dir> <target dir> <file mode>
+                  [ -d "$1" ] || return 0
+                  for file in "$1"/*; do
+                      [ -f "$file" ] || continue
+                      name=$(basename "$file")
+                      install -D -m "$3" "$file" "$2/${name//__//}"
+                  done
+              }
+              copy /in/config /etc/rustsso/config 0400
+              copy /in/secrets /etc/rustsso/secrets 0400
+              copy /in/registry /etc/rustsso/registry 0400
+          securityContext:
+            {{- include "rustsso.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { cpu: 100m, memory: 32Mi }
+          volumeMounts:
+            - { name: state, mountPath: /etc/rustsso }
+            - { name: in-config, mountPath: /in/config, readOnly: true }
+            - { name: in-secrets, mountPath: /in/secrets, readOnly: true }
+            {{- if .Values.registry.existingSecret }}
+            - { name: in-registry, mountPath: /in/registry, readOnly: true }
+            {{- end }}
+      containers:
+        - name: rustsso
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve"]
+          env:
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: {{ $dbSecret }}, key: DATABASE_URL } }
+            - name: RUSTSSO_REALM_ADMIN_DATABASE_URL
+              valueFrom: { secretKeyRef: { name: {{ $dbSecret }}, key: RUSTSSO_REALM_ADMIN_DATABASE_URL } }
+            - { name: RUSTSSO_BASE_URL, value: {{ $baseUrl | quote }} }
+            {{- with .Values.rpId }}
+            - { name: RUSTSSO_RP_ID, value: {{ . | quote }} }
+            {{- end }}
+            - { name: RUSTSSO_LISTEN_ADDR, value: "0.0.0.0:8080" }
+            - { name: RUSTSSO_CONFIG_DIR, value: /etc/rustsso/config }
+            - { name: RUSTSSO_SECRETS_DIR, value: /etc/rustsso/secrets }
+            {{- if .Values.registry.existingSecret }}
+            {{- if .Values.registry.nhiKeys }}
+            - { name: RUSTSSO_NHI_KEYS_DIR, value: /etc/rustsso/registry }
+            {{- end }}
+            {{- if .Values.registry.resourceServers }}
+            - { name: RUSTSSO_RESOURCE_SERVERS_DIR, value: /etc/rustsso/registry }
+            {{- end }}
+            {{- end }}
+            {{- if .Values.admin.enabled }}
+            - { name: RUSTSSO_ADMIN_LISTEN_ADDR, value: "0.0.0.0:8081" }
+            - name: RUSTSSO_ADMIN_RP_ORIGIN
+              value: {{ required "admin.origin is required with admin.enabled" .Values.admin.origin | quote }}
+            - name: RUSTSSO_ADMIN_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "admin.existingSecret is required with admin.enabled" .Values.admin.existingSecret }}
+                  key: RUSTSSO_ADMIN_COOKIE_SECRET
+            {{- end }}
+          ports:
+            - { name: http, containerPort: 8080 }
+            {{- if .Values.admin.enabled }}
+            - { name: admin, containerPort: 8081 }
+            {{- end }}
+          # /healthz: the process answers. /readyz: both pools are connected as the roles
+          # they must be and the database is reachable.
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          securityContext:
+            {{- include "rustsso.containerSecurity" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - { name: state, mountPath: /etc/rustsso, readOnly: true }
+      volumes:
+        - name: state
+          emptyDir: { medium: Memory, sizeLimit: 8Mi }
+        - name: in-config
+          configMap: { name: {{ $config }} }
+        - name: in-secrets
+          secret: { secretName: {{ $keys }} }
+        {{- if .Values.registry.existingSecret }}
+        - name: in-registry
+          secret: { secretName: {{ .Values.registry.existingSecret }} }
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if .Values.console.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-console
+  labels:
+    {{- include "rustsso.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console
+spec:
+  replicas: {{ .Values.console.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "rustsso.selector" (dict "ctx" . "component" "console") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rustsso.selector" (dict "ctx" . "component" "console") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: console
+          image: "{{ .Values.console.image.repository }}:{{ .Values.console.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.console.image.pullPolicy }}
+          env:
+            # The BFF appends /admin/v1/<allowlisted route>; a URL with a path is rejected.
+            - { name: RUSTSSO_ADMIN_INTERNAL_URL, value: "http://{{ $name }}-admin:8081" }
+            - name: CONSOLE_ALLOWED_ORIGIN
+              value: {{ .Values.console.allowedOrigin | default .Values.admin.origin | quote }}
+          ports:
+            - { name: http, containerPort: 3000 }
+          livenessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 15
+          readinessProbe:
+            httpGet: { path: /login, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          securityContext:
+            {{- include "rustsso.containerSecurity" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.console.resources | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            - { name: cache, mountPath: /app/.next/cache }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 16Mi }
+        - name: cache
+          emptyDir: { sizeLimit: 32Mi }
+{{- end }}

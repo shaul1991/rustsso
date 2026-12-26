@@ -1,0 +1,11 @@
+# Allowlist: the build context is exactly what the Dockerfile needs.
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!next.config.ts
+!postcss.config.mjs
+!src/
+**/.env
+**/.env.*
+**/.DS_Store

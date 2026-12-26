@@ -1,0 +1,34 @@
+[package]
+name = "sso-oidc"
+description = "OAuth 2.1 / OpenID Connect provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+aws-lc-rs.workspace = true
+axum.workspace = true
+# Same release sso-crypto uses; base64url for opaque codes and refresh tokens.
+base64 = "0.23"
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+sso-crypto = { path = "../sso-crypto" }
+sso-domain = { path = "../sso-domain" }
+sso-storage = { path = "../sso-storage" }
+time.workspace = true
+# `sync`: a replayed authorization code waits for the outcome of its first redemption.
+# `rt`, `time`: Back-Channel Logout delivery runs off the request, with timeouts and backoff.
+# `net`, `io-util`: a `backchannel_logout_uri` is resolved here, and called on loopback in tests.
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

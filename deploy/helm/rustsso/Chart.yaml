@@ -1,0 +1,11 @@
+apiVersion: v2
+name: rustsso
+description: rustsso API (OAuth 2.1 / OIDC, machine identities) and its optional admin console
+type: application
+# Chart version. appVersion is the image tag used when image.tag is empty.
+version: 0.1.0
+appVersion: "1.0.0-rc.1"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/shaul1991/rustsso
+sources:
+  - https://github.com/shaul1991/rustsso

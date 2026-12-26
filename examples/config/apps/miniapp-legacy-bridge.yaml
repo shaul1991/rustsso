@@ -1,0 +1,26 @@
+# 기존 운영 서비스를 API Key에서 OIDC로 옮기는 동안 쓰는 Strangler 브리지.
+schema_version: 1
+app_id: miniapp-legacy-bridge
+realm: ecosystem
+tier: first_party
+
+region_policy:
+  supported_regions: ["KR"]
+  allowed_countries: ["KR"]
+  cross_region_access: deny
+
+auth_methods: ["passkey"]
+
+oidc:
+  pkce_required: true
+  pkce_method: S256
+  audience: "api:miniapp-legacy-bridge"
+  access_token_ttl_sec: 600
+  refresh_token_rotation: true
+  redirect_uris: ["https://legacy.example.com/auth/callback"]
+  allowed_scopes: ["openid", "legacy:orders:read"]
+
+legacy_migration:
+  allow_inbound_api_key: true
+  sunset_date: 2027-06-30                                     # Inbound API Key 강제 만료일
+  outbound_key_refs: ["secret://cell-kr/legacy-erp-api"]

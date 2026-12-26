@@ -1,0 +1,39 @@
+[package]
+name = "sso-mcp"
+description = "Read-only MCP control plane with human-in-the-loop approval gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+aws-lc-rs.workspace = true
+# Inherits the workspace feature list, which leaves `chrono` out.
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sqlx.workspace = true
+sso-crypto = { path = "../sso-crypto" }
+sso-domain = { path = "../sso-domain" }
+sso-policy = { path = "../sso-policy" }
+sso-storage = { path = "../sso-storage" }
+thiserror.workspace = true
+time.workspace = true
+# Webhook delivery: DNS resolution, the loopback transport, timeouts and backoff.
+tokio = { workspace = true, features = ["net", "time", "io-util"] }
+uuid.workspace = true
+
+# Handle-relative `openat` with `O_NOFOLLOW`, through a safe API (this crate forbids unsafe).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[lints]
+workspace = true

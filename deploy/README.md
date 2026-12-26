@@ -1,0 +1,212 @@
+# rustsso Phase 1 배포
+
+기존 Caddy 뒤에 `rustsso serve`와 전용 PostgreSQL 16을 올려, 머신 신원(NHI)의 토큰 발급과 자원 서버의 토큰 조회(introspection)만 외부에 여는 절차다.
+
+| 파일 | 역할 |
+| --- | --- |
+| `../Dockerfile`, `build-arm64.sh` | `linux/arm64` 이미지 빌드와 전송용 tar 생성 |
+| `docker-compose.auth.yml`, `.env.auth.example` | `rustsso-api` + `rustsso-postgres` |
+| `Caddyfile.auth.example` | 외부에 여는 경로 allowlist |
+| `apply-migrations.sh` | 롤·스키마·`jti` 저장소·로그인 비밀번호 적용과 검증 |
+| `backup.sh`, `restore-check.sh`, `table-counts.sql` | 백업과 복원 검증 |
+
+아래 명령은 저장소 루트에서 실행한다. `dc`는 다음 줄임이다.
+
+```sh
+dc() { docker compose --env-file deploy/.env.auth -f deploy/docker-compose.auth.yml "$@"; }
+```
+
+## 구성
+
+- **호스트 포트 없음.** Caddy는 자신의 Docker 네트워크(`CADDY_DOCKER_NETWORK`)로 `rustsso-api:8080`에 닿는다. PostgreSQL은 외부 경로가 없는 `rustsso_internal`에만 붙는다.
+- **`rustsso-api`**: uid `10001`, 읽기 전용 루트 파일시스템, `cap_drop: ALL`, `no-new-privileges`, 512MB·0.5 CPU. 설정·키는 읽기 전용 바인드 마운트로만 받는다.
+- **`rustsso-postgres`**: `postgres:16-alpine`, 볼륨 `rustsso_pg_data`, 1GB·0.25 CPU, `max_connections=40`(API는 최대 21개를 쓴다).
+- **DB 롤 분리**
+
+  | 롤 | 용도 | 접속 |
+  | --- | --- | --- |
+  | `postgres` | 부트스트랩 슈퍼유저. 롤 생성, 백업 | 스크립트가 컨테이너 내부 소켓으로만 |
+  | `rustsso_owner` | 스키마 소유자, 마이그레이션. 슈퍼유저·`CREATEROLE`·`BYPASSRLS` 아님 | 비밀번호가 없어 내부 소켓으로만 |
+  | `rustsso_app` | 요청 처리. 강제 RLS 아래에서만 읽고 쓴다 | `DATABASE_URL` |
+  | `rustsso_realm_admin` | 테넌트를 넘는 흐름, `jti` 재사용 방지 저장소 | `RUSTSSO_REALM_ADMIN_DATABASE_URL` |
+
+## 1. 이미지 빌드와 전송
+
+서버에서는 Rust를 컴파일하지 않는다. Apple Silicon(M1/M4)이나 CI에서 빌드해 옮긴다.
+
+```sh
+SAVE_DIR=dist deploy/build-arm64.sh                 # rustsso:<커밋 12자> + dist/*.tar.gz, *.sha256
+scp dist/rustsso-<tag>-arm64.tar.gz* <target-host>:/tmp/
+ssh <target-host> 'cd /tmp && sha256sum -c rustsso-<tag>-arm64.tar.gz.sha256 \
+    && gunzip -c rustsso-<tag>-arm64.tar.gz | docker load'
+```
+
+이미지에는 바이너리와 정책 파일만 있다. 설정·키·접속 문자열은 들어 있지 않다.
+
+## 2. 서버 준비
+
+`deploy/.env.auth.example`을 `deploy/.env.auth`로 복사하고(`chmod 600`) 값을 채운다. 비밀번호 세 개는 각각 `openssl rand -hex 32`로 만든다. `RUSTSSO_IMAGE`에는 1단계에서 올린 태그를 적는다.
+
+`RUSTSSO_STATE_DIR`(기본 `/opt/rustsso`) 아래 세 디렉터리를 만든다.
+
+| 디렉터리 | 내용 | 소유·권한 |
+| --- | --- | --- |
+| `config/` | `realms/`, `apps/`, `partners/`, `nhi/` YAML. `examples/config`에서 시작해 `rustsso check`로 검사한다 | uid `10001`이 읽을 수 있으면 된다 |
+| `secrets/` | `realms/<realm>/signing.pk8`, `realms/<realm>/mac.key`, `re-enrollment.key`, `subject-digest.key` | 디렉터리 `0700`, 파일 `0600`, 모두 `10001:10001` |
+| `registry/` | `nhi-keys.json`, `resource-servers.json` | 위와 같음 |
+
+`serve`는 `secrets/`와 `registry/`의 파일이 `0600`/`0400`이 아니거나, uid `10001`이 읽을 수 없거나, 심볼릭 링크를 거치면 기동을 거부한다. `config/`가 선언한 realm마다 키가 있어야 한다.
+
+```sh
+S=/opt/rustsso
+sudo install -d -m 0755 $S $S/config
+sudo cp -R examples/config/. $S/config/
+sudo install -d -m 0700 $S/secrets $S/secrets/realms $S/registry
+for realm in admin ecosystem; do                    # config/realms 의 realm 전부
+    sudo install -d -m 0700 $S/secrets/realms/$realm
+    sudo openssl genpkey -algorithm ed25519 -outform DER -out $S/secrets/realms/$realm/signing.pk8
+    sudo openssl rand -out $S/secrets/realms/$realm/mac.key 32
+done
+sudo openssl rand -out $S/secrets/re-enrollment.key 32
+sudo openssl rand -out $S/secrets/subject-digest.key 32
+```
+
+### 머신 신원과 자원 서버 등록
+
+에이전트 쪽에서 Ed25519 키를 만들고 공개키만 넘겨받는다. 개인키는 에이전트를 떠나지 않는다.
+
+```sh
+openssl genpkey -algorithm ed25519 -out agent.pem
+openssl pkey -in agent.pem -pubout -outform DER | tail -c 32 | base64 | tr '+/' '-_' | tr -d '='   # JWK x
+uuidgen | tr A-Z a-z                                # nhi_id (소문자 UUID)
+```
+
+하위 자원 서버(downstream resource server)의 비밀값은 `openssl rand -base64 32`로 만들고, 파일에는 그 SHA-256만 적는다(`printf %s "$SECRET" | sha256sum`).
+
+```json
+// registry/nhi-keys.json
+[{"realm": "ecosystem", "nhi_id": "<nhi_id>",
+  "keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "agent-1", "x": "<x>"}]}]
+// registry/resource-servers.json
+[{"realm": "ecosystem", "audience": "api:example", "secret_sha256": "<hex 64자>"}]
+```
+
+실제 파일에는 주석을 넣지 않는다. 마지막으로 소유자와 권한을 맞춘다. 두 파일은 기동할 때 한 번 읽으므로, 고친 뒤에는 `dc restart rustsso-api`가 필요하다.
+
+```sh
+sudo chown -R 10001:10001 $S/secrets $S/registry
+sudo find $S/secrets $S/registry -type f -exec chmod 0600 {} +
+```
+
+## 3. 기동
+
+```sh
+dc up -d rustsso-postgres
+deploy/apply-migrations.sh
+```
+
+`apply-migrations.sh`는 다시 실행해도 안전하다. `migrations/*.sql`을 `rustsso_owner`로, 파일마다 한 트랜잭션(`ON_ERROR_STOP`, `lock_timeout=5s`)으로 적용하고, `sso_storage::run_migrations`(sqlx)와 같은 `_sqlx_migrations` 기록(SHA-384 체크섬)을 남긴다. 이어서 `jti` 저장소를 만들고, 두 런타임 롤의 로그인 비밀번호를 `.env.auth` 값으로 맞춘 뒤, 결과를 검사한다. `assert_legal_hold_vault_isolated()`를 실행하고, 세 그룹 롤의 테이블 단위 권한과 컬럼 단위 권한(`audit_events`의 `INSERT` 9개 컬럼 포함)이 마이그레이션 `0001`~`0006`이 준 것과 정확히 같은지, RLS 대상 테이블이 모두 활성(`relrowsecurity`)이면서 강제(`relforcerowsecurity`)인지, 롤 속성·멤버십·소유자가 맞는지 본다. 권한이 하나 많아도 하나 적어도 어긋난 항목을 출력하고 0이 아닌 값으로 끝난다. 테이블이나 권한을 더하는 마이그레이션을 추가할 때는 이 검사도 함께 고친다.
+
+`0005_totp_mfa.sql`은 TOTP 2단계 인증 등록 테이블(`totp_enrollments`)을, `0006_user_portal_sessions.sql`은 최종 사용자 포털 세션과 가입 초대 테이블(`user_portal_sessions`, `realm_signup_invites`)을 더한다. 셋 다 강제 RLS이고 `rustsso_app`만 `SELECT`·`INSERT`·`UPDATE`할 수 있다. 테이블이 있다고 기능이 켜지는 것은 아니다. 운영자 TOTP에는 admin 리스너와 `RUSTSSO_TOTP_ENCRYPTION_KEY`가 필요하고, 포털 라우터는 `serve`가 아직 마운트하지 않는다. 이 디렉터리의 compose는 둘 다 설정하지 않는다.
+
+저장소에는 아직 설정을 DB에 반영하는 `apply` 명령이 없다. Phase 1에 필요한 행은 `rustsso_owner`로 직접 넣는다. 강제 RLS는 소유자에게도 적용되므로 realm을 지정한다.
+
+```sh
+dc exec -T rustsso-postgres psql -X -v ON_ERROR_STOP=1 --single-transaction -U rustsso_owner -d rustsso <<'SQL'
+INSERT INTO realms (realm_id, kind, mfa_policy, session_idle_sec, allow_self_recovery)
+VALUES ('admin', 'workforce_admin', 'required_passkey', 900, FALSE),
+       ('ecosystem', 'ecosystem', 'optional_step_up', 1800, TRUE)
+ON CONFLICT (realm_id) DO NOTHING;
+SELECT set_config('app.realm_id', 'ecosystem', TRUE);
+-- 토큰의 aud가 될 API
+INSERT INTO clients (client_id, realm_id, tier, audience, redirect_uris, allowed_scopes,
+                     region_policy_json, auth_methods, access_ttl_sec, config_sha256)
+VALUES ('example-api', 'ecosystem', 'first_party', 'api:example', '{}', '{example:tasks:read}',
+        '{"supported_regions": ["KR"], "cross_region_access": "deny"}', '{passkey}', 300, repeat('0', 64));
+-- 신원의 소유자. 비활성이 되면 신원은 영구 회수된다.
+INSERT INTO subjects (sub, realm_id, status, home_region, declared_country)
+VALUES ('<owner_sub UUID>', 'ecosystem', 'active', 'KR', 'KR');
+INSERT INTO nhi_principals (nhi_id, realm_id, kind, name, owner_sub, allowed_scopes,
+                            allowed_audiences, expires_at)
+VALUES ('<nhi_id>', 'ecosystem', 'ai_agent', 'example-agent', '<owner_sub UUID>',
+        '{example:tasks:read}', '{api:example}', now() + interval '90 days');
+SQL
+dc up -d
+dc ps                                               # 둘 다 healthy
+dc logs rustsso-api | grep 'rustsso is serving'     # machine_identities=true resource_servers=true
+```
+
+## 4. Caddy
+
+`Caddyfile.auth.example`의 사이트 블록을 기존 Caddyfile에 넣고, Caddy 환경에 `AUTH_DOMAIN`을 주거나 자리표시자를 호스트 이름으로 바꾼 뒤 reload한다. 통과하는 경로는 아래가 전부이고 나머지는 Caddy가 404로 답한다(`/metrics`, `/admin/v1`, authorize, revoke, logout, impersonation, webauthn, recovery, pdp, scim 포함). 비교 대상은 Caddy가 정리하기 전의 요청 원문이라, `//`, `/./`, `/../`, 퍼센트 인코딩, 역슬래시, 쿼리 문자열이 붙은 요청은 업스트림에 닿지 않고 404다.
+
+| 메서드 | 경로 |
+| --- | --- |
+| `GET` | `/healthz`, `/readyz` |
+| `GET` | `/realms/{realm}/.well-known/openid-configuration`, `/realms/{realm}/.well-known/jwks.json` |
+| `POST` | `/realms/{realm}/oauth2/token`, `/realms/{realm}/oauth2/introspect` |
+
+```sh
+curl -s https://$AUTH_DOMAIN/readyz                                          # {"status":"ready"}
+curl -s https://$AUTH_DOMAIN/realms/ecosystem/.well-known/openid-configuration
+curl -s -o /dev/null -w '%{http_code}\n' https://$AUTH_DOMAIN/metrics        # 404
+```
+
+## 5. 하위 자원 서버 연동
+
+에이전트는 `private_key_jwt`로 토큰을 받는다. assertion은 헤더 `{"alg":"EdDSA","kid":"<등록한 kid>"}`, 클레임 `iss` = `sub` = `nhi_id`, `aud` = `https://<AUTH_DOMAIN>/realms/ecosystem/oauth2/token` 하나, 매번 새 `jti`, `exp`는 5분 이내다. 같은 assertion은 한 번만 쓸 수 있고 두 번째는 401이다.
+
+```sh
+curl -s https://$AUTH_DOMAIN/realms/ecosystem/oauth2/token \
+    -d grant_type=client_credentials -d audience=api:example -d scope=example:tasks:read \
+    -d client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+    --data-urlencode client_assertion="$ASSERTION"
+```
+
+자원 서버에는 다음 값을 설정한다. 설정 이름은 자원 서버의 구현에 따른다.
+
+| 항목 | 값 |
+| --- | --- |
+| 조회 엔드포인트 | `https://<AUTH_DOMAIN>/realms/ecosystem/oauth2/introspect` |
+| 조회용 비밀값 | `resource-servers.json`에 SHA-256을 적은 비밀값 원문 |
+| 허용할 issuer | `https://<AUTH_DOMAIN>/realms/ecosystem` |
+| 허용할 audience | `api:example` |
+| 주체 대응표 | 조회 응답의 `iss`, `client_id`, `sub`(둘 다 `nhi_id`)를 자원 서버 자신의 테넌트·주체에 잇는 표 |
+
+자원 서버는 `Authorization: Bearer <비밀값>`으로 조회한다. 자기 `audience`의 토큰에만 `active: true`를 받고, 자격 증명이 없거나 틀리면 401이다.
+
+## 6. 백업과 복원
+
+```sh
+deploy/backup.sh /var/backups/rustsso               # .dump, .counts, .globals.sql (모두 0600)
+deploy/restore-check.sh /var/backups/rustsso/rustsso-<UTC>.dump
+```
+
+- `backup.sh`는 한 스냅샷에서 `pg_dump -Fc`와 테이블별 행 수(`.counts`)를 뜨고, 롤 정의(`.globals.sql`, 비밀번호 제외)를 함께 남긴 뒤 `pg_restore --list`로 덤프를 다시 읽어 확인한다. 강제 RLS 때문에 슈퍼유저로 컨테이너 내부 소켓에서 실행하며, 비밀번호는 쓰지 않는다.
+- 암호화: `BACKUP_ENCRYPT_CMD='age -r age1...'` 또는 `'gpg --encrypt -r <KEYID>'`를 주면 `.dump.enc`만 남긴다. 검증할 때는 `BACKUP_DECRYPT_CMD='age -d -i key.txt'`처럼 짝을 준다.
+- 작업은 백업 디렉터리 밖의 임시 디렉터리(`$TMPDIR`, `0700`, 덤프 크기만큼 여유 필요)에서 하고 완성된 파일만 옮긴다. 암호화할 때 평문 덤프는 백업 디렉터리에 들어가지 않으며, 어느 단계에서 실패하든 백업 디렉터리에는 이번 실행의 파일이 남지 않는다.
+- `restore-check.sh`는 네트워크·볼륨 없는 일회용 `postgres:16-alpine`에 복원해 `.counts`와 비교하고, 성공·실패와 무관하게 컨테이너를 지운다. 모두 일치할 때만 0으로 끝난다. 운영 스택은 건드리지 않는다.
+- 백업 파일은 서버 밖에도 둔다. 덤프에는 서명 키와 등록 파일이 없으므로 `secrets/`와 `registry/`는 따로 보관한다.
+
+빈 볼륨으로 실제 복원:
+
+```sh
+dc stop rustsso-api
+dc up -d rustsso-postgres
+B=/var/backups/rustsso/rustsso-<UTC>
+dc exec -T rustsso-postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -f - <$B.globals.sql
+dc exec -T rustsso-postgres pg_restore -U postgres -d rustsso --exit-on-error --single-transaction <$B.dump
+deploy/apply-migrations.sh                          # 소유권·비밀번호 재설정과 검증
+dc up -d
+```
+
+## 7. 롤백
+
+| 상황 | 조치 |
+| --- | --- |
+| 새 이미지가 문제 | `.env.auth`의 `RUSTSSO_IMAGE`를 이전 태그로 되돌리고 `dc up -d rustsso-api`. 이전 이미지는 서버에서 지우지 않는다 |
+| 마이그레이션 뒤 문제 | 마이그레이션은 전진만 한다. 적용 전에 `backup.sh`를 실행해 두고, 되돌릴 때는 위의 실제 복원 절차를 쓴다 |
+| 연동만 끊기 | 자원 서버에서 NHI 토큰 수락을 끈다. rustsso는 그대로 둔다 |
+| 신원 하나 회수 | `UPDATE nhi_principals SET revoked_at = now() WHERE nhi_id = '...'`(`rustsso_owner`, realm 지정). 즉시 적용되고 되돌릴 수 없다. 키는 `nhi-keys.json`에서 지우고 재시작한다 |
+| 자원 서버 비밀값 교체 | 같은 `audience`로 새 항목을 추가하고 재시작, 자원 서버의 비밀값을 바꾼 뒤 옛 항목을 지우고 재시작 |
+| 외부 차단 | Caddy에서 사이트 블록을 빼고 reload하거나 `dc stop rustsso-api` |

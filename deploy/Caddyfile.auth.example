@@ -1,0 +1,40 @@
+# rustsso Phase 1 site block for the existing Caddy (same Docker network as rustsso-api).
+# Set AUTH_DOMAIN in Caddy's environment, or replace the placeholder with the host name.
+#
+# Only the routes Phase 1 needs are forwarded, each with its own method. Everything else
+# `rustsso serve` mounts (/metrics, /admin/v1, authorize, revoke, logout, impersonation, webauthn,
+# recovery, pdp, delegations, scim) answers 404 here and never reaches the upstream.
+{$AUTH_DOMAIN:auth.example.com} {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# Matched against the request target as it was sent, before Caddy cleans it: a path
+	# with `//`, `/./`, `/../`, a percent-escape, a backslash or a query string is not one
+	# of these, and is answered here without reaching the upstream.
+	@read {
+		method GET HEAD
+		expression `{http.request.orig_uri}.matches("^/(healthz|readyz|realms/[a-z][a-z0-9_-]{0,62}/[.]well-known/(openid-configuration|jwks[.]json))$")`
+	}
+	@oauth {
+		method POST
+		expression `{http.request.orig_uri}.matches("^/realms/[a-z][a-z0-9_-]{0,62}/oauth2/(token|introspect)$")`
+	}
+
+	handle @read {
+		reverse_proxy rustsso-api:8080
+	}
+	handle @oauth {
+		request_body {
+			max_size 256KB
+		}
+		reverse_proxy rustsso-api:8080
+	}
+	handle {
+		respond 404
+	}
+}

@@ -1,0 +1,47 @@
+{{- $name := include "rustsso.fullname" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "rustsso.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "rustsso.selector" (dict "ctx" . "component" "api") | nindent 4 }}
+  ports:
+    - { name: http, port: {{ .Values.service.port }}, targetPort: http }
+{{- if .Values.admin.enabled }}
+---
+# The admin listener has a Service of its own, always ClusterIP: route nothing public to it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-admin
+  labels:
+    {{- include "rustsso.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "rustsso.selector" (dict "ctx" . "component" "api") | nindent 4 }}
+  ports:
+    - { name: admin, port: 8081, targetPort: admin }
+{{- end }}
+{{- if .Values.console.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-console
+  labels:
+    {{- include "rustsso.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console
+spec:
+  type: {{ .Values.console.service.type }}
+  selector:
+    {{- include "rustsso.selector" (dict "ctx" . "component" "console") | nindent 4 }}
+  ports:
+    - { name: http, port: {{ .Values.console.service.port }}, targetPort: http }
+{{- end }}
