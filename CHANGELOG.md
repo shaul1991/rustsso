@@ -2,6 +2,32 @@
 
 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따른다. 괄호 안 번호는 이 저장소의 PR이다.
 
+## [1.1.0] — 미배포
+
+v1.0의 라이브러리 모듈을 `rustsso serve`에 연결했다. **모두 기본 꺼짐**이며, 스위치를 켜지 않은 배포의 경로와 응답은 v1.0.0과 같다. 켰는데 설정이 일부만 있거나 틀리면 기동을 거부한다.
+
+### 추가
+
+- **포털과 대화형 OIDC** (`RUSTSSO_PORTAL_ENABLED`): `/auth/v1/*`, `/account/v1/*`, 브라우저용 `GET /oauth2/authorize`(로그인 → 동의 → 코드)와 `GET /oauth2/logout`. 로그아웃은 Logout Token을 HTTPS로 전달하고 결과를 감사 이벤트로 남긴다. `RUSTSSO_PORTAL_SIGNUP_MODES`(기본 전부 `closed`)와 `RUSTSSO_PORTAL_POST_LOGOUT_URIS`로 realm별 가입 방식과 클라이언트별 로그아웃 후 URI를 정한다. 비밀 디렉터리에 `pii-kek.key`와 `email-hash.key`가 필요하다.
+- **외부 IdP 로그인** (`RUSTSSO_EXTERNAL_IDP_ENABLED`): OIDC(PKCE `S256`, `state`, `nonce`)의 시작·콜백 경로와 SAML 2.0 ACS 경로. 등록된 제공자는 포털 `config`의 `external_idps`로 나가 `/login`에 버튼으로 보인다. 이메일로 계정을 연결하지 않는다.
+- **승인된 변경의 적용** (`RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`): `POST /admin/v1/realms/{realm}/policy-requests/{id}/apply`가 `PgChangeApplier`를 별도 DB 롤(`RUSTSSO_APPLY_DATABASE_URL`)로 실행한다.
+- **JWKS 회전** (`RUSTSSO_JWKS_ROTATION_ENABLED`): `/admin/v1/keys/jwks-status`, `/rotate`, `/{kid}/retire`. 결과는 공개 `jwks.json`과 서명에 즉시 반영된다. 대상은 운영자 realm의 키뿐이다.
+- **SIEM 웹훅** (`RUSTSSO_AUDIT_WEBHOOK_URL`, `RUSTSSO_AUDIT_WEBHOOK_SECRET`): 커밋된 admin 감사 이벤트(세션, NHI 회수, 승인, 적용, 키 회전, 본인 보안 설정)를 HMAC-SHA256으로 서명해 HTTPS로 보낸다.
+- `HostPorts::with_saml_verifier`: `serve`를 라이브러리로 쓰는 호스트가 XML-DSig 검증기를 넣는 자리.
+- `sso_oidc::router_without_authorize`: `authorize`를 직접 처리하는 호스트용 라우터.
+
+### 변경
+
+- `HostPorts::from_env`가 비밀 디렉터리 경로를 두 번째 인자로 받고, `AppParts`에 `portal`, `external_idp`, `ops` 필드가 생겼다(라이브러리 사용자에게만 해당).
+
+### 알려진 제한
+
+- 진행 중인 동의·가입·외부 로그인, 회전된 키, 웹훅 대기열은 프로세스 메모리에 있다. 이 기능을 켜면 인스턴스 하나로 운영한다. 재시작하면 회전된 키는 사라지고 `signing.pk8`로 다시 서명한다.
+- 배포 바이너리에는 XML-DSig 검증기가 없어 SAML 제공자를 등록하면 기동하지 않는다.
+- 웹훅은 최선 노력 전송이다. 대기열(256건)이 차거나 프로세스가 끝나면 잃는다. 원본 기록은 `audit_events`다.
+- 포털은 `ecosystem` realm만 서비스한다. 운영자 realm의 대화형 로그인은 admin 리스너에만 있다.
+- `apps/account`의 외부 IdP 버튼은 `next`를 넘기지 않아, 로그인 뒤 요청한 앱이 아니라 `/account/security`로 간다.
+
 ## v1.0.0-rc.1 — 미배포
 
 첫 릴리스 후보다. 태그를 찍기 전까지 크레이트 버전은 `0.1.0`이고 `rustsso --version`도 그렇게 답한다. 아직 없는 기능은 [`README.md`](README.md#아직-없는-것)에 있다.

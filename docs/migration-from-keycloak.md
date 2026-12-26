@@ -2,7 +2,7 @@
 
 Keycloak을 쓰는 조직이 rustsso로 옮길 때의 개념 대응과 단계별 병행 운영 절차다.
 
-> rustsso 쪽 내용은 커밋 `97f768e`의 코드로 작성했고, 이후 `6657035`까지 병합된 기능을 반영했다. Keycloak 쪽 용어와 동작은 일반적으로 알려진 내용이며 이번 작업에서 공식 문서로 다시 확인하지 않았다(`unverified`). 사용하는 Keycloak 버전의 문서와 실제 realm export로 대조한 뒤 진행한다.
+> rustsso 쪽 내용은 v1.1.0 준비 시점의 코드를 기준으로 한다. Keycloak 쪽 용어와 동작은 일반적으로 알려진 내용이며 이번 작업에서 공식 문서로 다시 확인하지 않았다(`unverified`). 사용하는 Keycloak 버전의 문서와 실제 realm export로 대조한 뒤 진행한다.
 
 ## 먼저 판단할 것
 
@@ -10,14 +10,15 @@ rustsso는 Keycloak의 대체품 전체가 아니다. 아래에 해당하면 지
 
 | 필요한 것 | rustsso의 상태 |
 | --- | --- |
-| 브라우저 로그인 화면과 테마 | 화면(`apps/account`), 포털 API(`build_portal_router`), 동의 엔진은 있지만 `serve`가 연결하지 않는다. 직접 배선하지 않으면 `/oauth2/authorize`는 `login_required`로 끝난다. 테마 기능은 없다 |
+| 브라우저 로그인 화면과 테마 | `RUSTSSO_PORTAL_ENABLED=true`로 `serve`의 포털과 대화형 `authorize`를 켜고 `apps/account`를 함께 띄운다(기본 꺼짐, 인스턴스 하나). 켜지 않으면 `/oauth2/authorize`는 `login_required`로 끝난다. 테마 기능은 없다 |
 | 비밀번호·OTP(TOTP) 로그인 | 비밀번호 로그인은 없다. 1차 수단은 Passkey이고 TOTP는 2단계로만 쓴다. 로그인 단계로 요구하는 것은 포털 라우터이고, 운영자 콘솔에서는 등록·확인·해제만 한다 |
 | LDAP·Kerberos 사용자 연합, 사용자 정의 SPI | 없다 |
-| SAML IdP 역할(rustsso가 assertion 발급) | 없다. SAML은 테넌트 IdP로부터 받는 쪽(브로커)만 있다 |
+| SAML IdP 역할(rustsso가 assertion 발급) | 없다. SAML은 외부 IdP로부터 받는 쪽만 있고, 그마저 XML-DSig 검증기를 호스트가 넣어야 한다. 배포 바이너리만으로는 SAML 로그인을 쓸 수 없다 |
+| 로그인 기능의 다중 인스턴스 | 없다. 진행 중인 가입·동의·외부 로그인이 프로세스 메모리에 있다 |
 | confidential 클라이언트(시크릿), implicit·password grant | 없다. 사람용 클라이언트는 public + PKCE `S256`, 머신은 `private_key_jwt` |
 | realm·클라이언트를 만드는 Admin REST API | 없다. 선언형 번들과 SQL이다 |
 
-반대로 **머신 간 호출과 AI 에이전트 신원**은 호스트 계층 없이 지금 동작한다. 그래서 권하는 순서는 Service Account를 먼저 옮기고, 사람 로그인은 Keycloak에 두는 것이다.
+반대로 **머신 간 호출과 AI 에이전트 신원**은 추가 스위치 없이 동작하고 여러 인스턴스에서도 재사용이 막힌다. 그래서 권하는 순서는 Service Account를 먼저 옮기고, 사람 로그인은 그다음에 옮기는 것이다.
 
 ## 개념 대응표
 
@@ -33,17 +34,19 @@ rustsso는 Keycloak의 대체품 전체가 아니다. 아래에 해당하면 지
 | Token introspection (client 자격 증명) | `POST /realms/{realm}/oauth2/introspect` | 자원 서버가 자기 비밀값(`Authorization: Bearer`)으로 인증하고 자기 audience의 토큰만 본다 |
 | Token exchange | RFC 8693 교환 | 같은 realm 안에서 좁히기만 한다. `act` 체인 최대 3단계 |
 | Impersonation | 읽기 전용 impersonation(`imp_ro`) | 사람 승인, 사건 번호, 최대 900초, 읽기 스코프만 |
-| Identity Provider(브로커링) | `partners/<id>.yaml` + `sso-federation` | 테넌트별 OIDC·SAML IdP, 이메일 도메인 제한. 이메일로 계정을 병합하지 않는다(`OPA-04`). 외부 OIDC IdP 브로커와 SAML 2.0 브리지는 라이브러리이며 로그인 경로, HTTPS 전송, XML 서명 검증기를 호스트가 채워야 한다 |
+| Identity Provider(브로커링) | 외부 IdP 제공자 파일(`RUSTSSO_EXTERNAL_IDP_CONFIG_PATH`), 테넌트용은 `partners/<id>.yaml` + `sso-federation` | OIDC는 `serve`에서 동작한다(PKCE, 기본 꺼짐, 포털 필요). 등록한 제공자는 `/login`에 버튼으로 나온다. 이메일로 계정을 병합하지 않는다(`OPA-04`). SAML은 XML 서명 검증기를 넣은 호스트에서만 동작한다 |
 | Groups, Realm/Client roles | 테넌트 멤버십 + 권한, `sso-pdp` | 역할 매퍼가 아니라 인가 결정 API(`/realms/{realm}/pdp/evaluate`)로 판정 |
 | Required action: Configure OTP | `sso-webauthn` TOTP | RFC 6238, SHA-1·6자리·30초. 등록 정보는 옮기지 않고 새로 등록한다. 키(`RUSTSSO_TOTP_ENCRYPTION_KEY`)가 없으면 운영자용 TOTP 경로는 503이다 |
-| Account Console | `apps/account`의 `/account/security` | Passkey, TOTP, 복구 코드, 세션, 외부 계정. 포털 라우터를 마운트해야 동작한다 |
-| User registration | `/signup` + `realm_signup_invites` | realm마다 닫힘(기본)·초대·공개. 역시 포털 라우터가 필요하다 |
-| Realm 키 회전 | `sso-crypto`의 `KeyRotationManager` | 무중단 회전 절차를 가진 라이브러리. `serve`에는 연결되어 있지 않다 |
+| Account Console | `apps/account`의 `/account/security` | Passkey, TOTP, 복구 코드, 세션, 외부 계정. `RUSTSSO_PORTAL_ENABLED`가 필요하다 |
+| User registration | `/signup` + `realm_signup_invites` | realm마다 닫힘(기본)·초대·공개(`RUSTSSO_PORTAL_SIGNUP_MODES`) |
+| Valid post logout redirect URIs | `RUSTSSO_PORTAL_POST_LOGOUT_URIS` | 클라이언트별 `https://` URI 목록. 정확히 일치해야 한다 |
+| Backchannel logout URL | `oidc.backchannel_logout_uri` | 포털의 `GET /oauth2/logout`이 끝낸 세션의 RP에 Logout Token을 보낸다. 공개 주소의 HTTPS만, 최대 3회 시도 |
+| Realm 키 회전 | `/admin/v1/keys/rotate`, `/admin/v1/keys/{kid}/retire` | `RUSTSSO_JWKS_ROTATION_ENABLED`(기본 꺼짐). 운영자 realm의 키만, 메모리에서만 회전한다. 재시작하면 `signing.pk8`로 돌아간다. 다른 realm은 키 파일 교체와 재시작 |
 | Required action: WebAuthn | `sso-webauthn` Passkey | 사용자 검증 필수. `workforce_admin` realm은 Passkey 필수이고 셀프 복구가 없다(`OPA-06`) |
 | Admin Console | `apps/console` | 조회(realm, 클라이언트, NHI, 자원 서버, 감사 triage, 정책 요청)와 변경 2종(NHI 회수, 정책 요청 승인), 운영자 본인의 Passkey·TOTP 관리(`/security`) |
-| realm export/import, 선언형 도구 | `rustsso check`, `plan`, `drift` | 번들을 가드레일 `OPA-01`~`OPA-12`로 평가하고 `config_sha256`으로 드리프트를 본다. `apply` 명령은 아직 없다(반영 로직 `PgChangeApplier`는 라이브러리에만 있다) |
-| Events(로그인·admin 이벤트) | `audit_events` | 추가 전용(WORM). 갱신·삭제 불가. SIEM 전송용 `WebhookDispatcher`는 라이브러리이며 HTTPS 전송을 호스트가 넣어야 한다 |
-| Infinispan 캐시(세션, 1회용 토큰) | PostgreSQL | 별도 캐시 클러스터가 없다. 상태는 모두 DB에 있다 |
+| realm export/import, 선언형 도구 | `rustsso check`, `plan`, `drift` | 번들을 가드레일 `OPA-01`~`OPA-12`로 평가하고 `config_sha256`으로 드리프트를 본다. 승인된 realm·클라이언트 변경은 admin API의 적용 경로로 반영한다(`RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`, 기본 꺼짐). CLI `apply` 명령은 없다 |
+| Events(로그인·admin 이벤트) | `audit_events` | 추가 전용(WORM). 갱신·삭제 불가. admin 이벤트는 서명된 HTTPS 웹훅으로 SIEM에 보낼 수 있다(`RUSTSSO_AUDIT_WEBHOOK_URL`, 기본 꺼짐, 최선 노력) |
+| Infinispan 캐시(세션, 1회용 토큰) | PostgreSQL | 별도 캐시 클러스터가 없다. 세션·토큰·`jti`는 DB에 있다. 포털과 외부 IdP의 진행 중 상태만 프로세스 메모리에 있다 |
 
 ## 설정을 옮기는 방법
 
@@ -86,7 +89,7 @@ Keycloak 기본값과 달라 자주 걸리는 것:
 
 **3단계 — Service Account를 하나씩 옮긴다.** 호출량이 적고 읽기만 하는 것부터 한다. NHI를 등록하고, 호출 측의 토큰 요청을 바꾸고, 자원 서버 로그에서 rustsso issuer로 들어오는 것을 확인한 뒤 Keycloak의 해당 클라이언트를 비활성화한다. 되돌리기: 호출 측 설정을 Keycloak으로 돌린다(Keycloak 클라이언트는 한 주기 동안 지우지 않는다).
 
-**4단계 — 사람 로그인.** `authorize`에 사용자를 넘겨 줄 호스트 계층과 Passkey 등록 경로가 준비된 뒤에만 진행한다. 화면(`apps/account`), 포털 라우터, 동의 엔진은 저장소에 있지만 `serve`에 연결되어 있지 않으므로, 배포된 `rustsso serve`만으로는 아직 할 수 없다. 무엇을 배선해야 하는지는 [`architecture.md`](architecture.md#serve가-아직-연결하지-않는-모듈)에 있다. 준비되면 테넌트 IdP 브로커(`partners/`)로 Keycloak을 상위 IdP로 두는 구성을 검토할 수 있으나, 이 조합은 이 저장소에서 검증하지 않았다. 사용자 비밀번호 해시는 옮기지 않는다. 사용자는 Passkey를 새로 등록한다.
+**4단계 — 사람 로그인.** `RUSTSSO_PORTAL_ENABLED`로 포털을 켜고 `apps/account`를 같은 origin에 배포한다. 필요한 키와 환경 변수, 프록시에 열 경로는 [`architecture.md`](architecture.md#11-기능-스위치-기본-꺼짐)에 있다. 인스턴스는 하나만 둔다. 사용자 비밀번호 해시는 옮기지 않으며, 사용자는 Passkey를 새로 등록한다(`invite_only` 또는 `open` 가입). 전환 기간에 Keycloak을 외부 OIDC IdP로 등록해 기존 계정으로 로그인하게 하는 구성도 가능하지만, 서명 알고리즘·클레임이 맞아야 하고 Keycloak과의 조합은 이 저장소에서 검증하지 않았다. 되돌리기: 스위치를 끄고 재시작하면 포털 경로는 404가 된다. 이미 옮긴 앱은 issuer를 Keycloak으로 되돌린다.
 
 **5단계 — Keycloak 축소.** 옮긴 클라이언트를 지우고, 자원 서버에서 Keycloak issuer 경로를 제거한다. 사람 로그인이 Keycloak에 남아 있는 동안은 두 IdP가 계속 공존한다.
 
