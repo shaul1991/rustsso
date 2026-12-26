@@ -15,6 +15,15 @@ pub enum Error {
     #[error("forbidden: {0}")]
     Forbidden(&'static str),
 
+    /// The session the caller acts in is not live any more: signed out, expired, or of a
+    /// subject that was suspended or signed out everywhere.
+    #[error("the session has ended")]
+    SessionEnded,
+
+    /// The session is live, but its last user verification is too old for this.
+    #[error("a fresh user verification is required")]
+    StepUpRequired,
+
     /// The configuration was evaluated and denied; nothing was planned or recorded.
     #[error("policy check failed: {}", rule_ids.join(", "))]
     PolicyDenied {
@@ -71,7 +80,8 @@ impl Error {
     #[must_use]
     pub fn status_code(&self) -> u16 {
         match self {
-            Self::PathNotAllowed | Self::Forbidden(_) => 403,
+            Self::SessionEnded => 401,
+            Self::PathNotAllowed | Self::Forbidden(_) | Self::StepUpRequired => 403,
             Self::RequestNotFound => 404,
             Self::Refused(_) | Self::DiffMismatch | Self::NoChanges => 409,
             Self::PolicyDenied { .. } | Self::Config(_) => 422,

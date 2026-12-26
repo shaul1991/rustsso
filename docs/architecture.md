@@ -1,6 +1,6 @@
 # 아키텍처
 
-커밋 `97f768e`의 코드로 작성했고, 이후 `6657035`까지 병합된 기능을 반영했다. 각 절 끝에 근거 파일을 적었다.
+v1.1.0 준비 시점의 코드를 기준으로 한다. 각 절 끝에 근거 파일을 적었다.
 
 ## 구성 요소
 
@@ -11,8 +11,10 @@
                                                     │
                                    PostgreSQL 16 ◀──┴── rustsso_app 풀 + rustsso_realm_admin 풀
 
-브라우저 ─▶ apps/account (Next.js BFF, :3000) ─▶ build_portal_router (/auth/v1, /account/v1)
-                                                 라이브러리 라우터. serve는 아직 마운트하지 않는다
+브라우저 ─▶ 포털 origin의 프록시 ─┬▶ apps/account (Next.js, :3000): 화면과 /api/bff/*
+                                  └▶ 공개 리스너 (:8080): /auth/v1/realms/*/{idp,saml}/*,
+                                     /realms/*/oauth2/{authorize,logout}   (1.1, 기본 꺼짐)
+              apps/account의 BFF ─▶ 공개 리스너의 /auth/v1, /account/v1
 ```
 
 `rustsso serve` 프로세스 하나가 리스너 두 개를 연다. 공개 리스너는 평문 HTTP이며 앞단 프록시가 TLS를 끝낸다. admin 라우트는 공개 라우터에 포함되지 않으므로 프록시 설정 실수로 노출되지 않는다.
@@ -27,37 +29,36 @@
 | `sso-crypto` | EdDSA/ES256 서명과 엄격한 검증, JWKS 회전 상태 기계와 `KeyRotationManager`, Argon2id, SHA-256, 사용자별 PII 데이터 키와 crypto-shredding. 프리미티브는 모두 `aws-lc-rs` | 없음 |
 | `sso-policy` | `realms/`·`apps/`·`partners/`·`nhi/` YAML 로더, `regorus`로 평가하는 가드레일 `OPA-01`~`OPA-12`, plan/diff/drift, JSON Schema | 파일 |
 | `sso-storage` | PostgreSQL 16 접근. realm/테넌트 트랜잭션, 마이그레이션, 감사 이벤트 추가 | DB |
-| `sso-oidc` | realm별 OAuth 2.1 / OIDC: discovery, JWKS, authorize(PKCE `S256`), token, introspect, revoke, logout, impersonation, NHI, `jti` 재사용 방지 저장소. 호스트용 대화형 동의 엔진과 Back-Channel Logout 전송기 | DB, 전송은 호스트가 주입 |
+| `sso-oidc` | realm별 OAuth 2.1 / OIDC: discovery, JWKS, authorize(PKCE `S256`), token, introspect, revoke, logout, impersonation, NHI, `jti` 재사용 방지 저장소. 호스트용 대화형 동의 엔진과 Back-Channel Logout 전송기 | DB, HTTPS 전송은 `serve`가 제공 |
 | `sso-webauthn` | Passkey 등록·로그인(사용자 검증 필수), 복구 코드와 쿨다운, 2인 승인 admin 복구, TOTP(RFC 6238) 2단계, 탈퇴 | DB |
 | `sso-pdp` | 인가 결정(fail-closed), 권한 상한 위임, `LISTEN/NOTIFY` 무효화 캐시 | DB |
-| `sso-federation` | 테넌트 IdP(OIDC·SAML) 브로커, 외부 OIDC IdP 브로커와 SAML 2.0 브리지, 동의와 pairwise `sub`, SCIM 2.0 회수, 지역 정책, SMS 한도 | DB, 전송·XML 서명 검증은 호스트가 주입 |
+| `sso-federation` | 테넌트 IdP(OIDC·SAML) 브로커, 외부 OIDC IdP 브로커와 SAML 2.0 브리지, 동의와 pairwise `sub`, SCIM 2.0 회수, 지역 정책, SMS 한도 | DB, HTTPS 전송은 `serve`가 제공, XML 서명 검증은 호스트가 주입 |
 | `sso-gateway` | `Authorization: Bearer`와 `X-Legacy-Api-Key`를 하나의 principal로 정규화, `act` 가드, outbound 키 브로커 | 호스트가 주입 |
 | `sso-mcp` | `rmcp` 도구 표면(읽기 4 + 제안 1), 감사 triage, 사람 승인 게이트, `PgChangeApplier`, `WebhookDispatcher`. 라이브러리이며 전송 계층은 호스트 몫 | DB, 파일 |
-| `sso-cli` | `rustsso` 바이너리: `serve`와 운영 CLI, `/admin/v1`, `/healthz`·`/readyz`·`/metrics`. 라이브러리로 `portal::build_portal_router` 제공 | 전부 |
+| `sso-cli` | `rustsso` 바이너리: `serve`와 운영 CLI, `/admin/v1`, `/healthz`·`/readyz`·`/metrics`. 1.1 기능(포털, 외부 IdP, 적용·키 회전·웹훅)은 스위치 뒤에 있다 | 전부 |
 | `apps/console` | Next.js 16.5.3 standalone 운영 콘솔. 자체 자격 증명과 DB 접근이 없는 BFF. `/security`는 운영자 본인의 Passkey·TOTP 관리 | HTTP |
 | `apps/account` | Next.js 16.5.3 standalone 최종 사용자 인증(`/login`, `/signup`, `/mfa`, `/consent`)과 계정 포털(`/account/security`). 허용 목록 21개 경로의 BFF | HTTP |
 
 근거: 각 크레이트의 `src/lib.rs` 머리말, `crates/sso-cli/src/serve/mod.rs`.
 
-### `serve`가 아직 연결하지 않는 모듈
+### 1.1에서 `serve`에 연결된 모듈
 
-아래 모듈은 `main`에 있고 테스트되지만 `rustsso serve`에는 이를 켜는 설정이 없다. 호스트 프로그램이 라이브러리로 가져다 배선해야 하며, `serve`에 연결하는 것은 다음 마일스톤이다.
+모두 기본 꺼짐이고 스위치마다 따로 켠다([1.1 기능 스위치](#11-기능-스위치-기본-꺼짐)).
 
-| 모듈 | 하는 일 | 호스트가 채울 것 |
+| 모듈 | `serve`에서 하는 일 | 제한 |
 | --- | --- | --- |
-| `sso-oidc`의 `authorize_step`·`decide_consent` | 로그인 요구, 동의 요구, 인가 코드 발급을 판정한다. 동의는 `(realm, 주체, 클라이언트, 스코프)` 단위이고 승인은 화면에 보인 바로 그 요청에 MAC으로 묶인다. 재인증 바인딩은 10분 안에 한 번만 쓸 수 있으며, 사용 기록은 프로세스 메모리에 있다 | 로그인·동의 화면, 브라우저 세션 |
-| `sso-oidc`의 `validate_end_session` | RP 주도 로그아웃 요청을 검증한다 | 엔드포인트, 로그아웃 후 redirect URI 등록부 |
-| `BackchannelLogoutDispatcher` | Logout Token을 공개 주소의 `https`로만 보낸다. 확인한 주소로 접속하고 리다이렉트를 따르지 않는다 | HTTPS `LogoutTransport`(내장 구현은 루프백 테스트용 `http`뿐) |
-| `sso-federation`의 `start_broker_auth`·`complete_broker_auth` | 외부 OIDC IdP와 인가 코드 + PKCE로 로그인하고 클레임을 로컬 역할로 매핑한다 | HTTPS `BrokerHttp`, 콜백 경로, 로컬 계정 생성·연결 |
-| `sso-federation`의 `validate_saml_assertion` | 서명된 SAML 2.0 응답을 검증해 같은 형태의 신원으로 바꾼다 | `XmlSignatureVerifier`(XML-DSig 구현이 저장소에 없다), ACS 경로 |
-| `sso-cli`의 `build_portal_router` | `/auth/v1/*`(가입, Passkey 로그인, 2단계, 동의)와 `/account/v1/*`(Passkey, 복구 코드, TOTP, 세션, 외부 계정) | `PortalConfig`와 마운트. `ConsentStore`가 없으면 동의 경로는 404, TOTP 키가 없으면 TOTP 경로는 503 |
-| `sso-mcp`의 `PgChangeApplier` | 승인된 realm·클라이언트 변경을 게이트의 트랜잭션 안에서 쓴다. 다른 종류의 변경은 거부한다 | 실행 진입점, `realms` 쓰기 권한을 더한 별도 DB 롤(마이그레이션은 이 권한을 주지 않는다) |
-| `sso-crypto`의 `KeyRotationManager` | 다음 키 게시 → 승격 → 만료 키 제거. 이전 키는 발급한 토큰이 만료될 때까지 검증에 남는다 | 키 보관과 인스턴스 간 동기화. `serve`는 기동할 때 realm마다 `signing.pk8` 하나를 읽는다 |
-| `sso-mcp`의 `WebhookDispatcher` | 가명 처리된 감사 배치를 HMAC-SHA256으로 서명해 보낸다. 공개 주소의 `https`만 허용한다 | HTTPS `WebhookTransport`, 전송 주기 |
+| `serve::portal_oidc` | 포털 라우터(`/auth/v1/*`, `/account/v1/*`)를 공개 리스너에 마운트하고 `GET /oauth2/authorize`를 `sso-oidc` 대신 처리한다. 로그인 안 된 브라우저는 포털 origin의 `/login`으로, 동의가 필요하면 `/consent`로 보낸다. 동의 id는 realm·주체·브라우저 세션에 MAC으로 묶인 1회용이다 | `ecosystem` realm만. 운영자 realm의 `authorize`는 포털이 켜지면 404다 |
+| 같은 모듈의 `GET /oauth2/logout` | 브라우저 세션 자신의 ID 토큰일 때만 세션을 끝내고 쿠키를 지운다. 힌트가 없거나 다른 realm의 요청이면 쿠키를 그대로 둔다. 그 세션(`sid`)에서 토큰을 받은 RP에만 Logout Token을 공개 주소의 HTTPS로 보낸다. 확인한 주소로 접속하고 리다이렉트를 따르지 않는다. 최대 3회 시도하고 결과를 감사 이벤트로 남긴다 | 재시도 상태는 메모리에 있다. discovery 문서는 `end_session_endpoint`를 광고하지 않는다 |
+| `serve::federation_broker` | 외부 OIDC IdP 로그인과 SAML ACS. 시작한 브라우저의 쿠키에 묶인 1회용 응답만 받는다. 계정은 이메일로 연결하지 않고, 제공자별 `jit`가 있을 때만 새로 만든다. 토큰의 `amr`는 `["fed"]`, `auth_time`은 로그인한 시각이다. `auth_methods`가 `passkey`·`password`·`sms_otp`뿐인 클라이언트는 `unmet_authentication_requirements`로 거부한다. 코드 발급 뒤에 클라이언트가 그렇게 바뀌면 코드 교환이 `invalid_grant`다 | 포털과 같은 origin. `mfa_policy: optional_step_up`인 `ecosystem` realm만. SAML은 아래 참고 |
+| `serve::ops_runtime`의 적용 | 승인된 `policy_apply` 요청을 `PgChangeApplier`로 실행한다. 승인된 바이트와 다르면 거부한다. 클라이언트 행은 잠근 뒤 컬럼까지 대조해, 손으로 고친 행이면 `target_drifted`로 끝내고 그대로 둔다 | realm·클라이언트 변경만. 적용 기록이 없는 클라이언트는 컬럼이 없는 필드를 함께 바꾸면 거부한다. 새 realm은 키 파일과 재시작이 필요하다 |
+| `serve::ops_runtime`의 키 회전 | `KeyRotationManager`의 상태를 공개 `jwks.json`·서명과 공유한다. 이전 키는 발급한 토큰이 만료될 때까지 검증용으로 게시된다 | 운영자 realm의 키만. 새 키는 메모리에만 있다. 다른 realm의 키는 `signing.pk8` 교체와 재시작으로 바꾼다 |
+| `serve::ops_runtime`의 웹훅 | 커밋된 admin 감사 이벤트를 HMAC-SHA256으로 서명해 HTTPS로 보낸다. 주체는 싣지 않고 `event_id`로 원본을 찾는다. 요청을 막지 않는다 | 최선 노력. 대기열은 256건. 공개 리스너의 감사 이벤트(토큰 발급 등)는 보내지 않는다 |
 
-포털의 진행 중인 가입(`signup/start`와 `finish` 사이)과 소비된 재인증 바인딩의 기록은 프로세스 메모리에 있다. 인스턴스를 여러 개 두면 한 브라우저의 요청을 같은 인스턴스로 보내야 한다. 그렇지 않으면 가입이 끝나지 않고, 재인증 바인딩의 1회용 보장은 인스턴스마다 따로 적용된다.
+**인스턴스 하나.** 진행 중인 가입·동의·외부 로그인, 인가 코드의 재인증 바인딩, SAML 재사용 방지 기록, 회전된 키, 웹훅 대기열은 프로세스 메모리에 있다. 1.1 기능을 켠 배포는 인스턴스를 하나만 둔다. 재시작하면 진행 중이던 흐름은 끊기고, 회전된 키로 서명한 토큰은 검증되지 않으며 `signing.pk8`이 다시 서명한다. 회전을 영구히 하려면 `signing.pk8`을 바꾸고 재시작해야 한다.
 
-근거: `crates/sso-oidc/src/authorize_session.rs`, `crates/sso-oidc/src/backchannel.rs`, `crates/sso-federation/src/broker/external.rs`, `crates/sso-federation/src/saml_bridge.rs`, `crates/sso-cli/src/portal/mod.rs`, `crates/sso-mcp/src/pg_applier.rs`, `crates/sso-mcp/src/webhook.rs`, `crates/sso-crypto/src/rotation.rs`.
+**SAML과 XML-DSig.** 저장소에는 `XmlSignatureVerifier` 구현이 없다. 그래서 `rustsso serve`는 제공자 파일에 SAML 항목이 하나라도 있으면 기동을 거부한다. `serve` 모듈을 라이브러리로 쓰는 호스트가 검증된 XML-DSig 구현을 `HostPorts::with_saml_verifier`로 넣어야 SAML 로그인이 열린다. 서명 검증을 끄는 설정은 없다.
+
+근거: `crates/sso-cli/src/serve/wiring.rs`, `crates/sso-cli/src/serve/portal_oidc.rs`, `crates/sso-cli/src/serve/federation_broker.rs`, `crates/sso-cli/src/serve/ops_runtime.rs`, `crates/sso-cli/tests/serve_v11_wiring.rs`.
 
 ### `rustsso` 명령
 
@@ -90,6 +91,44 @@ DB URL은 인자로 받지 않는다. 프로세스 목록에 보이기 때문이
 | `RUSTSSO_ADMIN_LISTEN_ADDR`, `RUSTSSO_ADMIN_RP_ORIGIN`, `RUSTSSO_ADMIN_COOKIE_SECRET` | 아니오 | 셋 다 있어야 admin 리스너가 열린다 |
 | `RUSTSSO_ADMIN_DEV_LOOPBACK` | 아니오 | `true`면 루프백 `http://` origin 허용(로컬 개발 전용) |
 | `RUSTSSO_TOTP_ENCRYPTION_KEY` | 아니오 | TOTP 비밀값을 암호화하는 32바이트 키(base64url 또는 hex). 없으면 `/admin/v1/me/totp/*`는 503, 형식이 틀리면 기동 거부 |
+
+### 1.1 기능 스위치 (기본 꺼짐)
+
+스위치는 `true` 또는 `false`만 받는다. 꺼진 기능의 나머지 설정은 보지 않는다(웹훅만 예외로, URL과 비밀값 중 하나만 있으면 기동을 거부한다).
+
+| 환경 변수 | 필수 | 뜻 |
+| --- | --- | --- |
+| `RUSTSSO_PORTAL_ENABLED` | 스위치 | 포털과 대화형 OIDC |
+| `RUSTSSO_PORTAL_ORIGIN` | 포털 | 포털 화면의 origin. 소문자 `https://`, 경로 없음. `RUSTSSO_RP_ID`에 속해야 한다 |
+| `RUSTSSO_OIDC_CONSENT_HMAC_KEY` | 포털 | 동의 id의 MAC 키, 32바이트(hex 또는 base64url). TOTP 키와 달라야 한다 |
+| `RUSTSSO_PORTAL_SIGNUP_MODES` | 아니오 | `{"<realm>": "closed"\|"invite_only"\|"open"}`. 없는 realm은 `closed` |
+| `RUSTSSO_PORTAL_HOME_REGION`, `RUSTSSO_PORTAL_DECLARED_COUNTRY` | 가입을 연 realm이 있으면 | 가입한 계정의 지역(`KR`·`JP`·`EU`·`US`)과 국가 코드. 추측한 기본값은 없다 |
+| `RUSTSSO_PORTAL_POST_LOGOUT_URIS` | 아니오 | `{"<client_id>": ["https://..."]}`. 설정 번들에 선언된 클라이언트만 |
+| `RUSTSSO_PORTAL_DEV_LOOPBACK` | 아니오 | `true`면 루프백 `http://` origin(로컬 개발 전용) |
+| `RUSTSSO_EXTERNAL_IDP_ENABLED` | 스위치 | 외부 IdP 로그인. 포털이 켜져 있어야 한다 |
+| `RUSTSSO_EXTERNAL_IDP_ORIGIN` | 외부 IdP | 콜백 origin. `RUSTSSO_PORTAL_ORIGIN`과 같아야 한다 |
+| `RUSTSSO_EXTERNAL_IDP_STATE_KEY` | 외부 IdP | 브라우저에 묶는 쿠키의 MAC 키, 32바이트 |
+| `RUSTSSO_EXTERNAL_IDP_CONFIG_PATH` | 외부 IdP | 제공자 목록 JSON의 절대 경로. 모드 `0600`·`0400`(실행 비트도 거부), 심볼릭 링크 불가. 형식은 `federation_broker::load_providers` 문서에 있다 |
+| `RUSTSSO_EXTERNAL_IDP_LOOPBACK_DEV` | 아니오 | `true`면 콜백 origin만 루프백 `http://` |
+| `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED` | 스위치 | 승인된 변경의 적용. admin 리스너가 필요하다 |
+| `RUSTSSO_APPLY_DATABASE_URL` | 적용 | 적용 전용 롤의 접속 문자열(아래 SQL) |
+| `RUSTSSO_JWKS_ROTATION_ENABLED` | 스위치 | 운영자 realm의 키 회전. admin 리스너가 필요하다 |
+| `RUSTSSO_AUDIT_WEBHOOK_URL`, `RUSTSSO_AUDIT_WEBHOOK_SECRET` | 스위치(둘 다) | `https://` 주소와 32바이트 이상의 서명 키. admin 리스너가 필요하다 |
+
+포털을 켜면 `RUSTSSO_SECRETS_DIR`에 두 파일이 더 필요하다. 다른 키 파일과 같은 검사를 받는다.
+
+- `pii-kek.key`: 사용자별 PII 키를 감싸는 마스터 키, 정확히 32바이트. 잃으면 저장된 이메일을 다시 읽을 수 없다.
+- `email-hash.key`: `identities.email_hash`의 HMAC 키, 32바이트 이상. 바꾸면 기존 이메일과 대조되지 않는다.
+
+적용 전용 롤은 마이그레이션이 만들지 않는다. 실제로 행사할 수 있는 권한이 아래와 정확히 같아야 하고, 모자라거나 넘치면 기동을 거부한다. `NOINHERIT` 롤, `realms`나 `audit_events`의 `DELETE`, 다른 롤의 멤버십, `SUPERUSER`, `BYPASSRLS`가 모두 여기에 걸린다.
+
+```sql
+CREATE ROLE rustsso_apply LOGIN IN ROLE rustsso_realm_admin;
+GRANT INSERT, UPDATE ON realms TO rustsso_apply;
+GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
+```
+
+세션 쿠키는 호스트 전용이므로 브라우저가 포털 origin에서 `/realms/*/oauth2/authorize`, `/realms/*/oauth2/logout`, `/auth/v1/realms/*/idp/*`에 닿아야 한다. `RUSTSSO_BASE_URL`을 포털 origin과 같게 두는 구성이 가장 단순하다. `deploy/Caddyfile.auth.example`의 허용 목록에는 이 경로가 없으므로 켤 때 직접 추가한다.
 
 ## 데이터 격리: 강제 RLS
 
@@ -125,6 +164,8 @@ DB URL은 인자로 받지 않는다. 프로세스 목록에 보이기 때문이
 | `RUSTSSO_RESOURCE_SERVERS_DIR` 없음, 또는 조회 요청에 자격 증명 없음·불일치 | 401 |
 | 조회 대상 토큰이 호출자 `audience`의 것이 아님 | 이유와 무관하게 `{"active": false}` |
 | `RUSTSSO_ADMIN_*` 일부만 설정 | 기동 거부 |
+| 1.1 스위치를 켜고 필요한 값이 없거나 서로 맞지 않음(포털 없는 외부 IdP, admin 리스너 없는 적용·회전·웹훅, 검증기 없는 SAML) | 기동 거부 |
+| 1.1 스위치를 켜지 않음(적용·키 회전을 하나만 켠 경우의 나머지 포함) | 해당 경로 404(로그인 여부를 보기 전에) |
 | 로그인한 사용자·운영자를 넘겨 줄 호스트 계층 없음 | 해당 경로 401 또는 `login_required` |
 | PDP의 무효화 리스너 heartbeat 끊김 | 캐시를 비우고 끔. 고위험 동작은 항상 DB에서 판정 |
 | 프록시 허용 목록 밖 경로, `//`·`/../`·퍼센트 인코딩·쿼리 문자열 | 프록시가 404, 업스트림에 닿지 않음 |
@@ -136,6 +177,6 @@ DB URL은 인자로 받지 않는다. 프로세스 목록에 보이기 때문이
 1. 에이전트나 운영자가 번들을 `sso_propose_change`(또는 `rustsso plan`)로 계획한다. 가드레일을 위반한 번들은 접수되지 않는다.
 2. 접수된 요청은 변경의 `diff_sha256`(모든 파일의 원본 바이트를 덮는다)과 필요한 승인 수를 가진다.
 3. 사람이 승인한다. 콘솔의 `POST /admin/v1/realms/{realm}/policy-requests/{id}/approve`는 15분 이내의 사용자 검증, 라우트 권한, CSRF 토큰을 요구하고, NHI·제안자 본인·중복 승인을 거부한다.
-4. 실행은 승인된 요청의 다이제스트를 적용 직전의 번들에서 다시 계산해 한 바이트라도 다르면 거부한다. 실행과 break-glass는 콘솔에 없다. realm·클라이언트 변경을 DB에 쓰는 구현은 `PgChangeApplier`이며, 이를 부르는 명령이나 경로는 아직 없다.
+4. 실행은 승인된 요청의 다이제스트를 적용 직전의 번들에서 다시 계산해 한 바이트라도 다르면 거부한다. 실행은 `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`를 켠 배포의 `POST /admin/v1/realms/{realm}/policy-requests/{id}/apply`이며, 승인과 같은 조건(15분 이내 사용자 검증, 권한 `admin:policy_apply:execute`, 사람)을 요구한다. 이 조건은 요청 행의 잠금을 얻은 뒤 같은 트랜잭션에서 DB 시각으로 다시 확인하므로, 잠금을 기다리는 동안 세션이 끝나거나 검증이 오래되면 되돌리고 401 또는 403이다. `PgChangeApplier`가 별도 롤로 쓴다. 콘솔 화면에는 실행과 break-glass가 없다.
 
-근거: `crates/sso-mcp/src/lib.rs`, `crates/sso-mcp/src/gate.rs`, `crates/sso-cli/src/serve/admin/mutate.rs`.
+근거: `crates/sso-mcp/src/lib.rs`, `crates/sso-mcp/src/gate.rs`, `crates/sso-cli/src/serve/admin/mutate.rs`, `crates/sso-cli/src/serve/ops_runtime.rs`.

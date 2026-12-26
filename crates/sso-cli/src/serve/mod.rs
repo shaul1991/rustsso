@@ -7,12 +7,15 @@
 //! | `/realms/{realm}/pdp/evaluate`, `/tenants/{tenant}/delegations/*` | `sso-pdp` |
 //! | `/realms/{realm}/tenants/{tenant}/scim/v2/Users/{id}` | `sso-federation` |
 //! | `/healthz`, `/readyz`, `/metrics` | [`observe`] |
+//! | `/auth/v1/*`, `/account/v1/*`, browser `/oauth2/authorize` and `/oauth2/logout` | [`portal_oidc`], off by default |
+//! | `/auth/v1/realms/{realm}/idp/{slug}/*`, `.../saml/{slug}/acs` | [`federation_broker`], off by default |
 //!
 //! Nothing starts unless everything it needs is in place ([`VerifiedConfig::load`],
 //! [`ServeKeys::load`], [`build_services`]):
 //!
 //! - the configuration directory is read once and passes every guardrail; the server is
-//!   built from that copy in memory and the directory is not opened again;
+//!   built from that copy in memory and the directory is not opened again (except by an
+//!   operator who applies an approved change, see [`ops_runtime`]);
 //! - both database pools connect as the role they are meant to be and as nothing more:
 //!   neither is a superuser, bypasses row-level security or can reach `legal_hold_vault`,
 //!   the request-handling pool is in `rustsso_app` and not in `rustsso_realm_admin`, the
@@ -27,9 +30,9 @@
 //! user, operator or resource server from request extensions (`AuthenticatedSession`,
 //! `ImpersonationCaller`, `IntrospectCaller`, `sso_webauthn::Caller`, `sso_pdp::PdpCaller`).
 //! This server installs none of them by default, so every route that needs one answers 401
-//! (or `login_required`), and never guesses. The same holds for the port that needs an outbound
-//! network client: there is no Back-Channel Logout transport, so a logout that cannot notify
-//! a relying party says so. Each stays closed until a host layer supplies it.
+//! (or `login_required`), and never guesses. Each stays closed until a host layer supplies it.
+//! There is no XML signature verifier either: a SAML provider keeps the server from starting
+//! unless an embedding program brings one ([`HostPorts::with_saml_verifier`]).
 //!
 //! # What is off unless asked for
 //!
@@ -43,13 +46,29 @@
 //! `RUSTSSO_ADMIN_RP_ORIGIN` and `RUSTSSO_ADMIN_COOKIE_SECRET` are all set, and then only on
 //! that listener, never on the public one ([`admin`]).
 //!
+//! Each of these has a switch of its own, and one that is on and incompletely configured
+//! keeps the server from starting:
+//!
+//! - `RUSTSSO_PORTAL_ENABLED`: the portal of the `ecosystem` realms, which then answers
+//!   `GET /oauth2/authorize` in place of `sso-oidc` ([`PortalSettings`]);
+//! - `RUSTSSO_EXTERNAL_IDP_ENABLED`: sign-in through external providers, on top of the portal;
+//! - `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`, `RUSTSSO_JWKS_ROTATION_ENABLED` and
+//!   `RUSTSSO_AUDIT_WEBHOOK_URL`: operations of the admin API ([`OpsSettings`]).
+//!
+//! What they hold between two requests (pending consents, sign-ups and external sign-ins,
+//! rotated keys, queued webhook batches) is in the memory of this process: run one instance.
+//!
 //! The listener speaks plain HTTP and expects a TLS-terminating proxy in front of it.
 
 pub mod admin;
+pub mod federation_broker;
 mod keyfile;
 pub mod nhi;
 pub mod observe;
+pub mod ops_runtime;
+pub mod portal_oidc;
 pub mod resource;
+mod wiring;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -68,7 +87,7 @@ use sqlx::postgres::PgConnectOptions;
 use sso_crypto::hash::sha256;
 use sso_crypto::{JwksKeyRing, SecretBytes, SigningAlgorithm, SigningKey};
 use sso_domain::RealmId;
-use sso_federation::ScimService;
+use sso_federation::{ScimService, XmlSignatureVerifier};
 use sso_oidc::{InvalidConfig, OidcConfig, OidcState, RealmKeys};
 use sso_pdp::{
     CacheConfig, DecisionCache, DelegatedAdminService, InvalidationListener, PdpService,
@@ -83,9 +102,19 @@ use time::{Duration, OffsetDateTime};
 use zeroize::Zeroizing;
 
 pub use self::admin::{AdminSettings, AdminState, build_admin_router};
+use self::federation_broker::{
+    FederationBrokerConfig, FederationBrokerRuntime, build_federation_broker_router,
+};
 pub use self::nhi::{ENV_NHI_KEYS_DIR, NHI_KEYS_FILE, NhiKeyRegistry};
 use self::observe::{Metrics, NotReady, Observability, PoolRole, Readiness};
+use self::ops_runtime::{OpsAdminRuntime, build_ops_admin_router};
+use self::portal_oidc::{PortalOidcRuntime, build_portal_oidc_router};
 pub use self::resource::{ENV_RESOURCE_SERVERS_DIR, RESOURCE_SERVERS_FILE, ResourceServerRegistry};
+pub use self::wiring::{
+    EMAIL_HASH_KEY_FILE, ENV_APPLY_DATABASE_URL, ENV_PORTAL_DECLARED_COUNTRY,
+    ENV_PORTAL_HOME_REGION, ENV_PORTAL_POST_LOGOUT_URIS, ENV_PORTAL_SIGNUP_MODES, OpsSettings,
+    PII_KEK_FILE, PortalSettings,
+};
 use crate::db::{self, DatabaseUrl, DatabaseUrlError};
 use crate::gitops;
 
@@ -478,11 +507,28 @@ pub struct AppParts {
     /// The admin API, if it is asked for: see [`HostPorts::admin`]. It is not part of
     /// [`build_app_router`]; [`build_admin_router`] serves it, on a listener of its own.
     pub admin: Option<AdminState>,
+    /// The portal, if it is asked for: see [`HostPorts::portal`].
+    pub portal: Option<PortalOidcRuntime>,
+    /// Sign-in through external providers, if it is asked for. Only mounted with a portal.
+    pub external_idp: Option<FederationBrokerRuntime>,
+    /// Operations of the admin API, if any is turned on: see [`HostPorts::ops`].
+    pub ops: Option<OpsAdminRuntime>,
+}
+
+impl AppParts {
+    /// The router of the admin listener, with the operations that are turned on, if there is
+    /// an admin API.
+    #[must_use]
+    pub fn admin_router(&self) -> Option<Router> {
+        let ops = self.ops.clone().map(build_ops_admin_router);
+        let admin = self.admin.clone();
+        admin.map(|state| build_admin_router(state, ops.unwrap_or_default()))
+    }
 }
 
 /// The ports of the provider crates a deployment opts in to. By default none is open, and
 /// what depends on one is refused.
-#[derive(Debug, Default)]
+#[derive(Default)]
 #[non_exhaustive]
 pub struct HostPorts {
     /// Public keys of machine identities. With them `client_credentials` is served, and
@@ -494,22 +540,60 @@ pub struct HostPorts {
     /// Settings of the private admin API. With them `/admin/v1/*` is served, on its own
     /// listener, to operators who sign in with a passkey.
     pub admin: Option<AdminSettings>,
+    /// The end-user portal of the `ecosystem` realms, with the interactive OIDC flow.
+    pub portal: Option<PortalSettings>,
+    /// External identity providers. They need the portal, on the same origin.
+    pub external_idp: Option<FederationBrokerConfig>,
+    /// What checks XML signatures. A SAML provider among `external_idp` needs it, and this
+    /// workspace has no implementation, so `rustsso serve` leaves it empty.
+    pub saml_verifier: Option<Arc<dyn XmlSignatureVerifier>>,
+    /// Operations of the admin API and its audit webhook. They need `admin`.
+    pub ops: Option<OpsSettings>,
+}
+
+/// `None` for a port that is closed; of the ports with secrets only that they are open.
+impl fmt::Debug for HostPorts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostPorts")
+            .field("nhi_keys", &self.nhi_keys)
+            .field("resource_servers", &self.resource_servers)
+            .field("admin", &self.admin)
+            .field("portal", &self.portal.as_ref().map(|_| ".."))
+            .field("external_idp", &self.external_idp.as_ref().map(|_| ".."))
+            .field("saml_verifier", &self.saml_verifier.as_ref().map(|_| ".."))
+            .field("ops", &self.ops.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 impl HostPorts {
-    /// The ports the environment asks for, for a server of `realms`: [`ENV_NHI_KEYS_DIR`],
-    /// [`ENV_RESOURCE_SERVERS_DIR`] and the `RUSTSSO_ADMIN_*` settings.
+    /// The ports the environment asks for, for a server of `realms` with the keys of
+    /// `secrets_dir`: [`ENV_NHI_KEYS_DIR`], [`ENV_RESOURCE_SERVERS_DIR`], the
+    /// `RUSTSSO_ADMIN_*` settings, the portal, the external providers and the operations.
     ///
     /// # Errors
     ///
     /// A port that is asked for and cannot be opened: see [`NhiKeyRegistry::load`],
-    /// [`ResourceServerRegistry::load`] and [`AdminSettings::resolve`].
-    pub fn from_env(realms: &BTreeSet<String>) -> Result<Self, ServeError> {
+    /// [`ResourceServerRegistry::load`], [`AdminSettings::resolve`],
+    /// [`PortalSettings::from_env`], [`FederationBrokerConfig::from_vars`] and
+    /// [`OpsSettings::from_env`].
+    pub fn from_env(realms: &BTreeSet<String>, secrets_dir: &Path) -> Result<Self, ServeError> {
         Ok(Self {
             nhi_keys: NhiKeyRegistry::from_env(realms)?,
             resource_servers: ResourceServerRegistry::from_env(realms)?,
             admin: AdminSettings::from_env()?,
+            portal: PortalSettings::from_env(secrets_dir)?,
+            external_idp: wiring::external_idp_from_env()?,
+            saml_verifier: None,
+            ops: OpsSettings::from_env()?,
         })
+    }
+
+    /// With `verifier` checking the XML signatures of SAML providers.
+    #[must_use]
+    pub fn with_saml_verifier(mut self, verifier: Arc<dyn XmlSignatureVerifier>) -> Self {
+        self.saml_verifier = Some(verifier);
+        self
     }
 
     /// With `settings` as the admin API.
@@ -568,7 +652,8 @@ pub async fn build_services(
 /// declares; [`ServeError::Component`] naming the crate that refused its settings or keys;
 /// [`ServeError::NhiReplayStore`] if `ports` has machine identity keys and the database has
 /// no usable replay store for their assertions; those of [`AdminState::new`] if `ports` has
-/// the admin API.
+/// the admin API; and, for the portal, external providers and operations, the setting that is
+/// missing, unusable or does not fit the others.
 pub async fn build_services_with(
     settings: &ServeSettings,
     config: VerifiedConfig,
@@ -600,6 +685,7 @@ pub async fn build_services_with(
     if let Some(registry) = ports.nhi_keys {
         nhi::connect(&mut oidc_config, registry, &pools.realm_admin).await?;
     }
+    let rotated = wiring::key_to_rotate(ports.ops.as_ref(), &config, &keys.realms)?;
     let oidc = OidcState::new(&oidc_config, pools.app.clone(), keys.realms)
         .map_err(|_| ServeError::Component("sso-oidc"))?;
 
@@ -619,6 +705,17 @@ pub async fn build_services_with(
         }
         None => None,
     };
+    let rotated = rotated.map(|key| (key, oidc.clone()));
+    let (admin, ops) = wiring::build_ops(ports.ops, admin, settings, &pools, rotated).await?;
+    let host = wiring::PortalHost {
+        settings,
+        config: &config,
+        pools: &pools,
+        oidc: &oidc,
+        re_enrollment: &re_enrollment,
+    };
+    let portal = host.build(ports.portal, ports.external_idp, ports.saml_verifier)?;
+    let (portal, external_idp) = portal.map_or((None, None), |(portal, idp)| (Some(portal), idp));
     let webauthn = sso_webauthn::AppState {
         webauthn: WebAuthnService::new(pools.app.clone(), &webauthn_config, re_enrollment.clone())
             .map_err(refused)?,
@@ -632,21 +729,7 @@ pub async fn build_services_with(
         erasure: ErasureService::new(pools.app.clone()),
     };
 
-    let digest_key = SubjectDigestKey::new(keys.subject_digest.expose())
-        .map_err(|_| ServeError::Component("sso-pdp"))?;
-    let mut decisions = PdpService::new(pools.app.clone());
-    let invalidations = listen.map(|options| {
-        let cache = Arc::new(DecisionCache::new(
-            CacheConfig::default(),
-            digest_key.clone(),
-        ));
-        decisions = decisions.clone().with_cache(Arc::clone(&cache));
-        Arc::new(InvalidationListener::spawn(options, cache))
-    });
-    let pdp = sso_pdp::AppState {
-        pdp: decisions,
-        delegations: DelegatedAdminService::new(pools.app.clone(), digest_key),
-    };
+    let (pdp, invalidations) = decision_services(&pools.app, &keys.subject_digest, listen)?;
 
     Ok(AppParts {
         oidc,
@@ -663,7 +746,34 @@ pub async fn build_services_with(
         config: Arc::new(config),
         resource_servers: ports.resource_servers,
         admin,
+        portal,
+        external_idp,
+        ops,
     })
+}
+
+/// The decision and delegation services, with a decision cache if it can be told of changes.
+fn decision_services(
+    pool: &PgPool,
+    subject_digest: &SecretBytes,
+    listen: Option<PgConnectOptions>,
+) -> Result<(sso_pdp::AppState, Option<Arc<InvalidationListener>>), ServeError> {
+    let digest_key = SubjectDigestKey::new(subject_digest.expose())
+        .map_err(|_| ServeError::Component("sso-pdp"))?;
+    let mut decisions = PdpService::new(pool.clone());
+    let invalidations = listen.map(|options| {
+        let cache = Arc::new(DecisionCache::new(
+            CacheConfig::default(),
+            digest_key.clone(),
+        ));
+        decisions = decisions.clone().with_cache(Arc::clone(&cache));
+        Arc::new(InvalidationListener::spawn(options, cache))
+    });
+    let state = sso_pdp::AppState {
+        pdp: decisions,
+        delegations: DelegatedAdminService::new(pool.clone(), digest_key),
+    };
+    Ok((state, invalidations))
 }
 
 /// The router of the whole server.
@@ -672,6 +782,10 @@ pub async fn build_services_with(
 /// [`observe::REQUEST_TIMEOUT`], answered with the security headers, and counted. No route
 /// reads a body larger than [`MAX_BODY_BYTES`]. With resource servers, [`resource::layer`]
 /// is the only thing that names the caller of an introspection request.
+///
+/// With a portal, `GET /oauth2/authorize` is the portal's and every other route of
+/// `sso-oidc` stays: no two routers register one method of one path, and only this one has a
+/// fallback, which is what axum asks of routers that are merged.
 pub fn build_app_router(parts: AppParts) -> Router {
     let observability = parts.observability.clone();
     let probes = Router::new()
@@ -679,8 +793,21 @@ pub fn build_app_router(parts: AppParts) -> Router {
         .route("/readyz", get(observe::readyz))
         .route("/metrics", get(observe::metrics))
         .with_state(observability.clone());
+    let provider = match parts.portal {
+        // `POST` on this path is the provider's; without a portal a `GET` finds nothing.
+        None => sso_oidc::router(parts.oidc)
+            .route("/realms/{realm}/oauth2/logout", get(observe::not_found)),
+        Some(portal) => sso_oidc::router_without_authorize(parts.oidc)
+            .merge(build_portal_oidc_router(portal))
+            .merge(
+                parts
+                    .external_idp
+                    .map(build_federation_broker_router)
+                    .unwrap_or_default(),
+            ),
+    };
     let mut app = Router::new()
-        .merge(sso_oidc::router(parts.oidc))
+        .merge(provider)
         .merge(sso_webauthn::router(parts.webauthn))
         .merge(sso_pdp::router(parts.pdp))
         .merge(sso_federation::router(parts.scim))
@@ -753,7 +880,7 @@ pub async fn run(settings: ServeSettings) -> Result<(), ServeError> {
     let admin_url = DatabaseUrl::from_env(ENV_REALM_ADMIN_DATABASE_URL)
         .map_err(|err| ServeError::Database(ENV_REALM_ADMIN_DATABASE_URL, err))?;
     let keys = ServeKeys::load(&settings.secrets_dir, &realms)?;
-    let opted_in = HostPorts::from_env(&realms)?;
+    let opted_in = HostPorts::from_env(&realms, &settings.secrets_dir)?;
     let machine_identities = opted_in.nhi_keys.is_some();
     let resource_servers = opted_in.resource_servers.is_some();
     let listen = app_url
@@ -769,14 +896,16 @@ pub async fn run(settings: ServeSettings) -> Result<(), ServeError> {
             .map_err(|err| ServeError::Database(ENV_REALM_ADMIN_DATABASE_URL, err))?,
     };
     let parts = build_services_with(&settings, config, pools, keys, Some(listen), opted_in).await?;
-    let admin = match parts.admin.clone() {
-        Some(state) => {
+    let (portal, external_idp) = (parts.portal.is_some(), parts.external_idp.is_some());
+    let operations = parts.ops.is_some();
+    let admin = match parts.admin.as_ref().zip(parts.admin_router()) {
+        Some((state, router)) => {
             let listener = tokio::net::TcpListener::bind(state.listen_addr()).await;
             let listener = listener.map_err(|err| ServeError::Listener(err.kind()))?;
             let addr = listener.local_addr();
             let addr = addr.map_err(|err| ServeError::Listener(err.kind()))?;
-            tracing::info!(%addr, realm = state.realm(), "rustsso admin is serving");
-            Some((listener, build_admin_router(state, Router::new())))
+            tracing::info!(%addr, realm = state.realm(), operations, "rustsso admin is serving");
+            Some((listener, router))
         }
         None => None,
     };
@@ -795,6 +924,8 @@ pub async fn run(settings: ServeSettings) -> Result<(), ServeError> {
         config_sha256 = %config_sha256,
         machine_identities,
         resource_servers,
+        portal,
+        external_idp,
         version = env!("CARGO_PKG_VERSION"),
         "rustsso is serving"
     );

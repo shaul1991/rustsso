@@ -33,6 +33,8 @@ pub struct BrowserSsoSession {
     /// has moved on, the session is dead.
     pub session_version: i64,
     /// How the user authenticated (RFC 8176), e.g. `["hwk", "user"]` or `["pwd", "otp", "mfa"]`.
+    /// A session that rests on an external identity provider must carry `fed`: a client
+    /// that lists no external provider in `auth_methods` is not given a code for it.
     pub amr: Vec<String>,
     /// The authentication context class reached, if the host tracks one.
     pub acr: Option<String>,
@@ -130,6 +132,9 @@ pub struct LoginPrompt {
     pub reauthenticate: bool,
     /// The classes the client asked for; empty if it asked for none.
     pub acr_values: Vec<String>,
+    /// The session came from an external identity provider, and the client takes none: only a
+    /// sign-in with this server's own methods helps.
+    pub federated_refused: bool,
     /// Pass it when running the same request again after the login: a random id and a MAC
     /// over it, the request and the time of this prompt. Good once, for ten minutes.
     pub binding: String,

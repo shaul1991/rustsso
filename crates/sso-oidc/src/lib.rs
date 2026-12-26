@@ -90,6 +90,13 @@ pub use tokens::{
 
 /// The provider's routes.
 pub fn router(state: OidcState) -> Router {
+    let authorize = get(authorize::authorize).with_state(state.clone());
+    router_without_authorize(state).route("/realms/{realm}/oauth2/authorize", authorize)
+}
+
+/// The provider's routes except `GET /realms/{realm}/oauth2/authorize`: for a host that
+/// answers that one itself, through [`OidcState::authorize_step`].
+pub fn router_without_authorize(state: OidcState) -> Router {
     Router::new()
         .route(
             "/realms/{realm}/.well-known/openid-configuration",
@@ -98,10 +105,6 @@ pub fn router(state: OidcState) -> Router {
         .route(
             "/realms/{realm}/.well-known/jwks.json",
             get(discovery::jwks),
-        )
-        .route(
-            "/realms/{realm}/oauth2/authorize",
-            get(authorize::authorize),
         )
         .route("/realms/{realm}/oauth2/token", post(grant::token))
         .route(

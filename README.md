@@ -4,7 +4,7 @@
 
 사람(Passkey)과 사람 아닌 주체(서비스·워크로드·AI 에이전트)를 같은 서버가 발급·조회·회수하는 OAuth 2.1 / OpenID Connect 프로바이더다. 설정은 YAML과 OPA 정책으로 선언하고, 테넌트 격리는 PostgreSQL 16의 강제 RLS가, 변경 승인은 사람만 통과하는 게이트가 맡는다.
 
-> 상태: `v1.0.0-rc.1` 준비 단계. [`CHANGELOG.md`](CHANGELOG.md)에 들어 있는 것과 [아직 없는 것](#아직-없는-것)을 먼저 읽기 바란다.
+> 상태: `v1.1.0` 준비 단계(미배포). [`CHANGELOG.md`](CHANGELOG.md)에 들어 있는 것과 [아직 없는 것](#아직-없는-것)을 먼저 읽기 바란다.
 
 ## 무엇을 하는가
 
@@ -14,23 +14,24 @@
 - **선언형 설정**: `rustsso check | plan | drift`가 YAML 번들을 내장 가드레일 `OPA-01`~`OPA-12`로 평가한다.
 - **사람만 승인(`SEC-24`)**: `sso-mcp`의 도구 5개 중 4개는 읽기 전용, 1개는 변경 "제안"만 한다. 승인은 `diff_sha256`에 묶이고 NHI의 승인은 403이다.
 - **운영 콘솔**: Next.js 16.5.3 standalone BFF(`apps/console`)가 별도 리스너의 `/admin/v1`(기본 꺼짐)만 호출한다. `/security`에서 운영자가 본인의 Passkey와 TOTP를 관리하며, TOTP QR은 외부 의존성 없이 브라우저 안에서 SVG로 그린다.
-- **최종 사용자 포털**: Next.js 16.5.3 standalone 앱(`apps/account`)이 `/login`, `/signup`, `/mfa`, `/consent`, `/account/security` 화면을 제공한다. 짝이 되는 API는 라이브러리 라우터이고 `serve`는 아직 마운트하지 않는다(아래 표).
+- **최종 사용자 포털**: Next.js 16.5.3 standalone 앱(`apps/account`)이 `/login`, `/signup`, `/mfa`, `/consent`, `/account/security` 화면을 제공한다. 짝이 되는 API와 대화형 OIDC 흐름은 `RUSTSSO_PORTAL_ENABLED=true`일 때 `serve`가 연다.
 
 ## 어디까지 연결되어 있는가
 
-`main`에 있는 코드가 모두 `rustsso serve`에서 켜지는 것은 아니다.
+1.1에서 추가된 배선은 모두 명시적 스위치 뒤에 있고 기본은 꺼짐이다. 스위치를 켜지 않으면 해당 경로는 404이고, 켰는데 설정이 일부만 있거나 틀리면 기동을 거부한다. 환경 변수 전체는 [`docs/architecture.md`](docs/architecture.md#11-기능-스위치-기본-꺼짐)에 있다.
 
 | 기능 | 위치 | `rustsso serve`에서 |
 | --- | --- | --- |
 | discovery, JWKS, token, introspect, revoke | `sso-oidc` | 공개 리스너에서 제공. NHI 발급과 조회는 등록 파일을 설정해야 열린다 |
 | `/admin/v1`: Passkey 세션, realm·클라이언트·NHI 조회, NHI 회수, 정책 요청 승인, `/me/*` Passkey·TOTP 관리 | `sso-cli` | 별도 리스너. 기본 꺼짐. TOTP는 `RUSTSSO_TOTP_ENCRYPTION_KEY`도 필요 |
-| 대화형 `/oauth2/authorize` 동의 엔진(요청에 묶인 동의, 1회용 재인증 바인딩), `end_session` 검증 | `sso-oidc` | 연결 안 됨. 로그인·동의 화면을 가진 호스트가 호출하는 라이브러리 API |
-| `BackchannelLogoutDispatcher`(SSRF 방어) | `sso-oidc` | 연결 안 됨. 호스트가 HTTPS 전송을 넣어야 한다 |
-| 외부 OIDC IdP 브로커, SAML 2.0 assertion 브리지 | `sso-federation` | 연결 안 됨. HTTPS 전송과 XML 서명 검증기를 호스트가 넣어야 한다 |
-| 최종 사용자 포털 API(`/auth/v1/*`, `/account/v1/*`) | `sso-cli::portal`의 `build_portal_router` | 마운트 안 됨. 호스트가 설정을 만들어 마운트해야 한다 |
-| `PgChangeApplier`: 승인된 realm·클라이언트 변경을 DB에 반영 | `sso-mcp` | 연결 안 됨. 호출하는 CLI·HTTP 경로가 없다 |
-| `KeyRotationManager`: 무중단 JWKS 회전 | `sso-crypto` | 연결 안 됨. `serve`는 기동할 때 realm마다 키 하나를 읽는다 |
-| `WebhookDispatcher`: 서명된 감사 배치를 SIEM으로 전송(SSRF 방어) | `sso-mcp` | 연결 안 됨. 호스트가 HTTPS 전송을 넣어야 한다 |
+| 대화형 `/oauth2/authorize`: 로그인 → 동의 → 코드, `GET /oauth2/logout`(RP 주도 로그아웃) | `sso-oidc`, `serve::portal_oidc` | `RUSTSSO_PORTAL_ENABLED`. 꺼져 있으면 `authorize`는 `login_required`로 끝난다. `ecosystem` realm만 대상이다 |
+| Back-Channel Logout HTTPS 전송(SSRF 방어, 최대 3회 시도) | `sso-oidc`, `serve::portal_oidc` | 포털과 함께 켜진다 |
+| 외부 OIDC IdP 로그인(`/auth/v1/realms/{realm}/idp/{slug}/*`) | `sso-federation`, `serve::federation_broker` | `RUSTSSO_EXTERNAL_IDP_ENABLED`. 포털이 필요하다 |
+| SAML 2.0 로그인(`.../saml/{slug}/acs`) | 같음 | 배포 바이너리로는 쓸 수 없다. XML-DSig 검증기 구현이 없어 SAML 제공자를 등록하면 기동을 거부한다. 라이브러리로 쓰는 호스트가 `HostPorts::with_saml_verifier`로 넣어야 한다 |
+| 최종 사용자 포털 API(`/auth/v1/*`, `/account/v1/*`) | `sso-cli::portal` | `RUSTSSO_PORTAL_ENABLED` |
+| `PgChangeApplier`: 승인된 realm·클라이언트 변경을 DB에 반영 | `sso-mcp`, `serve::ops_runtime` | admin 리스너의 `.../policy-requests/{id}/apply`. `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`와 별도 DB 롤(`RUSTSSO_APPLY_DATABASE_URL`) |
+| `KeyRotationManager`: 무중단 JWKS 회전 | `sso-crypto`, `serve::ops_runtime` | admin 리스너의 `/admin/v1/keys/*`. `RUSTSSO_JWKS_ROTATION_ENABLED`. **운영자 realm의 키만** 회전하고, 새 키는 메모리에만 있다 |
+| `WebhookDispatcher`: 서명된 admin 감사 이벤트를 SIEM으로 HTTPS 전송(SSRF 방어) | `sso-mcp`, `serve::ops_runtime` | `RUSTSSO_AUDIT_WEBHOOK_URL`과 `RUSTSSO_AUDIT_WEBHOOK_SECRET`. 최선 노력 전송 |
 
 ## Keycloak과의 비교
 
@@ -46,7 +47,7 @@ rustsso 열은 이 저장소의 코드와 2026-12-27 로컬 실행에서 확인�
 | AI 에이전트 제어면 | `sso-mcp`(라이브러리 크레이트): 읽기 전용 도구 + 사람 전용 승인 게이트 | 해당 기능을 확인하지 않았다 |
 | 멀티테넌트 격리 | DB 강제 RLS(소유자 롤에도 적용) + realm별 키 | realm 단위 격리(애플리케이션 계층) |
 | 사람 인증 | Passkey/WebAuthn(사용자 검증 필수)이 1차 수단. TOTP(RFC 6238)는 2단계용이며, 로그인 단계로 요구하는 것은 포털 라우터뿐이다 | Passkey, OTP 등 다수 |
-| 관리 콘솔 | Next.js standalone, 허용 목록 22개 경로만 전달하는 BFF. 조회, 변경 2종(NHI 회수, 정책 요청 승인), 운영자 본인의 Passkey·TOTP 관리 | 전체 기능 Admin Console |
+| 관리 콘솔 | Next.js standalone, 허용 목록 22개 경로만 전달하는 BFF. 조회, 변경 2종(NHI 회수, 정책 요청 승인), 운영자 본인의 Passkey·TOTP 관리. 1.1의 적용·키 회전은 admin API에만 있고 콘솔 화면은 없다 | 전체 기능 Admin Console |
 | 성숙도 | 릴리스 후보. 외부 감사와 운영 사례가 없다 | 오랜 운영 사례와 넓은 생태계 |
 
 Keycloak에서 옮기는 방법은 [`docs/migration-from-keycloak.md`](docs/migration-from-keycloak.md)에 있다.
@@ -89,11 +90,12 @@ curl -s http://localhost:8080/readyz                                       # {"s
 
 ## 아직 없는 것
 
-과장 없이 적는다. 아래는 `main`에 없으며, 앞의 두 항목이 다음 마일스톤이다.
+과장 없이 적는다. 아래는 `main`에 없다.
 
-- **바로 쓰는 사람 로그인**: 화면(`apps/account`), 포털 API, 동의 엔진은 있지만 `rustsso serve`가 이들을 잇지 않는다. 그래서 `serve`의 `/oauth2/authorize`는 `login_required`로 끝난다. 포털 라우터와 동의 엔진을 잇는 `ConsentStore` 구현도 없다. NHI 발급과 조회는 이와 무관하게 동작한다.
-- **외부로 나가는 HTTPS 전송**: Back-Channel Logout, 외부 IdP, SIEM 웹훅 모듈은 전송 계층을 인터페이스로만 둔다. 서버 크레이트에는 이들을 위한 HTTPS 클라이언트 구현이 없다.
-- **`apply` 명령**: 승인된 설정 번들을 DB에 반영하는 CLI가 없다. 반영 로직(`PgChangeApplier`)은 라이브러리에만 있다. Phase 1에서는 필요한 행을 SQL로 넣는다([`deploy/README.md`](deploy/README.md) 3단계).
+- **여러 인스턴스**: 1.1 기능의 진행 중 상태(동의, 가입, 외부 로그인, 회전된 키, 웹훅 대기열)는 프로세스 메모리에 있다. 이 기능을 켜면 인스턴스 하나로 운영한다. 재시작하면 진행 중이던 흐름은 처음부터 다시 해야 하고, 회전된 키는 사라져 `signing.pk8`로 돌아간다.
+- **SAML 서명 검증기**: XML-DSig 구현이 없다. 검증기 없이 서명을 건너뛰는 설정도 없다.
+- **외부 IdP 로그인 뒤 원래 앱으로 돌아가기**: `apps/account`의 IdP 버튼은 `next`를 넘기지 않는다. 앱의 `authorize`에서 시작했어도 외부 IdP로 로그인하면 `/account/security`에서 끝나고, 앱에서 다시 시작하면 이어진다.
+- **`apply` 명령**: CLI는 없다. 승인된 번들은 admin API의 적용 경로로 반영한다. 새 realm은 키 파일을 두고 재시작해야 서비스된다. 스위치를 켜지 않은 배포에서는 필요한 행을 SQL로 넣는다([`deploy/README.md`](deploy/README.md) 3단계).
 - **MCP 전송 계층**: `sso-mcp`는 `rmcp` 서버 핸들러를 제공하는 라이브러리다. `rustsso` 바이너리는 MCP 엔드포인트를 열지 않는다.
 - 공개 컨테이너 이미지와 Helm 저장소, 외부 보안 감사.
 

@@ -52,13 +52,16 @@ use sqlx::PgPool;
 use sso_crypto::SecretBytes;
 use sso_mcp::PseudonymKey;
 use sso_policy::model::RealmKind;
+use sso_storage::AuditReceipt;
 use sso_webauthn::{
     ReEnrollmentKey, RecoveryService, TotpKeyring, TotpService, WebAuthnConfig, WebAuthnService,
 };
 use time::Duration;
+use time::format_description::well_known::Rfc3339;
 
 pub use self::auth::{AdminError, AdminPrincipal, PERMISSION_NAMESPACE};
 pub use self::mutate::{PERMISSION_NHI_REVOKE, STEP_UP_MAX_AGE};
+use super::ops_runtime::{AuditWebhook, one_event};
 use super::{
     HostPorts, MIN_KEY_BYTES, Pools, ServeError, ServeSettings, VerifiedConfig, keyfile, observe,
 };
@@ -262,6 +265,8 @@ impl Registries {
 #[derive(Clone)]
 pub struct AdminState {
     inner: Arc<Inner>,
+    /// Told of every audit event this API commits.
+    webhook: Option<AuditWebhook>,
 }
 
 struct Inner {
@@ -361,6 +366,7 @@ impl AdminState {
             .totp
             .map(|keyring| TotpService::new(pools.app.clone(), keyring));
         Ok(Self {
+            webhook: None,
             inner: Arc::new(Inner {
                 listen_addr: admin.listen_addr,
                 origin: admin.origin,
@@ -383,6 +389,25 @@ impl AdminState {
                 registries,
             }),
         })
+    }
+
+    /// With `webhook` told of the audit events of the admin API.
+    #[must_use]
+    pub fn with_webhook(mut self, webhook: Option<AuditWebhook>) -> Self {
+        self.webhook = webhook;
+        self
+    }
+
+    /// Offers the committed event `receipt` of `action` to the webhook, if there is one.
+    /// Never waits, and a failure is the webhook's own: the event is on record.
+    fn notify(&self, action: &'static str, outcome: &'static str, receipt: &AuditReceipt) {
+        if let (Some(webhook), Ok(at)) = (&self.webhook, receipt.occurred_at.format(&Rfc3339)) {
+            let mut batch = one_event(self.realm(), action, receipt.event_id, &at);
+            for event in &mut batch.events {
+                event.outcome = outcome;
+            }
+            webhook.offer(batch);
+        }
     }
 
     /// The address the admin listener is to bind.

@@ -20,7 +20,7 @@ use sso_storage::{AuditOutcome, RealmTx, begin_realm_tx};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::client::{RegisteredClient, load_client};
+use crate::client::{RegisteredClient, load_client, share_client};
 use crate::code::{CodeGrant, Consumed};
 use crate::error::{ErrorCode, OAuthError, no_store};
 use crate::exchange::{TOKEN_EXCHANGE_GRANT, exchange};
@@ -141,7 +141,7 @@ async fn redeem_code(
         .ok_or(OAuthError::invalid_grant())?;
 
     let mut tx = begin_realm_tx(state.pool(), realm).await?;
-    let client = load_client(&mut tx, client_id)
+    load_client(&mut tx, client_id)
         .await?
         .ok_or(OAuthError::invalid_client())?;
 
@@ -168,7 +168,7 @@ async fn redeem_code(
         && grant.redirect_uri == redirect_uri
         && verify_pkce_s256(code_verifier, &grant.code_challenge)
     {
-        issue_for_code(state, realm, tx, &client, &grant, now).await
+        issue_for_code(state, realm, tx, client_id, &grant, now).await
     } else {
         Err(OAuthError::invalid_grant())
     }
@@ -179,11 +179,17 @@ async fn issue_for_code(
     state: &OidcState,
     realm: &str,
     mut tx: RealmTx,
-    client: &RegisteredClient,
+    client_id: &str,
     grant: &CodeGrant,
     now: OffsetDateTime,
 ) -> Result<TokenResponse, OAuthError> {
     lock_code_family(&mut tx, grant.family_id).await?;
+    // The client may have been tightened since the code was issued: how the user signed in
+    // must be good enough for the client as it is now, and stays so until the commit.
+    let client = share_client(&mut tx, client_id)
+        .await?
+        .filter(|client| client.accepts(&grant.amr))
+        .ok_or(OAuthError::invalid_grant())?;
     // The subject must still be active and on the session version the code was issued under.
     // `FOR SHARE`, held until the commit: a logout of this subject (`FOR UPDATE`) either
     // went first, and the version no longer matches, or waits and then revokes the family
@@ -196,7 +202,7 @@ async fn issue_for_code(
     let issuer = Issuer {
         state,
         realm,
-        client,
+        client: &client,
         now,
     };
     let grantee = Grantee {
@@ -226,13 +232,19 @@ async fn issue_for_code(
         id_token: issuer.id_token(grant)?,
         scope: scope_string(&grant.scope),
     };
+    let mut metadata =
+        json!({"client_id": client.client_id.as_str(), "family_id": grant.family_id});
+    if let Some(sid) = &grant.sid {
+        // Which browser session the client took part in: who is told when it ends.
+        metadata["sid"] = json!(sid);
+    }
     let event = Audit {
         event_type: "token.issue",
         outcome: AuditOutcome::Allow,
         sub: Some(grant.sub),
         auth_method: "authorization_code",
         ip_country: None,
-        metadata: json!({"client_id": client.client_id.as_str(), "family_id": grant.family_id}),
+        metadata,
     };
     audit(&mut tx, event).await?;
     tx.commit().await?;

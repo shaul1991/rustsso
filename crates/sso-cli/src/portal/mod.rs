@@ -1,6 +1,6 @@
 //! The end-user portal API: hosted sign-up and sign-in (`/auth/v1/*`, [`auth`]) and the
-//! self-service account pages (`/account/v1/*`, [`session`] and [`account`]). Nothing mounts
-//! [`build_portal_router`] yet: a deployment that does not ask for it has none of the routes.
+//! self-service account pages (`/account/v1/*`, [`session`] and [`account`]). `serve` mounts it
+//! through [`crate::serve::portal_oidc`]: a deployment that does not ask for it has no such route.
 //!
 //! Every answer is `Cache-Control: no-store`. Every request that is not a `GET`, `HEAD` or
 //! `OPTIONS` must name the portal origin as its `Origin`, exactly, and behind the session
@@ -146,7 +146,7 @@ impl From<TotpError> for PortalError {
 }
 
 /// Who may create an account in a realm: nobody unless said otherwise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignupMode {
     #[default]
@@ -465,7 +465,7 @@ impl<'de> Visitor<'de> for Unique {
 
 /// The body as `T`: one JSON object, no key twice, no field `T` does not name. An array is
 /// refused although serde would read a struct from one, field by field.
-fn strict<T: DeserializeOwned>(body: &[u8]) -> Reply<T> {
+pub(crate) fn strict<T: DeserializeOwned>(body: &[u8]) -> Reply<T> {
     let mut json = serde_json::Deserializer::from_slice(body);
     let value = Unique
         .deserialize(&mut json)
@@ -546,7 +546,7 @@ async fn guard(State(state): St, request: Request, next: Next) -> Response {
     response
 }
 
-/// The portal router. Nothing mounts it by default.
+/// The portal router. `serve` mounts it only if it is asked to.
 pub fn build_portal_router(state: PortalState) -> Router {
     let (realm, own) = ("/auth/v1/realms/{realm}", "/account/v1");
     let at = |base: &str, path: &str| format!("{base}{path}");

@@ -603,6 +603,7 @@ mod tests {
                 .iter()
                 .map(|audience| Audience::new(*audience).unwrap())
                 .collect(),
+            auth_methods: Vec::new(),
         }
     }
 
