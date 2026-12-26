@@ -185,6 +185,7 @@ it("adds a passkey: start → navigator.credentials.create → finish → refres
   click("Add passkey");
   expect(await screen.findByText("Passkey added.")).toBeTruthy();
   expect(mutations().map((c) => c.body)).toEqual([{}, {}, { challenge_id: START.challenge_id, credential: expect.anything() }]); // a blank label is omitted, not sent empty
+  await waitFor(() => expect(reads()).toBe(2)); // the reload of this add must not count for the next one
   calls.length = 0;
 
   create.mockResolvedValueOnce(new FakeCredential());
@@ -204,7 +205,7 @@ it("adds a passkey: start → navigator.credentials.create → finish → refres
   expect(toBase64Url((options.challenge as Uint8Array<ArrayBuffer>).buffer)).toBe(START.options.publicKey.challenge);
   expect(options.excludeCredentials![0]!.id).toBeInstanceOf(Uint8Array);
   expect(screen.getByLabelText<HTMLInputElement>(/Label/).value).toBe("");
-  expect(reads()).toBe(1); // the list is read again after the add
+  await waitFor(() => expect(reads()).toBe(1)); // the list is read again after the add
 });
 
 it("treats step_up_required as a re-authentication prompt only on a 403, in the shared and the /security wording", async () => {

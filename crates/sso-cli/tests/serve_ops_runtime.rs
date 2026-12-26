@@ -827,7 +827,9 @@ fn receiver(
         let mut body = vec![0; length.lines().next().unwrap().parse().unwrap()];
         stream.read_exact(&mut body)?;
         let location = "Location: http://169.254.169.254/";
-        write!(stream, "HTTP/1.1 {status}\r\n{location}\r\n\r\n")?;
+        // In one write: a client that has read the status line may be gone before a second.
+        let response = format!("HTTP/1.1 {status}\r\n{location}\r\n\r\n");
+        stream.write_all(response.as_bytes())?;
         stream.flush()?;
         Ok(head + std::str::from_utf8(&body).unwrap())
     }
