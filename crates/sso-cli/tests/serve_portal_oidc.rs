@@ -245,8 +245,22 @@ async fn http(addr: SocketAddr, request: Request<Body>) -> Answer {
     }
 }
 
+/// The name of the second realm of the host with `realm`.
+fn other(realm: &str) -> String {
+    format!("{realm}-other")
+}
+
+/// Registers `client` in `realm` with [`CALLBACK`].
+async fn register(owner: &PgPool, realm: &str, client: &str, logout_uri: Option<&str>) {
+    sqlx::query("INSERT INTO clients (client_id, realm_id, tier, audience, redirect_uris, backchannel_logout_uri, allowed_scopes, region_policy_json, auth_methods, config_sha256) VALUES ($1, $2, 'first_party', 'api:' || $1, $3, $4, '{openid,orders:read}', $5, '{passkey}', repeat('0', 64))")
+        .bind(client).bind(realm).bind(vec![CALLBACK.to_owned()]).bind(logout_uri)
+        .bind(json!({"supported_regions": ["KR"], "cross_region_access": "deny"}))
+        .execute(owner).await.unwrap();
+}
+
 /// The portal on one listener, the provider with the token endpoint on another, over the same
-/// [`OidcState`]; one realm with open sign-up, and a client in it.
+/// [`OidcState`]; one realm with open sign-up, and a client in it; and another realm.
+#[derive(Clone)]
 struct Host {
     owner: PgPool,
     oidc: OidcState,
@@ -277,31 +291,32 @@ impl Host {
         });
 
         let realm = format!("w1-{}", &Uuid::new_v4().simple().to_string()[..12]);
-        sqlx::query("INSERT INTO realms (realm_id, kind, mfa_policy, session_idle_sec) VALUES ($1, 'ecosystem', 'optional_step_up', 1800)")
-            .bind(&realm).execute(&owner).await.unwrap();
+        let other = other(&realm);
+        sqlx::query("INSERT INTO realms (realm_id, kind, mfa_policy, session_idle_sec) SELECT unnest($1::text[]), 'ecosystem', 'optional_step_up', 1800")
+            .bind(vec![realm.clone(), other.clone()]).execute(&owner).await.unwrap();
         let client = format!("app-{realm}");
-        sqlx::query("INSERT INTO clients (client_id, realm_id, tier, audience, redirect_uris, backchannel_logout_uri, allowed_scopes, region_policy_json, auth_methods, config_sha256) VALUES ($1, $2, 'first_party', 'api:' || $1, $3, $4, '{openid,orders:read}', $5, '{passkey}', repeat('0', 64))")
-            .bind(&client).bind(&realm).bind(vec![CALLBACK.to_owned()]).bind(logout_uri)
-            .bind(json!({"supported_regions": ["KR"], "cross_region_access": "deny"}))
-            .execute(&owner).await.unwrap();
+        register(&owner, &realm, &client, logout_uri).await;
 
-        let key = SigningKey::generate(SigningAlgorithm::EdDsa).unwrap();
-        let (kid, der) = (key.kid().to_owned(), key.expose_pkcs8_der());
-        let copy = SigningKey::from_pkcs8_der(&kid, SigningAlgorithm::EdDsa, der);
-        let mut ring = JwksKeyRing::new();
-        ring.stage(key).unwrap();
-        let (now, retire) = (OffsetDateTime::now_utc(), Duration::seconds(900));
-        ring.activate(&kid, now, retire).unwrap();
-        let keys = RealmKeys {
-            signing: ring,
-            mac_key: SecretBytes::from_slice(random_key().as_bytes()),
-            logout_signing: copy.ok(),
+        let keys = |realm: &str| {
+            let key = SigningKey::generate(SigningAlgorithm::EdDsa).unwrap();
+            let (kid, der) = (key.kid().to_owned(), key.expose_pkcs8_der());
+            let copy = SigningKey::from_pkcs8_der(&kid, SigningAlgorithm::EdDsa, der);
+            let mut ring = JwksKeyRing::new();
+            ring.stage(key).unwrap();
+            let (now, retire) = (OffsetDateTime::now_utc(), Duration::seconds(900));
+            ring.activate(&kid, now, retire).unwrap();
+            let keys = RealmKeys {
+                signing: ring,
+                mac_key: SecretBytes::from_slice(random_key().as_bytes()),
+                logout_signing: copy.ok(),
+            };
+            (RealmId::new(realm).unwrap(), keys)
         };
-        let realms = [(RealmId::new(realm.as_str()).unwrap(), keys)];
+        let realms = [keys(&realm), keys(&other)];
         let oidc = OidcState::new(&OidcConfig::new(ORIGIN), app.clone(), realms).unwrap();
 
         let key = ReEnrollmentKey::new(&SecretBytes::new(vec![7; 32])).unwrap();
-        let portal = RealmPortal {
+        let portal = || RealmPortal {
             display_name: "W1".to_owned(),
             signup_mode: SignupMode::Closed,
             external_idps: Vec::new(),
@@ -312,7 +327,7 @@ impl Host {
             portal_origin: String::new(),
             rp_id: RP_ID.to_owned(),
             loopback_dev: false,
-            realms: BTreeMap::from([(realm.clone(), portal)]),
+            realms: BTreeMap::from([(realm.clone(), portal()), (other, portal())]),
             pii_kek: MasterKek::generate().unwrap(),
             email_hash_key: SecretBytes::new(vec![9; 32]),
             recovery: RecoveryService::new(app.clone(), admin, 24, key.clone()).unwrap(),
@@ -728,5 +743,73 @@ async fn logout_ends_the_session_and_tells_the_relying_party() {
     // Again: there is nothing left to end, and nobody is told twice.
     let answer = h.logout(&who, &hint, SIGNED_OUT).await;
     assert_eq!(answer.location().as_str(), format!("{SIGNED_OUT}?state=z"));
+    assert!(!answer.headers.contains_key("set-cookie"));
     assert_eq!(h.events("portal.end_session", who.sub).await.len(), 1);
+}
+
+#[tokio::test]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn a_logout_that_proves_nothing_leaves_the_cookie_alone() {
+    let h = Host::new(production(), None).await;
+    let who = h.login(&h.signup().await).await;
+    let hint = h.id_token(&who).await;
+    let elsewhere = Host {
+        realm: other(&h.realm),
+        ..h.clone()
+    };
+
+    // Another realm of the same origin, without a hint: nothing there to end.
+    let bare = format!("/realms/{}/oauth2/logout", elsewhere.realm);
+    let answer = h.navigate(&bare, Some(&who)).await;
+    assert_eq!(answer.location().path(), "/login");
+    assert!(!answer.headers.contains_key("set-cookie"));
+    // With a hint, which is not one of that realm.
+    let answer = elsewhere.logout(&who, &hint, "").await;
+    answer.refused(400, "invalid_request");
+    assert!(!answer.headers.contains_key("set-cookie"));
+    // Its own realm without a hint, with and without a session.
+    let bare = format!("/realms/{}/oauth2/logout", h.realm);
+    for (session, page) in [(Some(&who), "/account/security"), (None, "/login")] {
+        let answer = h.navigate(&bare, session).await;
+        assert_eq!(answer.location().path(), page);
+        assert!(!answer.headers.contains_key("set-cookie"));
+    }
+    let session = h.navigate("/account/v1/session", Some(&who)).await;
+    assert_eq!(session.status, 200);
+}
+
+#[tokio::test]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn only_the_relying_parties_of_the_ended_session_are_told() {
+    let ((first, told), (second, untold)) = (relying_party().await, relying_party().await);
+    let loopback = BackchannelLogoutDispatcher::loopback_test_mode();
+    let h = Host::new(loopback, Some(&first)).await;
+    let rp2 = Host {
+        client: format!("rp2-{}", h.realm),
+        ..h.clone()
+    };
+    register(&h.owner, &h.realm, &rp2.client, Some(&second)).await;
+    // One person, two browsers, each at a client of its own.
+    let passkey = h.signup().await;
+    let (a, b) = (h.login(&passkey).await, h.login(&passkey).await);
+    assert_eq!(a.sub, b.sub);
+    let (hint_a, hint_b) = (h.id_token(&a).await, rp2.id_token(&b).await);
+
+    let count = |seen: &Received| seen.lock().unwrap().len();
+    assert_eq!(h.logout(&a, &hint_a, "").await.status, 303);
+    let delivered = h.eventually("logout.backchannel.delivered", a.sub).await;
+    assert_eq!(delivered["client_id"], h.client);
+    let ended = h.events("portal.end_session", a.sub).await;
+    assert_eq!(ended[0]["backchannel_clients"], json!([h.client]));
+    assert_eq!((count(&told), count(&untold)), (1, 0));
+
+    // The other session was not touched, and ends for its own client.
+    assert_eq!(rp2.logout(&b, &hint_b, "").await.status, 303);
+    for _ in 0..100 {
+        if count(&untold) > 0 {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+    assert_eq!((count(&told), count(&untold)), (1, 1));
 }

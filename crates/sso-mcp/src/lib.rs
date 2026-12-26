@@ -31,7 +31,7 @@ mod webhook;
 pub use authority::{PERMISSION_POLICY_APPLY_APPROVE, PERMISSION_POLICY_APPLY_EXECUTE};
 pub use change::{PlannedChange, diff_sha256, required_approvals};
 pub use error::Error;
-pub use gate::{ApprovalReceipt, ChangeApplier, ExecutedChange, HitlGateService};
+pub use gate::{ApprovalReceipt, ChangeApplier, ExecutedChange, ExecutorSession, HitlGateService};
 pub use paths::AllowedRoots;
 pub use pg_applier::PgChangeApplier;
 pub use planner::{ConfigPlanner, DriftReport, MAX_APPROVAL_TTL_SEC, ProposedChange};

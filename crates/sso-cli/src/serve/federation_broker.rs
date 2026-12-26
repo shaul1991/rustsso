@@ -267,7 +267,7 @@ pub fn load_providers(
     let path = path.filter(|path| !path.split('/').any(|part| part == ".."));
     let path = path.ok_or(unusable("it must be an absolute path without `..`"))?;
     // From the root on, each component is opened relative to the one before, following none.
-    let raw = keyfile::read(FsPath::new("/"), path).map_err(unusable)?;
+    let raw = keyfile::read_plain(FsPath::new("/"), path).map_err(unusable)?;
     let entries: Vec<ExternalProvider> = serde_json::from_slice(&raw)
         .map_err(|_| unusable("it is not a JSON list of the documented shape"))?;
     let mut providers = BTreeMap::new();
@@ -1016,7 +1016,8 @@ const CREATE_ACCOUNT: &str = "WITH subject AS ( \
 const HAS_TOTP: &str = "SELECT EXISTS (SELECT 1 FROM totp_enrollments \
      WHERE realm_id = app_realm_id() AND subject_id = $1 AND status = 'active')";
 /// As the portal stores a session, except that no passkey verified the user: the epoch is
-/// older than any step-up accepts.
+/// older than any step-up accepts, and marks the session as federated for `portal_oidc`, which
+/// tells clients `created_at` as the time of the sign-in.
 const CREATE_SESSION: &str = "INSERT INTO user_portal_sessions \
          (realm_id, subject_id, token_hash, csrf_token_hash, state, session_version, \
           uv_verified_at, expires_at) \

@@ -30,6 +30,30 @@ pub(super) const UNREADABLE: &str = "the file cannot be read";
 /// A fixed description of what is wrong; never the content.
 #[cfg(unix)]
 pub(super) fn read(dir: &Path, file: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    const REASON: &str =
+        "the file is accessible to group or others (its mode must be 0600 or 0400)";
+    read_unless(dir, file, (0o077, REASON))
+}
+
+/// [`read`] for a file that may not be executable either: its mode is `0600`, `0400` or less.
+///
+/// # Errors
+///
+/// As [`read`].
+#[cfg(unix)]
+pub(super) fn read_plain(dir: &Path, file: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    const REASON: &str =
+        "the file is executable or accessible to group or others (its mode must be 0600 or 0400)";
+    read_unless(dir, file, (0o177, REASON))
+}
+
+/// [`read`], refusing a file with any of the mode bits `forbidden` for the reason given.
+#[cfg(unix)]
+fn read_unless(
+    dir: &Path,
+    file: &str,
+    (forbidden, reason): (u32, &'static str),
+) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     use std::io::Read as _;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -61,8 +85,8 @@ pub(super) fn read(dir: &Path, file: &str) -> Result<Zeroizing<Vec<u8>>, &'stati
     if !metadata.file_type().is_file() {
         return Err("the file is not a regular file");
     }
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err("the file is accessible to group or others (its mode must be 0600 or 0400)");
+    if metadata.permissions().mode() & forbidden != 0 {
+        return Err(reason);
     }
     if metadata.len() > MAX_KEY_FILE_BYTES {
         return Err("the file is too large to be a key");
@@ -80,6 +104,12 @@ pub(super) fn read(dir: &Path, file: &str) -> Result<Zeroizing<Vec<u8>>, &'stati
 #[cfg(not(unix))]
 pub(super) fn read(_dir: &Path, _file: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     Err("this platform cannot check who may read a key file")
+}
+
+/// As [`read`].
+#[cfg(not(unix))]
+pub(super) fn read_plain(dir: &Path, file: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    read(dir, file)
 }
 
 /// Why `key` is not accepted as a symmetric key although it is long enough: it is one byte or

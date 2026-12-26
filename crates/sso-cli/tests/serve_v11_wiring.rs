@@ -591,12 +591,10 @@ async fn by_default_nothing_of_it_is_there() {
         let back: Url = asked.headers["location"].to_str().unwrap().parse().unwrap();
         assert_eq!(target(&back), CALLBACK);
         assert_eq!(param(&back, "error").as_deref(), Some("login_required"));
-        assert_eq!(
-            get(server.public, &oauth("logout", &[("a", "b")]), None)
-                .await
-                .status,
-            405
-        );
+        let logout = get(server.public, &oauth("logout", &[("a", "b")]), None).await;
+        logout.refused(404, "not_found");
+        let logout = post(public, "/realms/ecosystem/oauth2/logout", None, &json!({})).await;
+        assert_eq!(logout.status, 401, "the provider's own is still there");
         assert_eq!(kids(&server, ADMIN_JWKS).await.len(), 1);
         assert_eq!(get(server.public, "/readyz", None).await.status, 200);
     }
@@ -800,11 +798,11 @@ async fn each_operation_is_mounted_by_its_own_switch() {
         (
             off(&[APPLY]),
             (200, None),
-            (403, Some("policy_apply_disabled")),
+            (404, Some("policy_apply_disabled")),
         ),
         (
             off(&[ROTATION, webhook[0], webhook[1]]),
-            (403, Some("jwks_rotation_disabled")),
+            (404, Some("jwks_rotation_disabled")),
             (404, Some("not_found")),
         ),
         // The webhook alone opens no route.
@@ -1003,6 +1001,33 @@ async fn a_server_that_is_configured_by_halves_does_not_start() {
         &no_admin.map(|name| (name, None)),
         "RUSTSSO_ADMIN_LISTEN_ADDR is not set",
     );
+
+    // An apply role that may do more than it needs, or that does not inherit what it needs.
+    let apply = &site.env[ENV_APPLY_DATABASE_URL];
+    let password = apply.split_once(':').unwrap().1;
+    let password = password.split_once(':').unwrap().1;
+    let password = password.split_once('@').unwrap().0;
+    for (attributes, also, reason) in [
+        ("", "DELETE ON realms", "may do more than"),
+        ("", "DELETE ON audit_events", "may do more than"),
+        ("NOINHERIT", "INSERT ON realms", "the apply role may not"),
+    ] {
+        let role = format!("v11_bad_{}", Uuid::new_v4().simple());
+        let create = format!(
+            "CREATE ROLE {role} LOGIN {attributes} PASSWORD '{password}' \
+                 IN ROLE rustsso_realm_admin;
+             GRANT INSERT, UPDATE ON realms TO {role};
+             GRANT INSERT ON reconcile_snapshots TO {role};
+             GRANT {also} TO {role}"
+        );
+        let create = sqlx::raw_sql(AssertSqlSafe(create));
+        create.execute(&site.owner).await.unwrap();
+        let url = apply.replace(APPLY_ROLE, &role);
+        refused(&[(ENV_APPLY_DATABASE_URL, Some(&url))], reason);
+        let drop = format!("DROP OWNED BY {role}; DROP ROLE {role}");
+        let drop = sqlx::raw_sql(AssertSqlSafe(drop));
+        drop.execute(&site.owner).await.unwrap();
+    }
 
     // The keys of the portal are files like every other key.
     let secrets = site.dir.path().join("secrets");

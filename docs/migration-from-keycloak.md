@@ -34,13 +34,13 @@ rustsso는 Keycloak의 대체품 전체가 아니다. 아래에 해당하면 지
 | Token introspection (client 자격 증명) | `POST /realms/{realm}/oauth2/introspect` | 자원 서버가 자기 비밀값(`Authorization: Bearer`)으로 인증하고 자기 audience의 토큰만 본다 |
 | Token exchange | RFC 8693 교환 | 같은 realm 안에서 좁히기만 한다. `act` 체인 최대 3단계 |
 | Impersonation | 읽기 전용 impersonation(`imp_ro`) | 사람 승인, 사건 번호, 최대 900초, 읽기 스코프만 |
-| Identity Provider(브로커링) | 외부 IdP 제공자 파일(`RUSTSSO_EXTERNAL_IDP_CONFIG_PATH`), 테넌트용은 `partners/<id>.yaml` + `sso-federation` | OIDC는 `serve`에서 동작한다(PKCE, 기본 꺼짐, 포털 필요). 등록한 제공자는 `/login`에 버튼으로 나온다. 이메일로 계정을 병합하지 않는다(`OPA-04`). SAML은 XML 서명 검증기를 넣은 호스트에서만 동작한다 |
+| Identity Provider(브로커링) | 외부 IdP 제공자 파일(`RUSTSSO_EXTERNAL_IDP_CONFIG_PATH`), 테넌트용은 `partners/<id>.yaml` + `sso-federation` | OIDC는 `serve`에서 동작한다(PKCE, 기본 꺼짐, 포털 필요). 등록한 제공자는 `/login`에 버튼으로 나온다. 이메일로 계정을 병합하지 않는다(`OPA-04`). 외부 로그인을 받을 클라이언트는 `auth_methods`에 `passkey`·`password`·`sms_otp` 외의 방식을 선언해야 한다. SAML은 XML 서명 검증기를 넣은 호스트에서만 동작한다 |
 | Groups, Realm/Client roles | 테넌트 멤버십 + 권한, `sso-pdp` | 역할 매퍼가 아니라 인가 결정 API(`/realms/{realm}/pdp/evaluate`)로 판정 |
 | Required action: Configure OTP | `sso-webauthn` TOTP | RFC 6238, SHA-1·6자리·30초. 등록 정보는 옮기지 않고 새로 등록한다. 키(`RUSTSSO_TOTP_ENCRYPTION_KEY`)가 없으면 운영자용 TOTP 경로는 503이다 |
 | Account Console | `apps/account`의 `/account/security` | Passkey, TOTP, 복구 코드, 세션, 외부 계정. `RUSTSSO_PORTAL_ENABLED`가 필요하다 |
 | User registration | `/signup` + `realm_signup_invites` | realm마다 닫힘(기본)·초대·공개(`RUSTSSO_PORTAL_SIGNUP_MODES`) |
 | Valid post logout redirect URIs | `RUSTSSO_PORTAL_POST_LOGOUT_URIS` | 클라이언트별 `https://` URI 목록. 정확히 일치해야 한다 |
-| Backchannel logout URL | `oidc.backchannel_logout_uri` | 포털의 `GET /oauth2/logout`이 끝낸 세션의 RP에 Logout Token을 보낸다. 공개 주소의 HTTPS만, 최대 3회 시도 |
+| Backchannel logout URL | `oidc.backchannel_logout_uri` | 포털의 `GET /oauth2/logout`이 끝낸 그 세션에서 토큰을 받은 RP에만 Logout Token을 보낸다. 공개 주소의 HTTPS만, 최대 3회 시도 |
 | Realm 키 회전 | `/admin/v1/keys/rotate`, `/admin/v1/keys/{kid}/retire` | `RUSTSSO_JWKS_ROTATION_ENABLED`(기본 꺼짐). 운영자 realm의 키만, 메모리에서만 회전한다. 재시작하면 `signing.pk8`로 돌아간다. 다른 realm은 키 파일 교체와 재시작 |
 | Required action: WebAuthn | `sso-webauthn` Passkey | 사용자 검증 필수. `workforce_admin` realm은 Passkey 필수이고 셀프 복구가 없다(`OPA-06`) |
 | Admin Console | `apps/console` | 조회(realm, 클라이언트, NHI, 자원 서버, 감사 triage, 정책 요청)와 변경 2종(NHI 회수, 정책 요청 승인), 운영자 본인의 Passkey·TOTP 관리(`/security`) |

@@ -38,6 +38,7 @@ fn client(tier: ClientTier) -> RegisteredClient {
         },
         access_ttl_secs: 300,
         allowed_exchange_auds: BTreeSet::new(),
+        auth_methods: vec!["passkey".to_owned()],
     }
 }
 
@@ -347,4 +348,24 @@ fn redirect_percent_encodes_values_and_extends_an_existing_query() {
         )),
         "https://app.example.com/cb?tenant=1&error=access_denied"
     );
+}
+
+#[test]
+fn a_federated_session_needs_a_client_that_takes_external_sign_ins() {
+    let amr = |methods: &[&str]| methods.iter().map(|&m| m.to_owned()).collect::<Vec<_>>();
+    let mut client = client(ClientTier::FirstParty);
+    for (methods, federated) in [
+        (vec!["passkey"], false),
+        (vec!["passkey", "password", "sms_otp"], false),
+        (vec![], false),
+        (vec!["passkey", "google"], true),
+        (vec!["b2b_oidc:corp"], true),
+    ] {
+        client.auth_methods = amr(&methods);
+        assert!(client.accepts(&amr(&["pop", "user"])), "{methods:?}");
+        // A second factor does not make a passkey of it.
+        for session in [amr(&["fed"]), amr(&["fed", "mfa"])] {
+            assert_eq!(client.accepts(&session), federated, "{methods:?}");
+        }
+    }
 }

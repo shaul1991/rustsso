@@ -12,7 +12,8 @@
 //! which puts it behind the admin origin, the session, the CSRF token and `no-store`; mounted
 //! anywhere else, every route is 401. The mutations then ask for the operator's own realm,
 //! the permission, a user verification within [`STEP_UP_MAX_AGE`] and a person (`SEC-24`),
-//! and judge all of that again in a transaction before anything is changed.
+//! and judge all of that again in a transaction before anything is changed. An apply does so
+//! once it holds the lock on the request, and once more before it commits.
 //!
 //! **Database role of an apply.** [`PgChangeApplier`] writes `realms`, which the migrations
 //! let neither `rustsso_app` nor `rustsso_realm_admin` do. It runs as a role of its own, and
@@ -53,8 +54,8 @@ use sso_crypto::{
 };
 use sso_domain::{Audience, AuthMethod, Permission, Principal, RealmId};
 use sso_mcp::{
-    AllowedRoots, AuditTriage, HitlGateService, MAX_TRIAGE_RESPONSE_BYTES, MAX_TRIAGE_SCAN_ROWS,
-    MAX_TRIAGE_WINDOW, PERMISSION_POLICY_APPLY_EXECUTE, PgChangeApplier,
+    AllowedRoots, AuditTriage, ExecutorSession, HitlGateService, MAX_TRIAGE_RESPONSE_BYTES,
+    MAX_TRIAGE_SCAN_ROWS, MAX_TRIAGE_WINDOW, PERMISSION_POLICY_APPLY_EXECUTE, PgChangeApplier,
     TRIAGE_STATEMENT_TIMEOUT_MS, TriageBudget, TriagedEvent, WEBHOOK_TIMEOUT, WebhookDispatcher,
     WebhookEndpoint, WebhookError, WebhookRequest, WebhookTransport,
 };
@@ -96,6 +97,9 @@ pub const WEBHOOK_QUEUE: usize = 256;
 const MAX_WEBHOOK_RESPONSE_BYTES: usize = 64 * 1024;
 /// Bounds every statement of a mutation, and its wait for a lock.
 const MUTATION_TIMEOUTS: &str = "SET LOCAL statement_timeout = '5s'; SET LOCAL lock_timeout = '5s'";
+
+/// The audit event [`PgChangeApplier`] appends.
+const CHANGE_APPLIED: &str = "hitl.change_applied";
 
 /// What a deployment turns on. The default is nothing. `Debug` prints neither the webhook
 /// secret nor the path of its URL, which may carry a token of the receiver.
@@ -363,9 +367,14 @@ impl AuditWebhook {
 }
 
 /// The batch of one committed event that was allowed to an operator. It names no subject:
-/// `event_id` finds the row.
+/// `event_id` finds the row, and `auth_method` is what that row says.
 #[must_use]
 pub fn one_event(realm: &str, action: &'static str, event_id: i64, at: &str) -> AuditTriage {
+    // `PgChangeApplier` writes this event itself; an operator's session writes every other.
+    let auth_method = match action {
+        CHANGE_APPLIED => "config_apply",
+        _ => "passkey",
+    };
     AuditTriage {
         realm_id: realm.to_owned(),
         since: at.to_owned(),
@@ -386,7 +395,7 @@ pub fn one_event(realm: &str, action: &'static str, event_id: i64, at: &str) -> 
             created_at: at.to_owned(),
             action,
             outcome: "allow",
-            auth_method: "passkey",
+            auth_method,
             subject_pseudonym: None,
             actor_pseudonym: None,
         }],
@@ -582,24 +591,69 @@ impl fmt::Debug for OpsAdminRuntime {
     }
 }
 
+/// Compares what the connected role may do with what it should, column by column where
+/// PostgreSQL grants by column: the privileges of `rustsso_realm_admin` and the three of the
+/// module documentation, and on the three tables no migration lets that role change never more
+/// than those, whatever it was granted since. Effective privileges: those of a role it is a
+/// member of without inheriting them do not count, and no other membership is allowed because
+/// `SET ROLE` would reach it. The first answer is "something is missing", the second
+/// "something is too much".
+const APPLY_PRIVILEGES: &str = "\
+WITH tables AS ( \
+    SELECT c.oid, c.relname AS name, n.nspname = 'public' \
+               AND c.relname IN ('realms', 'reconcile_snapshots', 'audit_events') AS guarded \
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+    WHERE c.relkind IN ('r', 'p') AND n.nspname <> 'information_schema' \
+      AND n.nspname NOT LIKE 'pg\\_%' \
+), privileges AS ( \
+    SELECT t.name, t.guarded, p.privilege, \
+           has_column_privilege(current_user, t.oid, a.attnum, p.privilege) AS held, \
+           has_column_privilege('rustsso_realm_admin', t.oid, a.attnum, p.privilege) AS base \
+    FROM tables t JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped, \
+         (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('REFERENCES')) AS p (privilege) \
+    UNION ALL \
+    SELECT t.name, t.guarded, p.privilege, has_table_privilege(current_user, t.oid, p.privilege), \
+           has_table_privilege('rustsso_realm_admin', t.oid, p.privilege) \
+    FROM tables t, (VALUES ('DELETE'), ('TRUNCATE'), ('TRIGGER')) AS p (privilege) \
+), judged AS ( \
+    SELECT held, CASE \
+        WHEN NOT guarded THEN base \
+        WHEN privilege = 'SELECT' THEN TRUE \
+        WHEN name = 'realms' THEN privilege IN ('INSERT', 'UPDATE') \
+        WHEN name = 'reconcile_snapshots' THEN privilege = 'INSERT' \
+        ELSE privilege = 'INSERT' AND base END AS wanted \
+    FROM privileges \
+) \
+SELECT (SELECT coalesce(bool_or(wanted AND NOT held), TRUE) FROM judged), \
+       (SELECT coalesce(bool_or(held AND NOT wanted), TRUE) FROM judged) \
+       OR EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname IN (current_user, session_user) \
+                  AND (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb \
+                       OR r.rolreplication)) \
+       OR EXISTS (SELECT 1 FROM pg_roles r \
+                  WHERE r.rolname NOT IN (current_user, 'rustsso_realm_admin') \
+                    AND pg_has_role(current_user, r.oid, 'MEMBER'))";
+
 /// Checks that `pool` may apply configuration and nothing beyond: confined like
-/// `rustsso_realm_admin` and a member of it ([`observe::assert_pool_role`]), with `INSERT`
-/// and `UPDATE` on `realms` and `INSERT` on `reconcile_snapshots`.
+/// `rustsso_realm_admin` and a member of it ([`observe::assert_pool_role`]), with exactly the
+/// privileges of that role, `INSERT` and `UPDATE` on `realms` and `INSERT` on
+/// `reconcile_snapshots` in effect.
 ///
 /// # Errors
 /// [`ServeError::NotReady`] or [`ServeError::InvalidSetting`].
 pub async fn assert_apply_role(pool: &PgPool) -> Result<(), ServeError> {
     let confined = observe::assert_pool_role(pool, PoolRole::RealmAdmin).await;
     confined.map_err(ServeError::NotReady)?;
-    let granted = "SELECT has_table_privilege('realms', 'INSERT') \
-                      AND has_table_privilege('realms', 'UPDATE') \
-                      AND has_table_privilege('reconcile_snapshots', 'INSERT')";
-    let granted = sqlx::query_scalar(granted).fetch_one(pool).await;
+    let judged = sqlx::query_as(APPLY_PRIVILEGES).fetch_one(pool).await;
     let unavailable = |_| ServeError::NotReady(observe::NotReady::DatabaseUnavailable);
-    let granted: bool = granted.map_err(unavailable)?;
-    let lacking = "the apply role may not INSERT and UPDATE realms or INSERT reconcile_snapshots";
-    let refused = ServeError::InvalidSetting(ENV_POLICY_APPLY_ENABLED, lacking);
-    granted.then_some(()).ok_or(refused)
+    let reason = match judged.map_err(unavailable)? {
+        (true, _) => {
+            "the apply role may not do all that rustsso_realm_admin may (does it INHERIT?), \
+             INSERT and UPDATE realms and INSERT reconcile_snapshots"
+        }
+        (false, true) => "the apply role may do more than apply configuration",
+        (false, false) => return Ok(()),
+    };
+    Err(ServeError::InvalidSetting(ENV_POLICY_APPLY_ENABLED, reason))
 }
 
 impl OpsAdminRuntime {
@@ -668,8 +722,9 @@ fn conflict(code: &str) -> Refusal {
     Refusal(StatusCode::CONFLICT, code.to_owned())
 }
 
+/// A route whose switch is off is not there; the code says which switch.
 fn disabled(code: &str) -> Refusal {
-    Refusal(StatusCode::FORBIDDEN, code.to_owned())
+    Refusal(StatusCode::NOT_FOUND, code.to_owned())
 }
 
 fn not_found() -> Refusal {
@@ -803,6 +858,8 @@ fn refused(err: &sso_mcp::Error) -> Refusal {
     use sso_mcp::Error;
     let code = match err {
         Error::Forbidden(_) => return AdminError::Forbidden.into(),
+        Error::SessionEnded => return AdminError::Unauthenticated.into(),
+        Error::StepUpRequired => return AdminError::StepUpRequired.into(),
         Error::RequestNotFound => return not_found(),
         Error::DiffMismatch => "diff_mismatch",
         Error::Refused(_) | Error::NoChanges => "request_not_executable",
@@ -840,9 +897,10 @@ async fn request_row(
 /// `policy_apply` request of the operator's realm, once, if the bundle in the configuration
 /// directory is the change that was approved and the operator was shown.
 ///
-/// [`HitlGateService::execute_approved_change`] with [`PgChangeApplier`] judges and writes in
-/// one transaction of the apply role: the approval, its quorum, the digest, the live rows,
-/// the snapshot and the audit events. What is asked before it here only names the refusal.
+/// [`HitlGateService::execute_approved_change_in_session`] with [`PgChangeApplier`] judges
+/// and writes in one transaction of the apply role: the operator and its session, the
+/// approval, its quorum, the digest, the live rows, the snapshot and the audit events. What
+/// is asked before it here only names the refusal.
 async fn apply_policy_request(
     State(state): State<OpsAdminRuntime>,
     principal: AdminPrincipal,
@@ -891,8 +949,17 @@ async fn apply_policy_request(
         auth_method: AuthMethod::Passkey,
         imp_ro: false,
     };
-    let executed = gate.execute_approved_change(&executor, id, bundle, &applier);
+    let session = ExecutorSession {
+        session_id: principal.session_id,
+        max_uv_age: STEP_UP_MAX_AGE,
+    };
+    let executed =
+        gate.execute_approved_change_in_session(&executor, session, id, bundle, &applier);
     if let Err(err) = executed.await {
+        use sso_mcp::Error::{Forbidden, SessionEnded, StepUpRequired};
+        if matches!(err, Forbidden(_) | SessionEnded | StepUpRequired) {
+            return Err(refused(&err));
+        }
         // Of two that run at once the second finds the approval consumed.
         let row = request_row(&mut live, id).await?;
         if row.is_some_and(|(status, ..)| status == "executed") {
@@ -908,7 +975,7 @@ async fn apply_policy_request(
     let event = sqlx::query_as(event).bind(id.to_string());
     let applied_at = match event.fetch_one(&mut *live).await {
         Ok(event @ (_, at)) => {
-            state.notify(&realm, "hitl.change_applied", event);
+            state.notify(&realm, CHANGE_APPLIED, event);
             at
         }
         Err(err) => {
@@ -1002,7 +1069,7 @@ fn unavailable(err: &CryptoError) -> AdminError {
 }
 
 /// The routes of this module, for [`super::admin::build_admin_router`] to put behind the
-/// session. What is turned off answers 403 `policy_apply_disabled` or
+/// session. What is turned off answers 404 `policy_apply_disabled` or
 /// `jwks_rotation_disabled`.
 pub fn build_ops_admin_router(state: OpsAdminRuntime) -> Router {
     let apply = "/admin/v1/realms/{realm}/policy-requests/{id}/apply";

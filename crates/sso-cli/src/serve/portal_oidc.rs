@@ -89,16 +89,19 @@ const LOAD_SESSION: &str = "UPDATE user_portal_sessions p SET last_seen_at = clo
        AND p.last_seen_at > clock_timestamp() - make_interval(secs => r.session_idle_sec) \
        AND r.realm_id = p.realm_id AND s.realm_id = p.realm_id AND s.sub = p.subject_id \
        AND s.status = 'active' AND s.session_version = p.session_version \
-     RETURNING p.*, p.subject_id AS sub, p.mfa_verified_at IS NOT NULL AS mfa";
+     RETURNING p.*, p.subject_id AS sub, p.mfa_verified_at IS NOT NULL AS mfa, \
+               p.uv_verified_at <= to_timestamp(0) AS federated";
 const REVOKE_SESSION: &str = "UPDATE user_portal_sessions SET state = 'revoked', revoked_at = now() \
      WHERE realm_id = app_realm_id() AND id = $1 AND state <> 'revoked'";
-/// The clients that exchanged a code of the subject `$1` since the session began at `$2`,
-/// give or take the clocks. One of another browser of the subject may be among them; the
-/// `sid` it is sent is not its own. The excluded reason marks rows without a token.
-const SESSION_CLIENTS: &str = "SELECT DISTINCT client_id FROM refresh_token_families \
-     WHERE realm_id = app_realm_id() AND sub = $1 AND created_at >= $2 - interval '1 minute' \
-       AND expires_at > clock_timestamp() \
-       AND revoke_reason IS DISTINCT FROM 'authorization_code_replay_before_issue'";
+/// The clients that exchanged a code of the session `$3` of the subject `$1`, and of no other
+/// session: the provider records the `sid` with every such exchange. The session began at
+/// `$2`, give or take the clocks. Who holds nothing any more is not told.
+const SESSION_CLIENTS: &str = "SELECT DISTINCT f.client_id FROM audit_events e \
+     JOIN refresh_token_families f ON f.realm_id = e.realm_id AND f.sub = e.subject_sub \
+          AND f.family_id::text = e.metadata->>'family_id' \
+     WHERE e.realm_id = app_realm_id() AND e.subject_sub = $1 AND e.event_type = 'token.issue' \
+       AND e.occurred_at >= $2 - interval '1 minute' AND e.metadata->>'sid' = $3 \
+       AND f.expires_at > clock_timestamp()";
 
 type Pairs = Vec<(String, String)>;
 
@@ -370,6 +373,8 @@ struct Live {
     session_version: i64,
     uv_verified_at: OffsetDateTime,
     mfa: bool,
+    /// An external identity provider vouched for the user, and no passkey did.
+    federated: bool,
     created_at: OffsetDateTime,
     expires_at: OffsetDateTime,
 }
@@ -377,16 +382,23 @@ struct Live {
 impl Live {
     /// The session as the engine sees it. Its `sid` is the row's id, never the cookie.
     fn sso(&self, realm: RealmId) -> BrowserSsoSession {
-        let methods = ["pop", "user", "mfa"];
-        let methods = &methods[..if self.mfa { 3 } else { 2 }];
+        let (mut methods, auth_time) = if self.federated {
+            // Signed in when the row was made. By the clock of the database, which must not
+            // put the sign-in into the future of this one.
+            let signed_in = self.created_at.min(OffsetDateTime::now_utc());
+            (vec!["fed"], signed_in)
+        } else {
+            (vec!["pop", "user"], self.uv_verified_at)
+        };
+        methods.extend(self.mfa.then_some("mfa"));
         BrowserSsoSession {
             session_id: self.id.to_string(),
             realm_id: realm,
             subject_id: self.sub,
             session_version: self.session_version,
-            amr: methods.iter().map(|&method| method.to_owned()).collect(),
+            amr: methods.into_iter().map(str::to_owned).collect(),
             acr: None,
-            auth_time: self.uv_verified_at,
+            auth_time,
             expires_at: self.expires_at,
             active_rp_clients: BTreeSet::new(),
         }
@@ -621,7 +633,7 @@ impl Inner {
             return Ok(());
         }
         let clients = sqlx::query_scalar(SESSION_CLIENTS).bind(live.sub);
-        let clients = clients.bind(live.created_at);
+        let clients = clients.bind(live.created_at).bind(live.id.to_string());
         let clients: Vec<String> = clients.fetch_all(&mut *tx).await?;
         let metadata = json!({ "client_id": by, "backchannel_clients": clients });
         let event = (
@@ -729,10 +741,11 @@ async fn authorize(State(rt): Rt, (Path(realm), headers, uri): Asked) -> Reply {
     let step = oidc.authorize_step(realm, pairs.clone(), session.as_mut(), binding, now);
     let mut step = step.await.map_err(refused)?;
     if let (AuthorizeStep::RequireLogin(prompt), Some(_), Some(_)) = (&step, &session, binding)
-        && !prompt.acr_values.is_empty()
+        && (prompt.federated_refused || !prompt.acr_values.is_empty())
     {
-        // The login just made did not reach the class the client insists on, and another
-        // would not either: the client is told instead.
+        // The login just made did not reach the class the client insists on, or was made at
+        // an external provider the client does not take. Asking again would go in circles:
+        // the client is told instead.
         let mut silent = pairs.clone();
         silent.retain(|(name, _)| name != "prompt");
         silent.push(("prompt".to_owned(), "none".to_owned()));
@@ -763,8 +776,9 @@ async fn authorize(State(rt): Rt, (Path(realm), headers, uri): Asked) -> Reply {
 }
 
 /// `GET /realms/{realm}/oauth2/logout` (`OpenID` Connect RP-Initiated Logout): ends the
-/// browser's session if `id_token_hint` is one of its own ID tokens, removes the cookie and
-/// goes to the registered `post_logout_redirect_uri`, or to the login page without one.
+/// browser's session if `id_token_hint` is one of its own ID tokens, and only then removes
+/// the cookie: any site can send a browser here, and the one cookie may be a session of another
+/// realm. Goes to the registered `post_logout_redirect_uri`, or to the login page without one.
 async fn end_session(State(rt): Rt, (Path(realm), headers, uri): Asked) -> Reply {
     let (rt, oidc, realm) = (&rt.inner, &rt.inner.oidc, realm.as_str());
     let realm_id = rt.realm(realm)?;
@@ -775,6 +789,9 @@ async fn end_session(State(rt): Rt, (Path(realm), headers, uri): Asked) -> Reply
     };
     let request = oidc.validate_end_session(realm, query_pairs(&uri)?, registered);
     let request = request.map_err(refused)?;
+    let login = rt.page("/login", &[("realm", realm)]);
+    let back = request.post_logout_redirect.as_ref();
+    let mut response = see_other(back.map_or(login.as_str(), |back| back.as_str()));
     if let Some((_, live)) = rt.signed_in(realm, &headers).await? {
         let sid = live.id.to_string();
         let hint = request.hint.as_ref();
@@ -787,14 +804,11 @@ async fn end_session(State(rt): Rt, (Path(realm), headers, uri): Asked) -> Reply
             ));
         };
         rt.end(realm_id, &live, &hint.aud).await?;
+        let secure = if rt.secure_cookie { "; Secure" } else { "" };
+        let removed = format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}");
+        let removed = HeaderValue::from_str(&removed).map_err(|_| INVALID)?;
+        response.headers_mut().insert(SET_COOKIE, removed);
     }
-    let login = rt.page("/login", &[("realm", realm)]);
-    let back = request.post_logout_redirect.as_ref();
-    let mut response = see_other(back.map_or(login.as_str(), |back| back.as_str()));
-    let secure = if rt.secure_cookie { "; Secure" } else { "" };
-    let removed = format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}");
-    let removed = HeaderValue::from_str(&removed).map_err(|_| INVALID)?;
-    response.headers_mut().insert(SET_COOKIE, removed);
     Ok(response)
 }
 

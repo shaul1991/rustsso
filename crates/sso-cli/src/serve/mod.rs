@@ -794,7 +794,9 @@ pub fn build_app_router(parts: AppParts) -> Router {
         .route("/metrics", get(observe::metrics))
         .with_state(observability.clone());
     let provider = match parts.portal {
-        None => sso_oidc::router(parts.oidc),
+        // `POST` on this path is the provider's; without a portal a `GET` finds nothing.
+        None => sso_oidc::router(parts.oidc)
+            .route("/realms/{realm}/oauth2/logout", get(observe::not_found)),
         Some(portal) => sso_oidc::router_without_authorize(parts.oidc)
             .merge(build_portal_oidc_router(portal))
             .merge(

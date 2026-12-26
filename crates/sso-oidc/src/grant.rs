@@ -226,13 +226,19 @@ async fn issue_for_code(
         id_token: issuer.id_token(grant)?,
         scope: scope_string(&grant.scope),
     };
+    let mut metadata =
+        json!({"client_id": client.client_id.as_str(), "family_id": grant.family_id});
+    if let Some(sid) = &grant.sid {
+        // Which browser session the client took part in: who is told when it ends.
+        metadata["sid"] = json!(sid);
+    }
     let event = Audit {
         event_type: "token.issue",
         outcome: AuditOutcome::Allow,
         sub: Some(grant.sub),
         auth_method: "authorization_code",
         ip_country: None,
-        metadata: json!({"client_id": client.client_id.as_str(), "family_id": grant.family_id}),
+        metadata,
     };
     audit(&mut tx, event).await?;
     tx.commit().await?;

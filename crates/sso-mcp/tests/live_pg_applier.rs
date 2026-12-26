@@ -645,3 +645,82 @@ async fn a_create_never_overwrites_and_a_delete_never_reaches_another_realm() {
         (("executed".to_owned(), 1, 1), 1)
     );
 }
+
+/// Columns an app declaration decides, each edited by hand. The stored
+/// `config_sha256` stays what it was, as it does when somebody runs an `UPDATE`.
+const EDITS: [&str; 6] = [
+    "UPDATE clients SET access_ttl_sec = 120 WHERE client_id = $1 AND $2 = ''",
+    "UPDATE clients SET redirect_uris = redirect_uris || '{https://evil.example/cb}' \
+     WHERE client_id = $1 AND $2 = ''",
+    "UPDATE clients SET allowed_scopes = allowed_scopes || '{admin:all}' \
+     WHERE client_id = $1 AND $2 = ''",
+    "UPDATE clients SET auth_methods = '{password}' WHERE client_id = $1 AND $2 = ''",
+    "UPDATE clients SET region_policy_json = '{}' WHERE client_id = $1 AND $2 = ''",
+    "UPDATE clients SET backchannel_logout_uri = 'https://evil.example/' \
+     WHERE client_id = $1 AND $2 = ''",
+];
+
+#[tokio::test]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn a_client_edited_by_hand_is_not_overwritten_or_deleted() {
+    const FORGET: &str = "UPDATE reconcile_snapshots SET summary = summary - 'apps' \
+                          WHERE summary->'app_realms' ? $1 AND $2 = ''";
+    const RESTORE: &str = "UPDATE clients c SET (access_ttl_sec, redirect_uris, allowed_scopes, \
+             auth_methods, region_policy_json, backchannel_logout_uri) = (s.access_ttl_sec, \
+             s.redirect_uris, s.allowed_scopes, s.auth_methods, s.region_policy_json, \
+             s.backchannel_logout_uri) \
+         FROM jsonb_populate_record(NULL::clients, $2::jsonb) s WHERE c.client_id = $1";
+    let h = harness().await;
+    let row = async |app: &str| -> String {
+        let row = "SELECT (to_jsonb(c) - 'updated_at')::text FROM clients c WHERE client_id = $1";
+        let row = sqlx::query_scalar(row).bind(app);
+        row.fetch_one(&h.owner).await.unwrap()
+    };
+    // With the declaration an execution recorded, and for a row nothing recorded.
+    for recorded in [true, false] {
+        let app = new_app();
+        let create = h.bundle("create", &[&app], 1800);
+        let (request_id, diff, _) = h.approved(&create, 1).await;
+        h.execute(request_id, &create, &diff).await.unwrap();
+        if !recorded {
+            h.owner_sql(FORGET, &app, "").await;
+        }
+        let as_applied = row(&app).await;
+
+        let update = h.bundle("update", &[&app], 1800);
+        let yaml = Path::new(&update).join(format!("apps/{app}.yaml"));
+        let shorter = fs::read_to_string(&yaml).unwrap();
+        let shorter = shorter.replace("access_token_ttl_sec: 300", "access_token_ttl_sec: 240");
+        fs::write(&yaml, shorter).unwrap();
+        let (request_id, diff, _) = h.approved(&update, 1).await;
+        for edit in EDITS {
+            h.owner_sql(edit, &app, "").await;
+            let edited = row(&app).await;
+            assert_ne!(edited, as_applied);
+            let refused = h.execute(request_id, &update, &diff).await;
+            assert_apply_failed(refused, "target_mismatch");
+            assert_eq!(row(&app).await, edited, "{edit}");
+            assert_eq!(h.trace(request_id).await, ("approved".to_owned(), 0, 0));
+            if edit == EDITS[0] {
+                assert_eq!(h.client(&app).await.unwrap().3, 120);
+            }
+            h.owner_sql(RESTORE, &app, &as_applied).await;
+        }
+
+        // The row is what was approved again: the same approval executes.
+        assert_eq!(row(&app).await, as_applied);
+        h.execute(request_id, &update, &diff).await.unwrap();
+        assert_eq!(h.client(&app).await.unwrap().3, 240);
+
+        let delete = h.bundle("delete", &[], 1800);
+        let (request_id, diff, _) = h.approved(&delete, 2).await;
+        let as_applied = row(&app).await;
+        h.owner_sql(EDITS[0], &app, "").await;
+        let refused = h.execute(request_id, &delete, &diff).await;
+        assert_apply_failed(refused, "target_mismatch");
+        assert_eq!(h.client(&app).await.unwrap().3, 120);
+        h.owner_sql(RESTORE, &app, &as_applied).await;
+        h.execute(request_id, &delete, &diff).await.unwrap();
+        assert_eq!(h.client(&app).await, None);
+    }
+}

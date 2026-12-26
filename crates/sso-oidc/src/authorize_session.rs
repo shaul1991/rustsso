@@ -245,7 +245,8 @@ impl OidcState {
         }
 
         // Login: a live session of this realm, on the subject's current session version,
-        // that meets `prompt`, `max_age` and `acr_values`.
+        // that meets `prompt`, `max_age` and `acr_values`, and signed in with a method the
+        // client takes.
         let session = session.filter(|session| session.is_live(realm, now));
         let subject = match &session {
             Some(session) => load_active_subject(&mut tx, session.subject_id)
@@ -254,6 +255,10 @@ impl OidcState {
             None => None,
         };
         let usable = match (&session, &subject) {
+            // Another federated sign-in would not do either: it is told apart in the prompt.
+            (Some(session), Some(_)) if !client.accepts(&session.amr) => {
+                Err(ErrorCode::UnmetAuthenticationRequirements)
+            }
             (Some(session), Some(_)) => {
                 usable_session(Some(session.authenticated()), realm, &checked, now)
             }
@@ -269,6 +274,7 @@ impl OidcState {
                 return Ok(AuthorizeStep::RequireLogin(LoginPrompt {
                     reauthenticate: session.is_some() && subject.is_some(),
                     acr_values: request.acr_values.clone(),
+                    federated_refused: session.is_some_and(|session| !client.accepts(&session.amr)),
                     binding: format!("{id}.{}", bound.seal(LOGIN_DOMAIN, &id, nanos(now))),
                 }));
             }

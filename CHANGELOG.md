@@ -9,16 +9,18 @@ v1.0의 라이브러리 모듈을 `rustsso serve`에 연결했다. **모두 기�
 ### 추가
 
 - **포털과 대화형 OIDC** (`RUSTSSO_PORTAL_ENABLED`): `/auth/v1/*`, `/account/v1/*`, 브라우저용 `GET /oauth2/authorize`(로그인 → 동의 → 코드)와 `GET /oauth2/logout`. 로그아웃은 Logout Token을 HTTPS로 전달하고 결과를 감사 이벤트로 남긴다. `RUSTSSO_PORTAL_SIGNUP_MODES`(기본 전부 `closed`)와 `RUSTSSO_PORTAL_POST_LOGOUT_URIS`로 realm별 가입 방식과 클라이언트별 로그아웃 후 URI를 정한다. 비밀 디렉터리에 `pii-kek.key`와 `email-hash.key`가 필요하다.
-- **외부 IdP 로그인** (`RUSTSSO_EXTERNAL_IDP_ENABLED`): OIDC(PKCE `S256`, `state`, `nonce`)의 시작·콜백 경로와 SAML 2.0 ACS 경로. 등록된 제공자는 포털 `config`의 `external_idps`로 나가 `/login`에 버튼으로 보인다. 이메일로 계정을 연결하지 않는다.
-- **승인된 변경의 적용** (`RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`): `POST /admin/v1/realms/{realm}/policy-requests/{id}/apply`가 `PgChangeApplier`를 별도 DB 롤(`RUSTSSO_APPLY_DATABASE_URL`)로 실행한다.
+- **외부 IdP 로그인** (`RUSTSSO_EXTERNAL_IDP_ENABLED`): OIDC(PKCE `S256`, `state`, `nonce`)의 시작·콜백 경로와 SAML 2.0 ACS 경로. 등록된 제공자는 포털 `config`의 `external_idps`로 나가 `/login`에 버튼으로 보인다. 이메일로 계정을 연결하지 않는다. 이 세션의 토큰은 `amr: ["fed"]`이고, `auth_methods`에 `passkey`·`password`·`sms_otp` 말고 다른 방식이 없는 클라이언트에는 코드를 발급하지 않는다.
+- **승인된 변경의 적용** (`RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`): `POST /admin/v1/realms/{realm}/policy-requests/{id}/apply`가 `PgChangeApplier`를 별도 DB 롤(`RUSTSSO_APPLY_DATABASE_URL`)로 실행한다. 요청 행의 잠금을 얻은 뒤 운영자의 세션·사용자 검증·권한·NHI 여부를 다시 확인하고, 손으로 고친 클라이언트 행은 덮어쓰지 않는다(`target_drifted`). 적용 롤은 권한이 정해진 것과 정확히 같아야 기동한다.
 - **JWKS 회전** (`RUSTSSO_JWKS_ROTATION_ENABLED`): `/admin/v1/keys/jwks-status`, `/rotate`, `/{kid}/retire`. 결과는 공개 `jwks.json`과 서명에 즉시 반영된다. 대상은 운영자 realm의 키뿐이다.
 - **SIEM 웹훅** (`RUSTSSO_AUDIT_WEBHOOK_URL`, `RUSTSSO_AUDIT_WEBHOOK_SECRET`): 커밋된 admin 감사 이벤트(세션, NHI 회수, 승인, 적용, 키 회전, 본인 보안 설정)를 HMAC-SHA256으로 서명해 HTTPS로 보낸다.
 - `HostPorts::with_saml_verifier`: `serve`를 라이브러리로 쓰는 호스트가 XML-DSig 검증기를 넣는 자리.
+- `sso_mcp::HitlGateService`의 세션 확인 실행(`execute_approved_change_in_session`, `ExecutorSession`): 승인된 변경을 운영자 세션에 묶어 실행한다. 거부 사유로 `Error::SessionEnded`와 `Error::StepUpRequired`가 생겼다.
 - `sso_oidc::router_without_authorize`: `authorize`를 직접 처리하는 호스트용 라우터.
 
 ### 변경
 
 - `HostPorts::from_env`가 비밀 디렉터리 경로를 두 번째 인자로 받고, `AppParts`에 `portal`, `external_idp`, `ops` 필드가 생겼다(라이브러리 사용자에게만 해당).
+- `token.issue` 감사 이벤트의 메타데이터에 세션 id(`sid`)가, 적용 스냅샷의 `summary`에 앱 선언(`apps`)이 들어간다.
 
 ### 알려진 제한
 

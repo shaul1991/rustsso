@@ -444,9 +444,9 @@ async fn only_the_apply_role_may_write_realms_and_disabled_operations_refuse() {
     let operator = console.operator(&all).await;
     let apply = apply_path(Uuid::now_v7());
     let refuse = async |path: &str, code| console.refuse(&operator, path, "", code).await;
-    refuse(&apply, "403 policy_apply_disabled").await;
-    refuse(ROTATE, "403 jwks_rotation_disabled").await;
-    refuse("/admin/v1/keys/a/retire", "403 jwks_rotation_disabled").await;
+    refuse(&apply, "404 policy_apply_disabled").await;
+    refuse(ROTATE, "404 jwks_rotation_disabled").await;
+    refuse("/admin/v1/keys/a/retire", "404 jwks_rotation_disabled").await;
     let (_, status) = console.get(&operator, STATUS).await;
     assert_eq!(status["rotation_enabled"], false);
 }
@@ -517,6 +517,151 @@ async fn an_approved_change_is_applied_once_and_nothing_else_is() {
     assert_eq!(live().await, (1, 1));
     for event in ["hitl.change_applied", "hitl.change_executed"] {
         assert_eq!(console.events(event, &request_id).await, 1, "{event}");
+    }
+}
+
+/// Waits until a statement of the apply role waits for a lock.
+async fn until_blocked(owner: &PgPool) {
+    let blocked = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                   WHERE usename = $1 AND wait_event_type = 'Lock')";
+    for _ in 0..500 {
+        let blocked = sqlx::query_scalar(blocked).bind(APPLY_ROLE);
+        if blocked.fetch_one(owner).await.unwrap() {
+            return;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    panic!("the apply never waited for the request");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_operator_loses_while_the_apply_waits_for_the_request_counts() {
+    // In three seconds the verification is 15 minutes old, or the session over.
+    const AGEING: &str = "UPDATE admin_sessions SET uv_verified_at = clock_timestamp()
+                              - interval '15 minutes' + interval '3 seconds'
+                          WHERE sub = $1 AND $2 = ''";
+    const EXPIRING: &str = "UPDATE admin_sessions SET expires_at = clock_timestamp()
+                                + interval '3 seconds' WHERE sub = $1 AND $2 = ''";
+    const MACHINE: &str = "INSERT INTO nhi_principals (nhi_id, realm_id, kind, name, owner_sub,
+                               allowed_scopes, allowed_audiences, expires_at)
+                           VALUES ($1, 'admin', 'ai_agent', $1::text, $1, '{a:b}', '{api:x}',
+                                   now() + ('1 day' || $2)::interval)";
+    let _turn = APPLIED.lock().await;
+    let (addr, received) = receiver(None, "200 OK", 1);
+    let console = Console::new(true, Some(plain_webhook(addr))).await;
+    let owner = &console.pools[0];
+    let (request, diff, id) = console.file().await;
+    console.approve(request).await;
+    console.approve(request).await;
+    let path = apply_path(request);
+    let body = json!({ "expected_diff_sha256": diff }).to_string();
+
+    for (before, meanwhile, refusal) in [
+        (Some(AGEING), None, "403 step_up_required"),
+        (Some(EXPIRING), None, "401 unauthenticated"),
+        (None, Some(MACHINE), "403 forbidden"),
+    ] {
+        let operator = console.operator(&[EXECUTE]).await;
+        let mut holder = owner.begin().await.unwrap();
+        let hold = "SELECT 1 FROM hitl_approval_requests WHERE request_id = $1 FOR UPDATE";
+        let hold = sqlx::query(hold).bind(request);
+        hold.execute(&mut *holder).await.unwrap();
+        if let Some(before) = before {
+            console.sql(before, operator.0, "").await;
+        }
+        let release = async {
+            until_blocked(owner).await;
+            match meanwhile {
+                Some(meanwhile) => console.sql(meanwhile, operator.0, "").await,
+                None => tokio::time::sleep(StdDuration::from_millis(3200)).await,
+            }
+            holder.commit().await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(console.post(&operator, &path, &body), release);
+        assert_eq!(refused(&answer), refusal);
+        let nothing = "SELECT (SELECT count(*) FROM realms WHERE realm_id = $1)
+                            + (SELECT count(*) FROM clients WHERE client_id = $1)
+                            + (SELECT count(*) FROM hitl_approval_requests
+                               WHERE request_id = $2 AND status <> 'approved')";
+        let nothing = sqlx::query_scalar::<_, i64>(nothing)
+            .bind(&id)
+            .bind(request);
+        assert_eq!(nothing.fetch_one(owner).await.unwrap(), 0, "{refusal}");
+    }
+    let request_id = request.to_string();
+    let denied = "hitl.change_execution_denied";
+    assert_eq!(console.events(denied, &request_id).await, 3);
+
+    // The approval is as good as before, and the webhook says of it what the database does.
+    let operator = console.operator(&[EXECUTE]).await;
+    let (status, applied) = console.post(&operator, &path, &body).await;
+    assert_eq!(status, 200, "{applied}");
+    let batch = signed_body(&received.join().unwrap()[0]);
+    let event = &batch["batch"]["events"][0];
+    let recorded = "SELECT event_id, auth_method FROM audit_events
+                    WHERE event_type = 'hitl.change_applied' AND metadata->>'request_id' = $1";
+    let recorded: (i64, String) = sqlx::query_as(recorded)
+        .bind(&request_id)
+        .fetch_one(owner)
+        .await
+        .unwrap();
+    assert_eq!(recorded.1, "config_apply");
+    assert_eq!(
+        (&event["event_id"], &event["auth_method"]),
+        (&json!(recorded.0), &json!(recorded.1))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_apply_role_with_less_or_more_than_it_needs_is_refused() {
+    let [owner, ..] = pools().await;
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let options: PgConnectOptions = url.parse().unwrap();
+    let enough = "GRANT INSERT, UPDATE ON realms TO {role}; \
+                  GRANT INSERT ON reconcile_snapshots TO {role};";
+    let (little, much) = ("may not do all", "may do more");
+    for (attributes, grants, refusal) in [
+        ("", "", None),
+        // A member that does not inherit holds nothing of the role it is a member of.
+        ("NOINHERIT", "", Some(little)),
+        ("", "REVOKE UPDATE ON realms FROM {role}", Some(little)),
+        ("", "GRANT DELETE ON realms TO {role}", Some(much)),
+        ("", "GRANT DELETE ON audit_events TO {role}", Some(much)),
+        ("", "GRANT TRUNCATE ON clients TO {role}", Some(much)),
+        (
+            "",
+            "GRANT UPDATE (summary) ON reconcile_snapshots TO {role}",
+            Some(much),
+        ),
+        ("", "GRANT rustsso_app TO {role}", Some(much)),
+        ("CREATEROLE", "", Some(much)),
+        ("BYPASSRLS", "", Some("not confined")),
+        ("SUPERUSER", "", Some("not confined")),
+    ] {
+        let role = format!("ops_apply_{}", Uuid::new_v4().simple());
+        let password = secret();
+        let create = format!(
+            "CREATE ROLE {{role}} LOGIN {attributes} PASSWORD '{password}' \
+                 IN ROLE rustsso_realm_admin; {enough} {grants}"
+        );
+        let run = async |sql: String| {
+            let sql = sqlx::raw_sql(AssertSqlSafe(sql.replace("{role}", &role)));
+            sql.execute(&owner).await.unwrap();
+        };
+        run(create).await;
+        let login = options.clone().username(&role).password(&password);
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(login);
+        let judged = assert_apply_role(&pool).await;
+        pool.close().await;
+        run("DROP OWNED BY {role}; DROP ROLE {role}".to_owned()).await;
+        let said = judged.err().map(|err| err.to_string());
+        match (&said, refusal) {
+            (None, None) => {}
+            (Some(said), Some(refusal)) if said.contains(refusal) => {}
+            _ => panic!("{attributes} {grants}: {said:?}"),
+        }
     }
 }
 

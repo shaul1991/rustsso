@@ -26,9 +26,23 @@ pub(crate) struct RegisteredClient {
     pub access_ttl_secs: i64,
     /// RFC 8693 target audiences this client may exchange a token for.
     pub allowed_exchange_auds: BTreeSet<Audience>,
+    /// `clients.auth_methods`: how its users may sign in.
+    pub auth_methods: Vec<String>,
 }
 
+/// The `amr` value of a session that rests on what an external identity provider said.
+pub(crate) const FEDERATED: &str = "fed";
+/// The sign-in methods of this server itself; every other one is an external provider.
+const LOCAL_METHODS: [&str; 3] = ["passkey", "password", "sms_otp"];
+
 impl RegisteredClient {
+    /// Whether a session authenticated as `amr` may sign in to this client: a federated one
+    /// only if the client lists an external provider among its methods.
+    pub(crate) fn accepts(&self, amr: &[String]) -> bool {
+        let external = |method: &String| !LOCAL_METHODS.contains(&method.as_str());
+        !amr.iter().any(|method| method == FEDERATED) || self.auth_methods.iter().any(external)
+    }
+
     /// The client as the domain rules see it. `realm` is the realm of the transaction the
     /// row was read in: row-level security shows no other realm's clients.
     pub(crate) fn to_domain(&self, realm: &RealmId) -> Client {
@@ -57,13 +71,14 @@ type ClientRow = (
     Value,
     i32,
     Vec<String>,
+    Vec<String>,
 );
 
 macro_rules! select_client {
     ($condition:literal) => {
         concat!(
             "SELECT client_id, tier, audience, redirect_uris, allowed_scopes, \
-             region_policy_json, access_ttl_sec, allowed_exchange_auds FROM clients WHERE ",
+             region_policy_json, access_ttl_sec, allowed_exchange_auds, auth_methods FROM clients WHERE ",
             $condition
         )
     };
@@ -97,7 +112,17 @@ pub(crate) async fn load_client_by_audience(
 }
 
 fn parse_client(row: ClientRow) -> Result<RegisteredClient, OAuthError> {
-    let (client_id, tier, audience, redirect_uris, scopes, region, ttl, exchange_auds) = row;
+    let (
+        client_id,
+        tier,
+        audience,
+        redirect_uris,
+        scopes,
+        region,
+        ttl,
+        exchange_auds,
+        auth_methods,
+    ) = row;
     let malformed = |_| OAuthError::server_error();
     Ok(RegisteredClient {
         client_id: ClientId::new(client_id).map_err(malformed)?,
@@ -120,6 +145,7 @@ fn parse_client(row: ClientRow) -> Result<RegisteredClient, OAuthError> {
             .into_iter()
             .filter_map(|audience| Audience::new(audience).ok())
             .collect(),
+        auth_methods,
     })
 }
 

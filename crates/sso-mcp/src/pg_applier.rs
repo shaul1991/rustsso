@@ -11,7 +11,8 @@
 //! and apps; any other change is refused before the first statement. A create never
 //! overwrites and an update or delete only touches the exact row the plan was computed
 //! against (same realm, same fingerprint), so live rows that drifted from the applied
-//! configuration fail the execution with `target_mismatch`.
+//! configuration fail the execution with `target_mismatch`. The columns themselves are
+//! compared, under the row lock: a row edited by hand keeps its `config_sha256`.
 //!
 //! Called outside the gate, it consumes the approval itself and appends its own audit event,
 //! so one request is applied at most once on every path. Only the gate records the
@@ -340,8 +341,13 @@ async fn write(
         }
         (ResourceKind::App, ChangeAction::Update) => {
             let sha = change.after_sha256.as_deref().ok_or_else(missing)?;
-            let before = Some(before.ok_or_else(missing)?);
-            write_client(conn, bundle.apps.get(id).ok_or_else(missing)?, sha, before).await?
+            let app = bundle.apps.get(id).ok_or_else(missing)?;
+            let before = before.ok_or_else(missing)?;
+            if live_client_is(conn, &app.realm, id, before, Some(app)).await? {
+                write_client(conn, app, sha, Some(before)).await?
+            } else {
+                0
+            }
         }
         (ResourceKind::App, ChangeAction::Delete) => {
             delete_client(conn, id, before.ok_or_else(missing)?).await?
@@ -419,6 +425,110 @@ async fn write_realm(
     Ok(written.rows_affected())
 }
 
+/// The columns of a client that its declaration decides, as a JSON object. `write_client`
+/// writes exactly these.
+const LIVE_CLIENT: &str = "SELECT jsonb_build_object('tier', tier, 'audience', audience, \
+         'redirect_uris', redirect_uris, 'backchannel_logout_uri', backchannel_logout_uri, \
+         'allowed_scopes', allowed_scopes, 'allowed_exchange_auds', allowed_exchange_auds, \
+         'pairwise_sector', pairwise_sector, 'region_policy', region_policy_json, \
+         'auth_methods', auth_methods, 'verification_requirements', verification_rules, \
+         'access_token_ttl_sec', access_ttl_sec) \
+     FROM clients WHERE client_id = $1 AND realm_id = $2 AND config_sha256 = $3 FOR UPDATE";
+
+/// The target audiences `app` may exchange a token for: none unless exchange is enabled.
+fn exchange_auds(app: &AppConfig) -> BTreeSet<String> {
+    let exchange = &app.oidc.token_exchange;
+    let allowed = exchange
+        .enabled
+        .then_some(&exchange.allowed_target_audiences);
+    allowed.cloned().unwrap_or_default()
+}
+
+/// [`LIVE_CLIENT`] as `write_client` leaves it for `app`.
+fn declared_client(app: &AppConfig) -> Value {
+    json!({
+        "tier": app.tier, "audience": app.oidc.audience,
+        "redirect_uris": app.oidc.redirect_uris,
+        "backchannel_logout_uri": app.oidc.backchannel_logout_uri,
+        "allowed_scopes": app.oidc.allowed_scopes,
+        "allowed_exchange_auds": exchange_auds(app),
+        "pairwise_sector": app.oidc.pairwise_sector, "region_policy": app.region_policy,
+        "auth_methods": app.auth_methods,
+        "verification_requirements": app.verification_requirements,
+        "access_token_ttl_sec": app.oidc.access_token_ttl_sec,
+    })
+}
+
+fn app_sha256(app: AppConfig) -> Option<String> {
+    let bundle = ConfigBundle {
+        apps: BTreeMap::from([(app.app_id.clone(), app)]),
+        ..ConfigBundle::default()
+    };
+    bundle.fingerprints().ok()?.into_values().next()
+}
+
+/// `app` with every field that has a column taken from `live`, or `None` if that is no
+/// declaration.
+fn overlaid(app: &AppConfig, live: &Value) -> Option<AppConfig> {
+    let mut declared = serde_json::to_value(app).ok()?;
+    for (field, value) in live.as_object()? {
+        let at = match field.as_str() {
+            "allowed_exchange_auds" => continue,
+            "tier" | "region_policy" | "auth_methods" | "verification_requirements" => {
+                &mut declared[field]
+            }
+            _ => &mut declared["oidc"][field],
+        };
+        *at = value.clone();
+    }
+    // The column does not say what a disabled exchange would allow.
+    if app.oidc.token_exchange.enabled {
+        declared["oidc"]["token_exchange"]["allowed_target_audiences"] =
+            live["allowed_exchange_auds"].clone();
+    }
+    let declared: AppConfig = serde_json::from_value(declared).ok()?;
+    (live["allowed_exchange_auds"] == json!(exchange_auds(&declared))).then_some(declared)
+}
+
+/// Locks the client `id` of `realm` and says whether its columns are what the declaration
+/// with the fingerprint `before` puts there.
+///
+/// That declaration is in the last applied snapshot, if an execution recorded it, and counts
+/// only with that fingerprint. A client from before that (written by hand, say) has none.
+/// Then the live columns, completed by the fields of `after` that have no column, must have
+/// the fingerprint; if the change alters such a field too, nothing vouches for the row and it
+/// is refused. A deletion has no `after`: the stored fingerprint is all there is to compare.
+async fn live_client_is(
+    conn: &mut PgConnection,
+    realm: &str,
+    id: &str,
+    before: &str,
+    after: Option<&AppConfig>,
+) -> Result<bool, Refusal> {
+    let recorded: Option<Option<Value>> = sqlx::query_scalar(
+        "SELECT summary->'apps'->$1 FROM reconcile_snapshots WHERE status = 'applied' \
+         ORDER BY applied_at DESC, snapshot_id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let recorded = recorded.flatten();
+    let recorded = recorded.and_then(|app| serde_json::from_value::<AppConfig>(app).ok());
+    let is_before = |app: &AppConfig| app_sha256(app.clone()).as_deref() == Some(before);
+
+    enter_realm(conn, realm).await?;
+    let live = sqlx::query_scalar(LIVE_CLIENT).bind(id).bind(realm);
+    let live: Option<Value> = live.bind(before).fetch_optional(conn).await?;
+    let Some(live) = live else {
+        return Ok(false);
+    };
+    Ok(match (recorded.filter(is_before), after) {
+        (Some(app), _) => declared_client(&app) == live,
+        (None, Some(after)) => overlaid(after, &live).is_some_and(|app| is_before(&app)),
+        (None, None) => true,
+    })
+}
+
 /// Writes the client of `app` in the app's realm and returns the rows written.
 ///
 /// Without `before` it is a plain insert: a client of that id in any realm is a primary key
@@ -431,12 +541,6 @@ async fn write_client(
     before: Option<&str>,
 ) -> Result<u64, Refusal> {
     let list = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
-    let exchange = &app.oidc.token_exchange;
-    let exchange_auds = if exchange.enabled {
-        list(&exchange.allowed_target_audiences)
-    } else {
-        Vec::new()
-    };
     let sql = if before.is_none() {
         "INSERT INTO clients (client_id, realm_id, tier, audience, redirect_uris, \
                               backchannel_logout_uri, allowed_scopes, allowed_exchange_auds, \
@@ -460,7 +564,7 @@ async fn write_client(
         .bind(list(&app.oidc.redirect_uris))
         .bind(&app.oidc.backchannel_logout_uri)
         .bind(list(&app.oidc.allowed_scopes))
-        .bind(exchange_auds)
+        .bind(list(&exchange_auds(app)))
         .bind(&app.oidc.pairwise_sector)
         .bind(json(&app.region_policy)?)
         .bind(list(&app.auth_methods))
@@ -477,10 +581,10 @@ async fn write_client(
 ///
 /// A deleted app is no longer in the bundle, so its realm comes from the applied snapshot
 /// the plan was computed against: the gate records `app_realms` with every execution. The
-/// one statement runs in that realm and matches `realm_id` and `before`, the fingerprint of
-/// the applied declaration. A client of that id that was moved to another realm, changed
-/// since, or whose realm no snapshot records is not touched, and the caller fails on the
-/// zero count.
+/// statement runs in that realm and matches `realm_id` and `before`, the fingerprint of the
+/// applied declaration, on a row that [`live_client_is`] vouches for. A client of that id
+/// that was moved to another realm, changed since, or whose realm no snapshot records is not
+/// touched, and the caller fails on the zero count.
 async fn delete_client(
     conn: &mut PgConnection,
     client_id: &str,
@@ -496,7 +600,9 @@ async fn delete_client(
     let Some(realm) = realm.flatten() else {
         return Ok(0);
     };
-    enter_realm(conn, &realm).await?;
+    if !live_client_is(conn, &realm, client_id, before, None).await? {
+        return Ok(0);
+    }
     let delete = sqlx::query(
         "DELETE FROM clients WHERE client_id = $1 AND realm_id = $2 AND config_sha256 = $3",
     );

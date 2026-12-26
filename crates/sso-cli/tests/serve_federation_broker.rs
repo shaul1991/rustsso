@@ -33,12 +33,18 @@ use sso_cli::serve::federation_broker::{
     FederationBrokerConfig, FederationBrokerRuntime, HttpsBrokerHttp,
     build_federation_broker_router, load_providers,
 };
-use sso_crypto::hash::{sha256, verify_pkce_s256};
-use sso_crypto::{MasterKek, SecretBytes, SigningAlgorithm, SigningKey};
+use sso_cli::serve::portal_oidc::{
+    HttpsLogoutTransport, PortalOidcConfig, PortalOidcParts, PortalOidcRuntime,
+    build_portal_oidc_router,
+};
+use sso_crypto::hash::{pkce_s256_challenge, sha256, verify_pkce_s256};
+use sso_crypto::{JwksKeyRing, MasterKek, SecretBytes, SigningAlgorithm, SigningKey};
+use sso_domain::RealmId;
 use sso_federation::{
     BrokerHttp as _, BrokerHttpRequest, Error, KeyPin, OutboundPolicy, SamlSignatureInvalid,
     SignedAssertion, XmlSignatureVerifier,
 };
+use sso_oidc::{BackchannelLogoutDispatcher, OidcConfig, OidcState, RealmKeys};
 use sso_storage::{DbRole, provision_login_role, run_migrations};
 use sso_webauthn::{ReEnrollmentKey, RecoveryService};
 use time::format_description::well_known::Rfc3339;
@@ -240,6 +246,31 @@ impl Broker {
         }
     }
 
+    /// The portal of the realm, on [`ORIGIN`].
+    fn portal_config(&self) -> PortalConfig {
+        let key = ReEnrollmentKey::new(&SecretBytes::new(vec![7; 32])).unwrap();
+        let app = &self.app;
+        let portal = RealmPortal {
+            display_name: "Portal".to_owned(),
+            signup_mode: SignupMode::Closed,
+            external_idps: Vec::new(),
+            home_region: "EU".to_owned(),
+            declared_country: "DE".to_owned(),
+        };
+        PortalConfig {
+            portal_origin: ORIGIN.to_owned(),
+            rp_id: "account.broker.invalid".to_owned(),
+            loopback_dev: false,
+            realms: [(self.realm.clone(), portal)].into(),
+            pii_kek: MasterKek::generate().unwrap(),
+            email_hash_key: SecretBytes::new(vec![9; 32]),
+            recovery: RecoveryService::new(app.clone(), app.clone(), 24, key.clone()).unwrap(),
+            re_enrollment_key: key,
+            totp: None,
+            consent: None,
+        }
+    }
+
     async fn send(router: &Router, request: axum::http::request::Builder, body: String) -> Answer {
         let request = request.body(Body::from(body)).unwrap();
         let response = router.clone().oneshot(request).await.unwrap();
@@ -391,7 +422,7 @@ fn the_configuration_is_off_by_default_and_complete_or_refused() {
 
     // The file: owner only, no link anywhere, and only providers that may be contacted.
     let usable = |path: &Path| load(ENV_CONFIG_PATH, path.to_str().unwrap()).is_ok();
-    for mode in [0o644, 0o640, 0o604, 0o400] {
+    for mode in [0o644, 0o640, 0o604, 0o700, 0o500, 0o610, 0o400] {
         fs::set_permissions(&file, Permissions::from_mode(mode)).unwrap();
         assert_eq!(usable(&file), mode == 0o400, "{mode:o}");
     }
@@ -438,28 +469,8 @@ async fn an_oidc_sign_in_opens_a_portal_session_of_the_linked_subject() {
     assert_eq!(broker.count(audited).await, 2);
 
     // The portal takes the cookie for what it is.
-    let key = ReEnrollmentKey::new(&SecretBytes::new(vec![7; 32])).unwrap();
-    let app = broker.app.clone();
-    let portal = RealmPortal {
-        display_name: "Portal".to_owned(),
-        signup_mode: SignupMode::Closed,
-        external_idps: Vec::new(),
-        home_region: "EU".to_owned(),
-        declared_country: "DE".to_owned(),
-    };
-    let config = PortalConfig {
-        portal_origin: ORIGIN.to_owned(),
-        rp_id: "account.broker.invalid".to_owned(),
-        loopback_dev: false,
-        realms: [(broker.realm.clone(), portal)].into(),
-        pii_kek: MasterKek::generate().unwrap(),
-        email_hash_key: SecretBytes::new(vec![9; 32]),
-        recovery: RecoveryService::new(app.clone(), app.clone(), 24, key.clone()).unwrap(),
-        re_enrollment_key: key,
-        totp: None,
-        consent: None,
-    };
-    let portal = build_portal_router(PortalState::new(config, app).unwrap());
+    let config = broker.portal_config();
+    let portal = build_portal_router(PortalState::new(config, broker.app.clone()).unwrap());
     let session = || Request::get("/account/v1/session").header("cookie", cookies(&first)[0]);
     assert_eq!(Broker::send(&portal, session(), String::new()).await.0, 200);
 
@@ -470,6 +481,145 @@ async fn an_oidc_sign_in_opens_a_portal_session_of_the_linked_subject() {
     let owed = broker.sign_in("corp", who("kim@corp.example")).await;
     assert_eq!(location(&owed), "/mfa?next=%2Fconsent%3Fid%3D7");
     assert_eq!(broker.session(&owed).await, ("mfa_pending".to_owned(), sub));
+}
+
+const CALLBACK: &str = "https://app.broker.invalid/cb";
+const PKCE: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+/// The portal with the interactive flow and the provider, over the realm of `broker`.
+fn provider(broker: &Broker) -> (OidcState, Router) {
+    let key = SigningKey::generate(SigningAlgorithm::EdDsa).unwrap();
+    let kid = key.kid().to_owned();
+    let mut signing = JwksKeyRing::new();
+    signing.stage(key).unwrap();
+    let (now, ttl) = (OffsetDateTime::now_utc(), Duration::minutes(15));
+    signing.activate(&kid, now, ttl).unwrap();
+    let keys = RealmKeys {
+        signing,
+        mac_key: SecretBytes::from_slice(&sha256(kid.as_bytes())),
+        logout_signing: None,
+    };
+    let realms = [(RealmId::new(broker.realm.as_str()).unwrap(), keys)];
+    let oidc = OidcState::new(&OidcConfig::new(ORIGIN), broker.app.clone(), realms).unwrap();
+    let config = PortalOidcConfig {
+        enabled: true,
+        portal_origin: Some(ORIGIN.to_owned()),
+        consent_hmac_key: Some(sha256(b"consent key")),
+        ..PortalOidcConfig::default()
+    };
+    let transport = HttpsLogoutTransport::new().unwrap();
+    let parts = PortalOidcParts {
+        portal: broker.portal_config(),
+        oidc: oidc.clone(),
+        pool: broker.app.clone(),
+        post_logout_redirect_uris: std::collections::BTreeMap::new(),
+        dispatcher: BackchannelLogoutDispatcher::new(Arc::new(transport)),
+    };
+    let runtime = PortalOidcRuntime::new(&config, parts).unwrap();
+    let router = sso_oidc::router_without_authorize(oidc.clone());
+    (oidc, router.merge(build_portal_oidc_router(runtime)))
+}
+
+#[tokio::test]
+async fn a_federated_session_is_no_passkey_for_any_client() {
+    let broker = Broker::new().await;
+    let (oidc, router) = provider(&broker);
+    let before = OffsetDateTime::now_utc() - Duration::seconds(2);
+    let signed_in = broker.sign_in("corp", who("fed@corp.example")).await;
+    let (_, sub) = broker.session(&signed_in).await;
+    let cookie = cookies(&signed_in)[0].to_owned();
+    // The user has agreed to both clients: how it signed in is all that is left to judge.
+    let (strict, open) = (format!("s-{}", broker.realm), format!("o-{}", broker.realm));
+    for (client, methods) in [(&strict, "{passkey}"), (&open, "{passkey,google}")] {
+        sqlx::query("INSERT INTO clients (client_id, realm_id, tier, audience, redirect_uris, allowed_scopes, region_policy_json, auth_methods, config_sha256) VALUES ($1, $2, 'first_party', 'api:' || $1, $3, '{openid}', $4, $5::text[], repeat('0', 64))")
+            .bind(client).bind(&broker.realm).bind(vec![CALLBACK.to_owned()])
+            .bind(json!({"supported_regions": ["EU"], "cross_region_access": "deny"})).bind(methods)
+            .execute(&broker.owner).await.unwrap();
+        sqlx::query("INSERT INTO consent_records (consent_id, realm_id, sub, client_id, country_code, consent_kind, version, scopes, granted_at) VALUES ($1, $2, $3, $4, 'DE', 'third_party_oauth', 'oauth-scopes-v1', '{openid}', now() - interval '1 minute')")
+            .bind(Uuid::now_v7()).bind(&broker.realm).bind(sub).bind(client)
+            .execute(&broker.owner).await.unwrap();
+    }
+    let send = async |path: &str| -> Url {
+        let request = Request::get(path).header("cookie", &cookie);
+        let answer = Broker::send(&router, request, String::new()).await;
+        assert_eq!(answer.0, 303, "{}", answer.2);
+        location(&answer).parse().unwrap()
+    };
+    let param = |url: &Url, name: &str| {
+        let pair = url.query_pairs().find(|(key, _)| key == name);
+        pair.map(|(_, value)| value.into_owned())
+    };
+    let challenge = pkce_s256_challenge(PKCE);
+    let ask = |client: &str, prompt: &str| {
+        let base = format!("{ORIGIN}/realms/{}/oauth2/authorize", broker.realm);
+        let pairs = [
+            ("response_type", "code"),
+            ("client_id", client),
+            ("redirect_uri", CALLBACK),
+            ("scope", "openid"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("prompt", prompt),
+        ];
+        let pairs = pairs.into_iter().filter(|(_, value)| !value.is_empty());
+        let url = Url::parse_with_params(&base, pairs).unwrap();
+        format!("{}?{}", url.path(), url.query().unwrap())
+    };
+
+    for amr in [&["fed"][..], &["fed", "mfa"]] {
+        // A client of passkeys only: another login, or an error, and never a code.
+        let page = send(&ask(&strict, "")).await;
+        assert_eq!(page.path(), "/login");
+        let unmet = Some("unmet_authentication_requirements".to_owned());
+        // Coming back with the same kind of login ends the flow instead of repeating it.
+        for path in [ask(&strict, "none"), param(&page, "next").unwrap()] {
+            let back = send(&path).await;
+            assert!(back.as_str().starts_with(CALLBACK), "{back}");
+            assert_eq!(
+                (param(&back, "error"), param(&back, "code")),
+                (unmet.clone(), None)
+            );
+        }
+
+        // One that takes an external provider learns what kind of login it was, and when.
+        let back = send(&ask(&open, "")).await;
+        let code = param(&back, "code").unwrap_or_else(|| panic!("no code: {back}"));
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("client_id", &open),
+            ("code", &code),
+            ("redirect_uri", CALLBACK),
+            ("code_verifier", PKCE),
+        ];
+        let form = Url::parse_with_params(ORIGIN, form).unwrap();
+        let request = Request::post(format!("/realms/{}/oauth2/token", broker.realm))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form.query().unwrap().to_owned()));
+        let tokens = router.clone().oneshot(request.unwrap()).await.unwrap();
+        let tokens = to_bytes(tokens.into_body(), 1 << 20).await.unwrap();
+        let tokens: Value = serde_json::from_slice(&tokens).unwrap();
+        let id_token = tokens["id_token"].as_str().unwrap();
+        let now = OffsetDateTime::now_utc();
+        let claims = oidc.verify_id_token(&broker.realm, &open, id_token, now);
+        let claims = claims.unwrap();
+        assert_eq!(
+            (claims.sub, claims.amr),
+            (sub, amr.iter().map(|&m| m.to_owned()).collect())
+        );
+        let signed_in = before.unix_timestamp()..=now.unix_timestamp();
+        assert!(
+            signed_in.contains(&claims.auth_time),
+            "{}",
+            claims.auth_time
+        );
+
+        // The second factor changes nothing about it.
+        sqlx::query("UPDATE user_portal_sessions SET mfa_verified_at = now() WHERE realm_id = $1")
+            .bind(&broker.realm)
+            .execute(&broker.owner)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

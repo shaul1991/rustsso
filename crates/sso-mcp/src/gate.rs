@@ -13,7 +13,7 @@ use sso_domain::{
 };
 use sso_policy::{ConfigBundle, Plan, PolicyEvaluator};
 use sso_storage::{AuditOutcome, RealmTx, begin_realm_all_tenants_tx, begin_realm_tx};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::authority::{
@@ -71,6 +71,51 @@ pub struct ExecutedChange {
     pub diff_sha256: String,
     /// The approvers the execution was authorised by.
     pub approved_by_subs: Vec<Uuid>,
+}
+
+/// The `admin_sessions` row an executor acts in, and how fresh its user verification must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutorSession {
+    /// `admin_sessions.session_id`.
+    pub session_id: Uuid,
+    /// Oldest `uv_verified_at` accepted, counted back from the database clock.
+    pub max_uv_age: Duration,
+}
+
+/// Whether the session `$1` of the subject `$2` was verified within `$3` seconds; no row
+/// unless it is live by the database clock. Session and subject stay locked.
+const LIVE_SESSION: &str = "SELECT a.uv_verified_at >= clock_timestamp() - make_interval(secs => $3) \
+     FROM admin_sessions a JOIN subjects s ON s.realm_id = a.realm_id AND s.sub = a.sub \
+     WHERE a.realm_id = app_realm_id() AND a.session_id = $1 AND a.sub = $2 \
+       AND a.revoked_at IS NULL AND a.expires_at > clock_timestamp() \
+       AND s.status = 'active' AND s.session_version = a.session_version \
+     FOR SHARE OF a, s";
+
+/// Passes if `executor` may execute at this instant: its session, if one is given, is live
+/// and freshly verified, and it is an active person (`SEC-24`) holding
+/// [`PERMISSION_POLICY_APPLY_EXECUTE`]. Every statement sees what was committed before it.
+async fn authorize_executor(
+    tx: &mut RealmTx,
+    executor: &Principal,
+    session: Option<ExecutorSession>,
+) -> Result<(), Error> {
+    if let Some(session) = session {
+        let fresh: Option<bool> = sqlx::query_scalar(LIVE_SESSION)
+            .bind(session.session_id)
+            .bind(executor.sub)
+            .bind(session.max_uv_age.as_seconds_f64())
+            .fetch_optional(&mut **tx)
+            .await?;
+        if !fresh.ok_or(Error::SessionEnded)? {
+            return Err(Error::StepUpRequired);
+        }
+    }
+    let operators = Operators::load(tx, &BTreeSet::from([executor.sub])).await?;
+    if operators.holds(executor.sub, PERMISSION_POLICY_APPLY_EXECUTE) {
+        Ok(())
+    } else {
+        Err(Error::Forbidden("the executor lacks the permission"))
+    }
 }
 
 /// `action_kind, diff_sha256, status, approved_by_subs, expires_at, target_summary`.
@@ -223,7 +268,8 @@ impl HitlGateService {
     /// nothing is applied.
     ///
     /// The executor must be a person acting for themselves who holds
-    /// [`PERMISSION_POLICY_APPLY_EXECUTE`].
+    /// [`PERMISSION_POLICY_APPLY_EXECUTE`]. That is judged once the request is locked, and
+    /// again after everything was written: what changed while this waited for a lock counts.
     ///
     /// # Errors
     ///
@@ -232,6 +278,37 @@ impl HitlGateService {
     pub async fn execute_approved_change<A: ChangeApplier>(
         &self,
         executor: &Principal,
+        request_id: Uuid,
+        actual_bundle_dir: &str,
+        applier: &A,
+    ) -> Result<ExecutedChange, Error> {
+        let dir = actual_bundle_dir;
+        self.execute(executor, None, request_id, dir, applier).await
+    }
+
+    /// [`Self::execute_approved_change`] for an `executor` that acts in `session`: each time
+    /// the executor is judged, that session must be live and its user verification recent.
+    ///
+    /// # Errors
+    ///
+    /// The same, and [`Error::SessionEnded`] or [`Error::StepUpRequired`].
+    pub async fn execute_approved_change_in_session<A: ChangeApplier>(
+        &self,
+        executor: &Principal,
+        session: ExecutorSession,
+        request_id: Uuid,
+        actual_bundle_dir: &str,
+        applier: &A,
+    ) -> Result<ExecutedChange, Error> {
+        let (session, dir) = (Some(session), actual_bundle_dir);
+        self.execute(executor, session, request_id, dir, applier)
+            .await
+    }
+
+    async fn execute<A: ChangeApplier>(
+        &self,
+        executor: &Principal,
+        session: Option<ExecutorSession>,
         request_id: Uuid,
         actual_bundle_dir: &str,
         applier: &A,
@@ -263,15 +340,14 @@ impl HitlGateService {
         let mut involved: BTreeSet<Uuid> = named.into_iter().flatten().collect();
         involved.insert(executor.sub);
         lock_subjects(&mut tx, &involved).await?;
-        let operators = Operators::load(&mut tx, &involved).await?;
         let row: Option<RequestRow> = sqlx::query_as(SELECT_REQUEST_FOR_UPDATE)
             .bind(request_id)
             .fetch_optional(&mut *tx)
             .await?;
+        // Only now: the lock may have been long in coming.
         let now = db_now(&mut tx).await?;
-
-        if !operators.holds(executor.sub, PERMISSION_POLICY_APPLY_EXECUTE) {
-            let err = Error::Forbidden("the executor lacks the permission");
+        let operators = Operators::load(&mut tx, &involved).await?;
+        if let Err(err) = authorize_executor(&mut tx, executor, session).await {
             return Err(deny(tx, executor, DENIED, request_id, err).await);
         }
         let current = read_applied(&mut tx).await?;
@@ -318,6 +394,11 @@ impl HitlGateService {
             &source_ref,
         )
         .await?;
+        // The applier waits for the rows it writes, too.
+        if let Err(err) = authorize_executor(&mut tx, executor, session).await {
+            tx.rollback().await?;
+            return Err(deny_early(&self.apply_pool, executor, DENIED, request_id, err).await);
+        }
         tx.commit().await?;
         Ok(executed)
     }
@@ -350,6 +431,8 @@ async fn record_execution(
         // The realm each applied app lives in: a later deletion has no declaration to read
         // it from, and `PgChangeApplier` deletes in that realm only.
         "app_realms": app_realms,
+        // What the next change of an app compares its live row with; see `PgChangeApplier`.
+        "apps": bundle.apps,
     });
     sqlx::query(
         "INSERT INTO reconcile_snapshots \
