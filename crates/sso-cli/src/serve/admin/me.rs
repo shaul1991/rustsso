@@ -330,12 +330,13 @@ async fn audit(
 async fn record(
     state: &AdminState,
     principal: &AdminPrincipal,
-    event_type: &str,
+    event_type: &'static str,
     metadata: Value,
 ) -> Result<OffsetDateTime, AdminError> {
     let mut tx = own_tx(state, principal).await?;
     let receipt = audit(&mut tx, principal, event_type, metadata).await?;
     tx.commit().await?;
+    state.notify(event_type, "allow", &receipt);
     Ok(receipt.occurred_at)
 }
 
@@ -489,8 +490,10 @@ async fn register_finish(
     .await?;
     let label = Some(label).filter(|label| !label.is_empty());
     let metadata = json!({ "credential_id": id, "label": label });
-    let receipt = audit(&mut tx, &principal, "admin.me.passkey.registered", metadata).await?;
+    let event = "admin.me.passkey.registered";
+    let receipt = audit(&mut tx, &principal, event, metadata).await?;
     tx.commit().await?;
+    state.notify(event, "allow", &receipt);
     Ok(Json(json!({
         "credential_id": id,
         "label": label,
@@ -561,8 +564,10 @@ async fn delete_passkey(
     .execute(&mut *tx)
     .await?;
     let metadata = json!({ "credential_id": id, "remaining": held.len() - 1 });
-    audit(&mut tx, &principal, "admin.me.passkey.deleted", metadata).await?;
+    let event = "admin.me.passkey.deleted";
+    let receipt = audit(&mut tx, &principal, event, metadata).await?;
     tx.commit().await?;
+    state.notify(event, "allow", &receipt);
     Ok(Json(json!({ "credential_id": id, "deleted": true })))
 }
 

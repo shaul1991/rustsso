@@ -17,7 +17,8 @@ use sqlx::PgConnection;
 use sso_crypto::hash::sha256;
 use sso_domain::Permission;
 use sso_storage::{
-    AuditOutcome, NewAuditEvent, append_audit_event, begin_realm_all_tenants_tx, begin_realm_tx,
+    AuditOutcome, AuditReceipt, NewAuditEvent, append_audit_event, begin_realm_all_tenants_tx,
+    begin_realm_tx,
 };
 use sso_webauthn::AuthenticationChallenge;
 use time::OffsetDateTime;
@@ -30,6 +31,8 @@ use super::{AdminState, SESSION_TTL};
 /// Length of a session token: 32 random bytes in base64url.
 pub(super) const TOKEN_CHARS: usize = 43;
 
+const SESSION_START: &str = "admin.session.start";
+
 /// Appends an audit event about `sub` to the realm of `conn`'s transaction. The metadata
 /// never names the session: its id is not for the log, and its token is not for anybody.
 async fn audit(
@@ -38,7 +41,7 @@ async fn audit(
     event_type: &str,
     outcome: AuditOutcome,
     metadata: Value,
-) -> Result<(), AdminError> {
+) -> Result<AuditReceipt, AdminError> {
     let event = NewAuditEvent {
         tenant_id: None,
         subject_sub: Some(sub),
@@ -49,8 +52,7 @@ async fn audit(
         ip_country: None,
         metadata,
     };
-    append_audit_event(conn, &event).await?;
-    Ok(())
+    Ok(append_audit_event(conn, &event).await?)
 }
 
 /// The permissions of `sub` in its live memberships of active tenants of the realm, or
@@ -207,15 +209,10 @@ pub(super) async fn finish(
     if let Err(refused) = operator_permissions(&mut tx, sub).await {
         if refused == AdminError::Forbidden {
             let reason = json!({ "reason": "not_an_operator" });
-            audit(
-                &mut tx,
-                sub,
-                "admin.session.start",
-                AuditOutcome::Deny,
-                reason,
-            )
-            .await?;
+            let deny = AuditOutcome::Deny;
+            let receipt = audit(&mut tx, sub, SESSION_START, deny, reason).await?;
             tx.commit().await?;
+            state.notify(SESSION_START, "deny", &receipt);
         }
         return Err(refused);
     }
@@ -240,15 +237,10 @@ pub(super) async fn finish(
     .bind(SESSION_TTL.as_seconds_f64())
     .execute(&mut *tx)
     .await?;
-    audit(
-        &mut tx,
-        sub,
-        "admin.session.start",
-        AuditOutcome::Allow,
-        json!({}),
-    )
-    .await?;
+    let allow = AuditOutcome::Allow;
+    let receipt = audit(&mut tx, sub, SESSION_START, allow, json!({})).await?;
     tx.commit().await?;
+    state.notify(SESSION_START, "allow", &receipt);
 
     // Read back like any later request would: what is answered is what is stored.
     let principal = load(&state, &token).await?;
@@ -276,15 +268,10 @@ pub(super) async fn logout(
     .execute(&mut *tx)
     .await?;
     let event = "admin.session.logout";
-    audit(
-        &mut tx,
-        principal.sub,
-        event,
-        AuditOutcome::Allow,
-        json!({}),
-    )
-    .await?;
+    let allow = AuditOutcome::Allow;
+    let receipt = audit(&mut tx, principal.sub, event, allow, json!({})).await?;
     tx.commit().await?;
+    state.notify(event, "allow", &receipt);
     let removed = state.cookie("", 0);
     Ok((StatusCode::NO_CONTENT, [(SET_COOKIE, removed)]).into_response())
 }

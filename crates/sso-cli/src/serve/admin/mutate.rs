@@ -16,7 +16,8 @@
 //! event cannot be written is not made.
 //!
 //! Approving is all the second route does. It never executes a change, whatever the count
-//! of approvals becomes: executing one, and break-glass, stay with the offline CLI. Only a
+//! of approvals becomes: executing one is an operation of its own that is off by default
+//! ([`crate::serve::ops_runtime`]), and break-glass stays with the offline CLI. Only a
 //! person approves (`SEC-24`): a subject that is also a row of `nhi_principals` is 403.
 //!
 //! A refusal is `{"error": "<code>"}`: those of [`AdminError`], and 404 `not_found`, 403
@@ -54,6 +55,9 @@ pub const PERMISSION_NHI_REVOKE: &str = "admin:nhi:revoke";
 pub const STEP_UP_MAX_AGE: Duration = Duration::minutes(15);
 /// `statement_timeout` and `lock_timeout` of a mutation, as PostgreSQL spells them.
 const MUTATION_TIMEOUT: &str = "5s";
+
+const NHI_REVOKED: &str = "admin.nhi.revoked";
+const REQUEST_APPROVED: &str = "admin.policy_request.approved";
 
 /// Why a mutation was refused.
 #[derive(Debug)]
@@ -208,6 +212,7 @@ async fn revoke_nhi(
     let Some(before) = found else {
         return Err(NOT_FOUND);
     };
+    let mut receipt = None;
     let revoked_at = if let Some(at) = before {
         at
     } else {
@@ -220,10 +225,13 @@ async fn revoke_nhi(
         .fetch_one(&mut *tx)
         .await?;
         let metadata = json!({ "nhi_id": nhi_id, "reason": "operator" });
-        audit(&mut tx, &principal, "admin.nhi.revoked", metadata).await?;
+        receipt = Some(audit(&mut tx, &principal, NHI_REVOKED, metadata).await?);
         at
     };
     tx.commit().await?;
+    if let Some(receipt) = &receipt {
+        state.notify(NHI_REVOKED, "allow", receipt);
+    }
     Ok(Json(json!({
         "nhi_id": nhi_id,
         "realm_id": realm,
@@ -388,14 +396,9 @@ async fn approve_policy_request(
         "request_id": id, "diff_sha256": diff_sha256, "status": status,
         "required_approvals": required, "approval_count": approval_count,
     });
-    let receipt = audit(
-        &mut tx,
-        &principal,
-        "admin.policy_request.approved",
-        metadata,
-    )
-    .await?;
+    let receipt = audit(&mut tx, &principal, REQUEST_APPROVED, metadata).await?;
     tx.commit().await?;
+    state.notify(REQUEST_APPROVED, "allow", &receipt);
     // The table keeps no such time: it is that of the audit event of the same commit.
     let approved_at = (status == "approved").then(|| rfc3339(receipt.occurred_at));
     Ok(Json(json!({

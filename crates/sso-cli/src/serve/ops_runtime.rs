@@ -575,6 +575,13 @@ struct Runtime {
 #[derive(Clone)]
 pub struct OpsAdminRuntime(Arc<Runtime>);
 
+/// No key.
+impl fmt::Debug for OpsAdminRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpsAdminRuntime").finish_non_exhaustive()
+    }
+}
+
 /// Checks that `pool` may apply configuration and nothing beyond: confined like
 /// `rustsso_realm_admin` and a member of it ([`observe::assert_pool_role`]), with `INSERT`
 /// and `UPDATE` on `realms` and `INSERT` on `reconcile_snapshots`.

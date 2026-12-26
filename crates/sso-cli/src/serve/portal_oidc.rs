@@ -111,8 +111,8 @@ pub struct PortalOidcConfig {
     /// Without it the TOTP routes are `503`.
     pub totp_encryption_key: Option<[u8; 32]>,
     pub consent_hmac_key: Option<[u8; 32]>,
-    /// Who may sign up, by realm. No environment variable sets it: a realm the deployment
-    /// does not put here is closed.
+    /// Who may sign up, by realm: a realm that is not in it is closed. [`Self::resolve`]
+    /// leaves it empty; `serve` fills it from `RUSTSSO_PORTAL_SIGNUP_MODES`.
     pub signup_modes: BTreeMap<String, SignupMode>,
 }
 
@@ -246,6 +246,13 @@ pub struct PortalOidcParts {
 pub struct PortalOidcRuntime {
     portal: PortalState,
     inner: Arc<Inner>,
+}
+
+/// No key.
+impl fmt::Debug for PortalOidcRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortalOidcRuntime").finish_non_exhaustive()
+    }
 }
 
 struct Inner {
@@ -817,7 +824,8 @@ async fn name_browser(State(rt): Rt, request: Request, next: Next) -> Response {
     }
 }
 
-/// The portal router with its consent routes connected, and the two browser routes.
+/// The portal router with its consent routes connected, and the two browser routes. It has no
+/// fallback of its own, so that it can be merged with the routers of the server.
 pub fn build_portal_oidc_router(state: PortalOidcRuntime) -> Router {
     let browser = Router::new()
         .route("/realms/{realm}/oauth2/authorize", get(authorize))
@@ -825,6 +833,7 @@ pub fn build_portal_oidc_router(state: PortalOidcRuntime) -> Router {
         .layer(from_fn(seal))
         .with_state(state.clone());
     build_portal_router(state.portal.clone())
+        .reset_fallback()
         .layer(from_fn_with_state(state, name_browser))
         .merge(browser)
 }

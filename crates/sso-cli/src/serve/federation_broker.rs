@@ -17,12 +17,12 @@
 //! The subject, its identity, the session and the audit event are one transaction of
 //! `rustsso_app` under row-level security. Pending sign-ins live in this process: with
 //! several, an answer that reaches another one is refused. The callback origin must be the
-//! one the portal pages are served from, because the session cookie belongs to it. Nothing
-//! mounts [`build_federation_broker_router`] yet.
+//! one the portal pages are served from, because the session cookie belongs to it: `serve`
+//! mounts [`build_federation_broker_router`] together with the portal, and never without it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path as FsPath;
@@ -77,7 +77,9 @@ use zeroize::Zeroizing;
 
 use super::ServeError;
 use super::keyfile;
-use crate::portal::{COOKIE_NAME, MFA_PENDING_TTL, PortalError, SESSION_TTL};
+use crate::portal::{
+    COOKIE_NAME, ExternalIdp, IdpProtocol, MFA_PENDING_TTL, PortalError, SESSION_TTL,
+};
 
 /// `true` turns the broker on; unset, empty or `false` leaves it off.
 pub const ENV_ENABLED: &str = "RUSTSSO_EXTERNAL_IDP_ENABLED";
@@ -127,6 +129,8 @@ pub struct FederationBrokerConfig {
 pub struct ExternalProvider {
     realm: String,
     slug: String,
+    /// The name on the button of the sign-in page; the slug unless given.
+    display_name: Option<String>,
     /// Without it, only identities the realm already knows can sign in.
     jit: Option<Jit>,
     oidc: Option<OidcEntry>,
@@ -237,7 +241,7 @@ impl SamlEntry {
 /// Reads the provider file at `path`, a JSON list:
 ///
 /// ```json
-/// [{"realm": "eco", "slug": "google", "jit": {"home_region": "EU", "declared_country": "DE"},
+/// [{"realm": "eco", "slug": "google", "display_name": "Google", "jit": {"home_region": "EU", "declared_country": "DE"},
 ///   "oidc": {"issuer": "https://accounts.google.com", "client_id": "", "client_secret": ""}},
 ///  {"realm": "eco", "slug": "partner", "saml": {
 ///   "tenant_id": "0193b6f0-7c1e-7a52-9d3b-2f4c8e6a1b05", "key_pins": ["<64 hex digits>"],
@@ -271,6 +275,12 @@ pub fn load_providers(
     for provider in entries {
         if !is_slug(&provider.realm) || !is_slug(&provider.slug) {
             return Err(unusable("a realm or slug is not a slug"));
+        }
+        let shown = |name: &String| {
+            (1..=64).contains(&name.trim().chars().count()) && !name.chars().any(char::is_control)
+        };
+        if !provider.display_name.iter().all(shown) {
+            return Err(unusable("a display_name is not 1 to 64 characters"));
         }
         if let Some(jit) = &provider.jit
             && !(["KR", "JP", "EU", "US"].contains(&jit.home_region.as_str())
@@ -570,6 +580,14 @@ pub struct FederationBrokerRuntime {
     inner: Arc<Inner>,
 }
 
+/// No key and no provider.
+impl fmt::Debug for FederationBrokerRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FederationBrokerRuntime")
+            .finish_non_exhaustive()
+    }
+}
+
 type St = State<FederationBrokerRuntime>;
 type Reply<T = Response> = Result<T, PortalError>;
 
@@ -656,6 +674,28 @@ impl FederationBrokerRuntime {
             replay: Arc::default(),
         });
         Ok(Self { inner })
+    }
+
+    /// The providers of `realm` as the sign-in page offers them.
+    #[must_use]
+    pub fn external_idps(&self, realm: &str) -> Vec<ExternalIdp> {
+        let providers = self
+            .inner
+            .providers
+            .values()
+            .map(|provider| &provider.entry);
+        let own = providers.filter(|entry| entry.realm == realm);
+        own.map(|entry| ExternalIdp {
+            slug: entry.slug.clone(),
+            display_name: entry.display_name.as_ref().unwrap_or(&entry.slug).clone(),
+            protocol: match entry.saml {
+                Some(_) => IdpProtocol::Saml,
+                None => IdpProtocol::Oidc,
+            },
+            // A path: the page is on the same origin.
+            start_url: Some(format!("/auth/v1/realms/{realm}/idp/{}/start", entry.slug)),
+        })
+        .collect()
     }
 
     fn provider(&self, realm: String, slug: String) -> Reply<&Provider> {
