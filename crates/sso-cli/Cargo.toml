@@ -18,6 +18,9 @@ axum.workspace = true
 # Same release sso-crypto uses; custodian keys and signatures are exchanged as base64.
 base64 = "0.23"
 clap.workspace = true
+# The HTTPS client of the external identity-provider broker: one HTTP/1.1 request at a time.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 # The TLS client of Back-Channel Logout, with the features sqlx already turns on: the workspace
 # entry would add the default ones, and with them the `log` crate.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -37,6 +40,7 @@ sso-webauthn = { path = "../sso-webauthn" }
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "signal", "time", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -52,8 +56,6 @@ zeroize.workspace = true
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
 jsonwebtoken.workspace = true
 rmcp.workspace = true
 tempfile = "3"

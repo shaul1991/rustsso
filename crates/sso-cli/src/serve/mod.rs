@@ -46,6 +46,7 @@
 //! The listener speaks plain HTTP and expects a TLS-terminating proxy in front of it.
 
 pub mod admin;
+pub mod federation_broker;
 mod keyfile;
 pub mod nhi;
 pub mod observe;
