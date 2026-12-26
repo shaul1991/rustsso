@@ -18,6 +18,9 @@ axum.workspace = true
 # Same release sso-crypto uses; custodian keys and signatures are exchanged as base64.
 base64 = "0.23"
 clap.workspace = true
+# The TLS client of Back-Channel Logout, with the features sqlx already turns on: the workspace
+# entry would add the default ones, and with them the `log` crate.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
@@ -40,6 +43,8 @@ tracing-subscriber.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 # The assertion type the admin sign-in hands to sso-webauthn.
 webauthn-rs.workspace = true
+# The Mozilla roots sqlx verifies the database with.
+webpki-roots = "1"
 zeroize.workspace = true
 
 # Handle-relative `openat` with `O_NOFOLLOW` for the custodian registry, without unsafe code.

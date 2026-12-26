@@ -49,6 +49,7 @@ pub mod admin;
 mod keyfile;
 pub mod nhi;
 pub mod observe;
+pub mod portal_oidc;
 pub mod resource;
 
 use std::collections::BTreeSet;
