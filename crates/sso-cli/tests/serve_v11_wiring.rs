@@ -795,14 +795,10 @@ async fn each_operation_is_mounted_by_its_own_switch() {
     let digest = json!({ "expected_diff_sha256": "0".repeat(64) });
     let webhook = [WEBHOOK_URL, WEBHOOK_SECRET];
     for (changes, rotation, applied) in [
-        (
-            off(&[APPLY]),
-            (200, None),
-            (404, Some("policy_apply_disabled")),
-        ),
+        (off(&[APPLY]), (200, None), (404, Some("not_found"))),
         (
             off(&[ROTATION, webhook[0], webhook[1]]),
-            (404, Some("jwks_rotation_disabled")),
+            (404, Some("not_found")),
             (404, Some("not_found")),
         ),
         // The webhook alone opens no route.
@@ -817,6 +813,12 @@ async fn each_operation_is_mounted_by_its_own_switch() {
             .unwrap_or_else(|said| panic!("{said:?}"));
         let operator = site.operator(&server, permissions).await;
         let private = (server.admin, ADMIN_ORIGIN);
+        // Its status goes with it, and is not even a 401.
+        for (by, on) in [(None, 401), (Some(&operator), 200)] {
+            let answer = get(server.admin, "/admin/v1/keys/jwks-status", by).await;
+            let expected = if rotation.0 == 404 { 404 } else { on };
+            assert_eq!(answer.status, expected, "{}", answer.body);
+        }
         for (path, body, (status, error)) in [
             (ROTATE, json!({}), rotation),
             (&*apply, digest.clone(), applied),

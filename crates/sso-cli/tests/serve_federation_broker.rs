@@ -246,6 +246,54 @@ impl Broker {
         }
     }
 
+    /// A client whose users sign in with `methods`, and which `sub` has agreed to.
+    async fn agreed_client(&self, sub: Uuid, client: &str, methods: &str) {
+        sqlx::query("INSERT INTO clients (client_id, realm_id, tier, audience, redirect_uris, allowed_scopes, region_policy_json, auth_methods, config_sha256) VALUES ($1, $2, 'first_party', 'api:' || $1, $3, '{openid}', $4, $5::text[], repeat('0', 64))")
+            .bind(client).bind(&self.realm).bind(vec![CALLBACK.to_owned()])
+            .bind(json!({"supported_regions": ["EU"], "cross_region_access": "deny"})).bind(methods)
+            .execute(&self.owner).await.unwrap();
+        sqlx::query("INSERT INTO consent_records (consent_id, realm_id, sub, client_id, country_code, consent_kind, version, scopes, granted_at) VALUES ($1, $2, $3, $4, 'DE', 'third_party_oauth', 'oauth-scopes-v1', '{openid}', now() - interval '1 minute')")
+            .bind(Uuid::now_v7()).bind(&self.realm).bind(sub).bind(client)
+            .execute(&self.owner).await.unwrap();
+    }
+
+    /// The path of an authorization request of `client`.
+    fn authorize(&self, client: &str, prompt: &str) -> String {
+        let base = format!("{ORIGIN}/realms/{}/oauth2/authorize", self.realm);
+        let challenge = pkce_s256_challenge(PKCE);
+        let pairs = [
+            ("response_type", "code"),
+            ("client_id", client),
+            ("redirect_uri", CALLBACK),
+            ("scope", "openid"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("prompt", prompt),
+        ];
+        let pairs = pairs.into_iter().filter(|(_, value)| !value.is_empty());
+        let url = Url::parse_with_params(&base, pairs).unwrap();
+        format!("{}?{}", url.path(), url.query().unwrap())
+    }
+
+    /// What the token endpoint answers `client` for `code`.
+    async fn redeem(&self, router: &Router, client: &str, code: &str) -> (u16, Value) {
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("client_id", client),
+            ("code", code),
+            ("redirect_uri", CALLBACK),
+            ("code_verifier", PKCE),
+        ];
+        let form = Url::parse_with_params(ORIGIN, form).unwrap();
+        let request = Request::post(format!("/realms/{}/oauth2/token", self.realm))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form.query().unwrap().to_owned()));
+        let answer = router.clone().oneshot(request.unwrap()).await.unwrap();
+        let status = answer.status().as_u16();
+        let body = to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
     /// The portal of the realm, on [`ORIGIN`].
     fn portal_config(&self) -> PortalConfig {
         let key = ReEnrollmentKey::new(&SecretBytes::new(vec![7; 32])).unwrap();
@@ -531,13 +579,7 @@ async fn a_federated_session_is_no_passkey_for_any_client() {
     // The user has agreed to both clients: how it signed in is all that is left to judge.
     let (strict, open) = (format!("s-{}", broker.realm), format!("o-{}", broker.realm));
     for (client, methods) in [(&strict, "{passkey}"), (&open, "{passkey,google}")] {
-        sqlx::query("INSERT INTO clients (client_id, realm_id, tier, audience, redirect_uris, allowed_scopes, region_policy_json, auth_methods, config_sha256) VALUES ($1, $2, 'first_party', 'api:' || $1, $3, '{openid}', $4, $5::text[], repeat('0', 64))")
-            .bind(client).bind(&broker.realm).bind(vec![CALLBACK.to_owned()])
-            .bind(json!({"supported_regions": ["EU"], "cross_region_access": "deny"})).bind(methods)
-            .execute(&broker.owner).await.unwrap();
-        sqlx::query("INSERT INTO consent_records (consent_id, realm_id, sub, client_id, country_code, consent_kind, version, scopes, granted_at) VALUES ($1, $2, $3, $4, 'DE', 'third_party_oauth', 'oauth-scopes-v1', '{openid}', now() - interval '1 minute')")
-            .bind(Uuid::now_v7()).bind(&broker.realm).bind(sub).bind(client)
-            .execute(&broker.owner).await.unwrap();
+        broker.agreed_client(sub, client, methods).await;
     }
     let send = async |path: &str| -> Url {
         let request = Request::get(path).header("cookie", &cookie);
@@ -549,22 +591,7 @@ async fn a_federated_session_is_no_passkey_for_any_client() {
         let pair = url.query_pairs().find(|(key, _)| key == name);
         pair.map(|(_, value)| value.into_owned())
     };
-    let challenge = pkce_s256_challenge(PKCE);
-    let ask = |client: &str, prompt: &str| {
-        let base = format!("{ORIGIN}/realms/{}/oauth2/authorize", broker.realm);
-        let pairs = [
-            ("response_type", "code"),
-            ("client_id", client),
-            ("redirect_uri", CALLBACK),
-            ("scope", "openid"),
-            ("code_challenge", &challenge),
-            ("code_challenge_method", "S256"),
-            ("prompt", prompt),
-        ];
-        let pairs = pairs.into_iter().filter(|(_, value)| !value.is_empty());
-        let url = Url::parse_with_params(&base, pairs).unwrap();
-        format!("{}?{}", url.path(), url.query().unwrap())
-    };
+    let ask = |client: &str, prompt: &str| broker.authorize(client, prompt);
 
     for amr in [&["fed"][..], &["fed", "mfa"]] {
         // A client of passkeys only: another login, or an error, and never a code.
@@ -584,20 +611,8 @@ async fn a_federated_session_is_no_passkey_for_any_client() {
         // One that takes an external provider learns what kind of login it was, and when.
         let back = send(&ask(&open, "")).await;
         let code = param(&back, "code").unwrap_or_else(|| panic!("no code: {back}"));
-        let form = [
-            ("grant_type", "authorization_code"),
-            ("client_id", &open),
-            ("code", &code),
-            ("redirect_uri", CALLBACK),
-            ("code_verifier", PKCE),
-        ];
-        let form = Url::parse_with_params(ORIGIN, form).unwrap();
-        let request = Request::post(format!("/realms/{}/oauth2/token", broker.realm))
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(form.query().unwrap().to_owned()));
-        let tokens = router.clone().oneshot(request.unwrap()).await.unwrap();
-        let tokens = to_bytes(tokens.into_body(), 1 << 20).await.unwrap();
-        let tokens: Value = serde_json::from_slice(&tokens).unwrap();
+        let (status, tokens) = broker.redeem(&router, &open, &code).await;
+        assert_eq!(status, 200, "{tokens}");
         let id_token = tokens["id_token"].as_str().unwrap();
         let now = OffsetDateTime::now_utc();
         let claims = oidc.verify_id_token(&broker.realm, &open, id_token, now);
@@ -620,6 +635,93 @@ async fn a_federated_session_is_no_passkey_for_any_client() {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_code_is_worth_nothing_once_its_client_stops_taking_external_sign_ins() {
+    const TIGHTEN: &str = "UPDATE clients SET auth_methods = '{passkey}' WHERE client_id = $1";
+    const LOOSEN: &str =
+        "UPDATE clients SET auth_methods = '{passkey,google}' WHERE client_id = $1";
+    let broker = Broker::new().await;
+    let (_, router) = provider(&broker);
+    let signed_in = broker.sign_in("corp", who("fed@corp.example")).await;
+    let (_, sub) = broker.session(&signed_in).await;
+    let cookie = cookies(&signed_in)[0].to_owned();
+    let client = format!("t-{}", broker.realm);
+    broker.agreed_client(sub, &client, "{passkey,google}").await;
+    let set = async |statement: &'static str| {
+        let set = sqlx::query(statement).bind(&client);
+        set.execute(&broker.owner).await.unwrap();
+    };
+    let code = async || {
+        let request = Request::get(broker.authorize(&client, "")).header("cookie", &cookie);
+        let answer = Broker::send(&router, request, String::new()).await;
+        let back: Url = location(&answer).parse().unwrap();
+        let code = back.query_pairs().find(|(key, _)| key == "code");
+        code.unwrap_or_else(|| panic!("no code: {back}"))
+            .1
+            .into_owned()
+    };
+    let families = "SELECT count(*) FROM refresh_token_families WHERE realm_id = $1";
+    let issued = "SELECT count(*) FROM audit_events \
+                  WHERE realm_id = $1 AND event_type = 'token.issue'";
+    let refused = async |(status, body): (u16, Value)| {
+        assert_eq!((status, &body["error"]), (400, &json!("invalid_grant")));
+        for token in ["access_token", "refresh_token", "id_token"] {
+            assert!(body.get(token).is_none(), "{token}");
+        }
+        assert_eq!(broker.count(families).await, 0);
+        assert_eq!(broker.count(issued).await, 0);
+    };
+
+    for mfa in [false, true] {
+        if mfa {
+            sqlx::query(
+                "UPDATE user_portal_sessions SET mfa_verified_at = now() WHERE realm_id = $1",
+            )
+            .bind(&broker.realm)
+            .execute(&broker.owner)
+            .await
+            .unwrap();
+        }
+        let late = code().await;
+        set(TIGHTEN).await;
+        refused(broker.redeem(&router, &client, &late).await).await;
+        // Refused is spent: loosening the client again does not bring the code back.
+        set(LOOSEN).await;
+        refused(broker.redeem(&router, &client, &late).await).await;
+
+        // A change that is under way when the code comes in is waited for, and counts.
+        let racing = code().await;
+        let mut change = broker.owner.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *change)
+            .await
+            .unwrap();
+        let tighten = sqlx::query(TIGHTEN).bind(&client);
+        tighten.execute(&mut *change).await.unwrap();
+        let commit = async {
+            let waits = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                         WHERE $1 = ANY (pg_blocking_pids(pid)))";
+            for _ in 0..500 {
+                let waits = sqlx::query_scalar(waits).bind(pid);
+                if waits.fetch_one(&broker.owner).await.unwrap() {
+                    change.commit().await.unwrap();
+                    return;
+                }
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+            panic!("the redemption never waited for the change of its client");
+        };
+        let (answer, ()) = tokio::join!(broker.redeem(&router, &client, &racing), commit);
+        refused(answer).await;
+        set(LOOSEN).await;
+    }
+
+    // Nothing else was in the way: an unchanged client gets its tokens.
+    let (status, tokens) = broker.redeem(&router, &client, &code().await).await;
+    assert_eq!(status, 200, "{tokens}");
+    assert_eq!(broker.count(families).await, 1);
 }
 
 #[tokio::test]

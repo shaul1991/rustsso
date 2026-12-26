@@ -4,9 +4,11 @@
 //! | route | needs | answers |
 //! |---|---|---|
 //! | `POST /admin/v1/realms/{realm}/policy-requests/{id}/apply` | [`ENV_POLICY_APPLY_ENABLED`], `admin:policy_apply:execute` | `id`, `realm_id`, `status` (`"applied"`), `diff_sha256`, `applied_at` |
-//! | `GET /admin/v1/keys/jwks-status` | `admin:keys:read` | `realm_id`, `rotation_enabled`, `keys` of `kid`, `algorithm`, `state`, `created_at`, `rotated_at` |
+//! | `GET /admin/v1/keys/jwks-status` | [`ENV_JWKS_ROTATION_ENABLED`], `admin:keys:read` | `realm_id`, `rotation_enabled`, `keys` of `kid`, `algorithm`, `state`, `created_at`, `rotated_at` |
 //! | `POST /admin/v1/keys/rotate` | [`ENV_JWKS_ROTATION_ENABLED`], `admin:keys:rotate` | `new_active_kid`, `previous_kid`, `published_jwks_count` |
 //! | `POST /admin/v1/keys/{kid}/retire` | the same | `kid`, `state` (`"retired"`), `published_jwks_count` |
+//!
+//! A route whose switch is off is not mounted: 404 for everybody, signed in or not.
 //!
 //! [`build_ops_admin_router`] is the `resources` of [`super::admin::build_admin_router`],
 //! which puts it behind the admin origin, the session, the CSRF token and `no-store`; mounted
@@ -566,8 +568,7 @@ pub struct OpsParts {
     /// for byte the approved one is applied. The directory itself is opened once, at start:
     /// change the files in it, do not swap it.
     pub config_dir: PathBuf,
-    /// Needed with [`OpsRuntimeConfig::jwks_rotation_enabled`]. Without that switch their
-    /// status can be read.
+    /// Needed with [`OpsRuntimeConfig::jwks_rotation_enabled`].
     pub keys: Option<RotatingKeys>,
     /// Told of every operation that was committed.
     pub webhook: Option<AuditWebhook>,
@@ -704,7 +705,7 @@ impl OpsAdminRuntime {
     fn rotatable(&self) -> Result<&RotatingKeys, Refusal> {
         let keys = self.0.parts.keys.as_ref();
         let keys = keys.filter(|_| self.0.rotation_enabled);
-        keys.ok_or_else(|| disabled("jwks_rotation_disabled"))
+        keys.ok_or_else(not_found)
     }
 
     fn notify(&self, realm: &str, action: &'static str, (event_id, at): Event) {
@@ -720,11 +721,6 @@ struct Refusal(StatusCode, String);
 
 fn conflict(code: &str) -> Refusal {
     Refusal(StatusCode::CONFLICT, code.to_owned())
-}
-
-/// A route whose switch is off is not there; the code says which switch.
-fn disabled(code: &str) -> Refusal {
-    Refusal(StatusCode::NOT_FOUND, code.to_owned())
 }
 
 fn not_found() -> Refusal {
@@ -909,7 +905,7 @@ async fn apply_policy_request(
 ) -> Answer {
     let permission = PERMISSION_POLICY_APPLY_EXECUTE;
     let Some((gate, bundle)) = &state.0.apply else {
-        return Err(disabled("policy_apply_disabled"));
+        return Err(not_found());
     };
     principal.require_realm(&realm)?;
     require_fresh(&principal, permission)?;
@@ -993,10 +989,8 @@ async fn apply_policy_request(
 /// `GET /admin/v1/keys/jwks-status`: which keys there are. No key material, public or not.
 async fn jwks_status(State(state): State<OpsAdminRuntime>, principal: AdminPrincipal) -> Answer {
     principal.require(PERMISSION_KEYS_READ)?;
-    let keys = state.0.parts.keys.as_ref().ok_or_else(not_found)?;
-    let enabled = state.0.rotation_enabled;
-    let (realm, keys) = (&principal.realm, keys.status()?);
-    let answer = json!({ "realm_id": realm, "rotation_enabled": enabled, "keys": keys });
+    let (realm, keys) = (&principal.realm, state.rotatable()?.status()?);
+    let answer = json!({ "realm_id": realm, "rotation_enabled": true, "keys": keys });
     Ok(Json(answer))
 }
 
@@ -1069,14 +1063,19 @@ fn unavailable(err: &CryptoError) -> AdminError {
 }
 
 /// The routes of this module, for [`super::admin::build_admin_router`] to put behind the
-/// session. What is turned off answers 404 `policy_apply_disabled` or
-/// `jwks_rotation_disabled`.
+/// session. Only what is turned on has a route: the rest is 404 before anybody is asked who
+/// they are.
 pub fn build_ops_admin_router(state: OpsAdminRuntime) -> Router {
-    let apply = "/admin/v1/realms/{realm}/policy-requests/{id}/apply";
-    Router::new()
-        .route(apply, post(apply_policy_request))
-        .route("/admin/v1/keys/jwks-status", get(jwks_status))
-        .route("/admin/v1/keys/rotate", post(rotate_keys))
-        .route("/admin/v1/keys/{kid}/retire", post(retire_key))
-        .with_state(state)
+    let mut router = Router::new();
+    if state.0.apply.is_some() {
+        let apply = "/admin/v1/realms/{realm}/policy-requests/{id}/apply";
+        router = router.route(apply, post(apply_policy_request));
+    }
+    if state.0.rotation_enabled {
+        router = router
+            .route("/admin/v1/keys/jwks-status", get(jwks_status))
+            .route("/admin/v1/keys/rotate", post(rotate_keys))
+            .route("/admin/v1/keys/{kid}/retire", post(retire_key));
+    }
+    router.with_state(state)
 }

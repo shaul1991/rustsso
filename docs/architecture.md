@@ -49,7 +49,7 @@ v1.1.0 준비 시점의 코드를 기준으로 한다. 각 절 끝에 근거 파
 | --- | --- | --- |
 | `serve::portal_oidc` | 포털 라우터(`/auth/v1/*`, `/account/v1/*`)를 공개 리스너에 마운트하고 `GET /oauth2/authorize`를 `sso-oidc` 대신 처리한다. 로그인 안 된 브라우저는 포털 origin의 `/login`으로, 동의가 필요하면 `/consent`로 보낸다. 동의 id는 realm·주체·브라우저 세션에 MAC으로 묶인 1회용이다 | `ecosystem` realm만. 운영자 realm의 `authorize`는 포털이 켜지면 404다 |
 | 같은 모듈의 `GET /oauth2/logout` | 브라우저 세션 자신의 ID 토큰일 때만 세션을 끝내고 쿠키를 지운다. 힌트가 없거나 다른 realm의 요청이면 쿠키를 그대로 둔다. 그 세션(`sid`)에서 토큰을 받은 RP에만 Logout Token을 공개 주소의 HTTPS로 보낸다. 확인한 주소로 접속하고 리다이렉트를 따르지 않는다. 최대 3회 시도하고 결과를 감사 이벤트로 남긴다 | 재시도 상태는 메모리에 있다. discovery 문서는 `end_session_endpoint`를 광고하지 않는다 |
-| `serve::federation_broker` | 외부 OIDC IdP 로그인과 SAML ACS. 시작한 브라우저의 쿠키에 묶인 1회용 응답만 받는다. 계정은 이메일로 연결하지 않고, 제공자별 `jit`가 있을 때만 새로 만든다. 토큰의 `amr`는 `["fed"]`, `auth_time`은 로그인한 시각이다. `auth_methods`가 `passkey`·`password`·`sms_otp`뿐인 클라이언트는 `unmet_authentication_requirements`로 거부한다 | 포털과 같은 origin. `mfa_policy: optional_step_up`인 `ecosystem` realm만. SAML은 아래 참고 |
+| `serve::federation_broker` | 외부 OIDC IdP 로그인과 SAML ACS. 시작한 브라우저의 쿠키에 묶인 1회용 응답만 받는다. 계정은 이메일로 연결하지 않고, 제공자별 `jit`가 있을 때만 새로 만든다. 토큰의 `amr`는 `["fed"]`, `auth_time`은 로그인한 시각이다. `auth_methods`가 `passkey`·`password`·`sms_otp`뿐인 클라이언트는 `unmet_authentication_requirements`로 거부한다. 코드 발급 뒤에 클라이언트가 그렇게 바뀌면 코드 교환이 `invalid_grant`다 | 포털과 같은 origin. `mfa_policy: optional_step_up`인 `ecosystem` realm만. SAML은 아래 참고 |
 | `serve::ops_runtime`의 적용 | 승인된 `policy_apply` 요청을 `PgChangeApplier`로 실행한다. 승인된 바이트와 다르면 거부한다. 클라이언트 행은 잠근 뒤 컬럼까지 대조해, 손으로 고친 행이면 `target_drifted`로 끝내고 그대로 둔다 | realm·클라이언트 변경만. 적용 기록이 없는 클라이언트는 컬럼이 없는 필드를 함께 바꾸면 거부한다. 새 realm은 키 파일과 재시작이 필요하다 |
 | `serve::ops_runtime`의 키 회전 | `KeyRotationManager`의 상태를 공개 `jwks.json`·서명과 공유한다. 이전 키는 발급한 토큰이 만료될 때까지 검증용으로 게시된다 | 운영자 realm의 키만. 새 키는 메모리에만 있다. 다른 realm의 키는 `signing.pk8` 교체와 재시작으로 바꾼다 |
 | `serve::ops_runtime`의 웹훅 | 커밋된 admin 감사 이벤트를 HMAC-SHA256으로 서명해 HTTPS로 보낸다. 주체는 싣지 않고 `event_id`로 원본을 찾는다. 요청을 막지 않는다 | 최선 노력. 대기열은 256건. 공개 리스너의 감사 이벤트(토큰 발급 등)는 보내지 않는다 |
@@ -165,7 +165,7 @@ GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 | 조회 대상 토큰이 호출자 `audience`의 것이 아님 | 이유와 무관하게 `{"active": false}` |
 | `RUSTSSO_ADMIN_*` 일부만 설정 | 기동 거부 |
 | 1.1 스위치를 켜고 필요한 값이 없거나 서로 맞지 않음(포털 없는 외부 IdP, admin 리스너 없는 적용·회전·웹훅, 검증기 없는 SAML) | 기동 거부 |
-| 1.1 스위치를 켜지 않음(적용·키 회전을 하나만 켠 경우의 나머지 포함) | 해당 경로 404 |
+| 1.1 스위치를 켜지 않음(적용·키 회전을 하나만 켠 경우의 나머지 포함) | 해당 경로 404(로그인 여부를 보기 전에) |
 | 로그인한 사용자·운영자를 넘겨 줄 호스트 계층 없음 | 해당 경로 401 또는 `login_required` |
 | PDP의 무효화 리스너 heartbeat 끊김 | 캐시를 비우고 끔. 고위험 동작은 항상 DB에서 판정 |
 | 프록시 허용 목록 밖 경로, `//`·`/../`·퍼센트 인코딩·쿼리 문자열 | 프록시가 404, 업스트림에 닿지 않음 |

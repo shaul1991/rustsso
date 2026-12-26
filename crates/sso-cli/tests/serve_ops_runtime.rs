@@ -156,6 +156,12 @@ struct Console {
 
 impl Console {
     async fn new(on: bool, webhook: Option<AuditWebhook>) -> Self {
+        let all = [ENV_POLICY_APPLY_ENABLED, ENV_JWKS_ROTATION_ENABLED];
+        Self::with(if on { &all } else { &[] }, webhook).await
+    }
+
+    /// With these switches on.
+    async fn with(switches: &[&str], webhook: Option<AuditWebhook>) -> Self {
         let pools = pools().await;
         let bundle = tempfile::tempdir().unwrap();
         fs::create_dir_all(bundle.path().join("apps")).unwrap();
@@ -191,7 +197,7 @@ impl Console {
         let (keys, other) = (rotating("admin", ours), rotating("ecosystem", theirs));
         let (keys, other, none) = (keys.unwrap(), other.unwrap(), None);
         assert!(rotating("admin", new_key()).is_err(), "not the served key");
-        let switch = |name: &str| (on && name.ends_with("_ENABLED")).then(|| "true".to_owned());
+        let switch = |name: &str| switches.contains(&name).then(|| "true".to_owned());
         let config = OpsRuntimeConfig::resolve(switch).unwrap();
         let given = |role: &PgPool, keys: Option<&RotatingKeys>| OpsParts {
             realm_admin: pools[2].clone(),
@@ -203,7 +209,7 @@ impl Console {
         // A switch without what it needs keeps the runtime from being built.
         let (mine, theirs) = (Some(&keys), Some(&other));
         let lacking = [(&pools[2], mine), (&apply, none), (&apply, theirs)];
-        for (pool, keys) in lacking.into_iter().filter(|_| on) {
+        for (pool, keys) in lacking.into_iter().filter(|_| switches.len() == 2) {
             let refused = OpsAdminRuntime::new(&config, &admin, given(pool, keys)).await;
             assert!(matches!(refused, Err(ServeError::InvalidSetting(..))));
         }
@@ -444,11 +450,49 @@ async fn only_the_apply_role_may_write_realms_and_disabled_operations_refuse() {
     let operator = console.operator(&all).await;
     let apply = apply_path(Uuid::now_v7());
     let refuse = async |path: &str, code| console.refuse(&operator, path, "", code).await;
-    refuse(&apply, "404 policy_apply_disabled").await;
-    refuse(ROTATE, "404 jwks_rotation_disabled").await;
-    refuse("/admin/v1/keys/a/retire", "404 jwks_rotation_disabled").await;
-    let (_, status) = console.get(&operator, STATUS).await;
-    assert_eq!(status["rotation_enabled"], false);
+    for path in [&apply, ROTATE, "/admin/v1/keys/a/retire"] {
+        refuse(path, "404 not_found").await;
+    }
+    let (status, body) = console.get(&operator, STATUS).await;
+    assert_eq!((status, &body["error"]), (404, &json!("not_found")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_that_is_switched_off_is_missing_before_anybody_is_asked_who_they_are() {
+    let apply = apply_path(Uuid::now_v7());
+    let keys = [
+        (STATUS, None),
+        (ROTATE, Some("{}")),
+        ("/admin/v1/keys/a/retire", Some("{}")),
+    ];
+    let applying = [(&*apply, Some("{}"))];
+    for (on, there, missing) in [
+        (ENV_POLICY_APPLY_ENABLED, &applying[..], &keys[..]),
+        (ENV_JWKS_ROTATION_ENABLED, &keys[..], &applying[..]),
+    ] {
+        let console = Console::with(&[on], None).await;
+        // Without the permission of the routes that are off, and with it.
+        let may = [
+            console.operator(&[EXECUTE]).await,
+            console
+                .operator(&[PERMISSION_KEYS_READ, PERMISSION_KEYS_ROTATE])
+                .await,
+        ];
+        let origin = ("origin", ORIGIN);
+        for (path, body) in missing {
+            let nobody = console.send(path, &[origin], *body).await;
+            assert_eq!(refused(&nobody), "404 not_found", "{path}");
+            for Operator(_, cookie, csrf) in &may {
+                let headers = [origin, ("cookie", &**cookie), ("x-csrf-token", &**csrf)];
+                let answer = console.send(path, &headers, *body).await;
+                assert_eq!(refused(&answer), "404 not_found", "{path}");
+            }
+        }
+        for (path, body) in there {
+            let nobody = console.send(path, &[origin], *body).await;
+            assert_eq!(refused(&nobody), "401 unauthenticated", "{path}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

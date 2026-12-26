@@ -98,6 +98,19 @@ pub(crate) async fn load_client(
     row.map(parse_client).transpose()
 }
 
+/// [`load_client`], held as it is (`FOR SHARE`) until the transaction ends: a change of the
+/// client either went first and is seen here, or waits for this transaction.
+pub(crate) async fn share_client(
+    conn: &mut PgConnection,
+    client_id: &str,
+) -> Result<Option<RegisteredClient>, OAuthError> {
+    let row: Option<ClientRow> = sqlx::query_as(select_client!("client_id = $1 FOR SHARE"))
+        .bind(client_id)
+        .fetch_optional(conn)
+        .await?;
+    row.map(parse_client).transpose()
+}
+
 /// Loads the client whose API is `audience`, in the realm of the transaction. An audience
 /// of another realm is unknown here.
 pub(crate) async fn load_client_by_audience(
