@@ -21,8 +21,8 @@ clap.workspace = true
 # The HTTPS client of the external identity-provider broker: one HTTP/1.1 request at a time.
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-# The TLS client of Back-Channel Logout, with the features sqlx already turns on: the workspace
-# entry would add the default ones, and with them the `log` crate.
+# The TLS client of Back-Channel Logout and the audit webhook, with the features sqlx already
+# turns on: the workspace entry would add the default ones, and with them the `log` crate.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -47,7 +47,7 @@ tracing-subscriber.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 # The assertion type the admin sign-in hands to sso-webauthn.
 webauthn-rs.workspace = true
-# The Mozilla roots sqlx verifies the database with.
+# The Mozilla roots sqlx verifies the database with, for all three outbound clients.
 webpki-roots = "1"
 zeroize.workspace = true
 

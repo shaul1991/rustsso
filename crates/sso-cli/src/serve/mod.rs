@@ -50,6 +50,7 @@ pub mod federation_broker;
 mod keyfile;
 pub mod nhi;
 pub mod observe;
+pub mod ops_runtime;
 pub mod portal_oidc;
 pub mod resource;
 
