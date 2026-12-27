@@ -33,7 +33,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    strategy: &build-matrix
+    strategy:
       fail-fast: false
       matrix:
         image: [rustsso, rustsso-console, rustsso-account]
@@ -50,22 +50,19 @@ jobs:
           - image: rustsso-account
             context: apps/account
     steps:
-      - &checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
       # Image names must be lowercase; an owner name need not be.
-      - &image-name
-        name: Image name
+      - name: Image name
         id: name
         env:
           OWNER: ${{ github.repository_owner }}
           IMAGE: ${{ matrix.image }}
         run: echo "name=ghcr.io/${OWNER,,}/$IMAGE" >> "$GITHUB_OUTPUT"
 
-      - &buildx
-        uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
         with:
@@ -75,8 +72,7 @@ jobs:
 
       # Labels only: a push by digest takes no tags. Keep `tags` in step with `merge`,
       # since the version label comes from it.
-      - &labels
-        uses: docker/metadata-action@v6
+      - uses: docker/metadata-action@v6
         id: meta
         with:
           images: ${{ steps.name.outputs.name }}
@@ -89,8 +85,7 @@ jobs:
             org.opencontainers.image.licenses=Apache-2.0
 
       # `outputs` alone decides whether to push, so the `push` input stays at its default, false.
-      - &build-image
-        uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@v7
         id: build
         with:
           context: ${{ matrix.context }}
@@ -119,7 +114,7 @@ jobs:
           overwrite: true
           retention-days: 1
 
-  # `build` without the registry: same matrix and steps, no login, no write token.
+  # `build` without the registry: no login, no write token. Mirror changes to the shared steps in both.
   build-dry-run:
     name: ${{ matrix.image }} (${{ matrix.platform.arch }}, dry run)
     runs-on: ${{ matrix.platform.runner }}
@@ -127,13 +122,60 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && !inputs.push_images
     permissions:
       contents: read
-    strategy: *build-matrix
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [rustsso, rustsso-console, rustsso-account]
+        platform:
+          - { runner: ubuntu-24.04, arch: amd64, platform: linux/amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64, platform: linux/arm64 }
+        # These add keys to the matching jobs above; they create no jobs.
+        include:
+          - image: rustsso
+            context: .
+            build-args: REVISION=${{ github.sha }}
+          - image: rustsso-console
+            context: apps/console
+          - image: rustsso-account
+            context: apps/account
     steps:
-      - *checkout
-      - *image-name
-      - *buildx
-      - *labels
-      - *build-image
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Image name
+        id: name
+        env:
+          OWNER: ${{ github.repository_owner }}
+          IMAGE: ${{ matrix.image }}
+        run: echo "name=ghcr.io/${OWNER,,}/$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ${{ steps.name.outputs.name }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+          labels: |
+            org.opencontainers.image.title=${{ matrix.image }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - uses: docker/build-push-action@v7
+        id: build
+        with:
+          context: ${{ matrix.context }}
+          platforms: ${{ matrix.platform.platform }}
+          outputs: type=image,name=${{ steps.name.outputs.name }},push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ matrix.build-args }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.platform.arch }}
+          cache-to: type=gha,scope=${{ matrix.image }}-${{ matrix.platform.arch }},mode=max
 
   merge:
     name: ${{ matrix.image }} (multi-arch)
