@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::bundle::{ConfigBundle, Plan, ResourceKey, plan};
+use crate::engine::{RuleEffect, Trace};
 
 const BUILTIN_NAME: &str = "policies/oidc_guardrails.rego";
 const BUILTIN_REGO: &str = include_str!("../../../policies/oidc_guardrails.rego");
@@ -70,16 +71,24 @@ impl PolicyEvaluator {
     /// # Errors
     /// If the embedded policy does not compile.
     pub fn new() -> Result<Self, Error> {
+        let mut evaluator = Self::extensions_only();
+        evaluator
+            .engine
+            .add_policy(BUILTIN_NAME.to_owned(), BUILTIN_REGO.to_owned())
+            .map_err(|err| Error::policy(BUILTIN_NAME, &err))?;
+        evaluator.deny_rules.push(BUILTIN_DENY.to_owned());
+        Ok(evaluator)
+    }
+
+    /// No built-in rules; the runtime engines use it for their extension policies.
+    pub(crate) fn extensions_only() -> Self {
         let mut engine = Engine::new();
         // A failing builtin must abort the evaluation, not turn a deny rule undefined.
         engine.set_strict_builtin_errors(true);
-        engine
-            .add_policy(BUILTIN_NAME.to_owned(), BUILTIN_REGO.to_owned())
-            .map_err(|err| Error::policy(BUILTIN_NAME, &err))?;
-        Ok(Self {
+        Self {
             engine,
-            deny_rules: vec![BUILTIN_DENY.to_owned()],
-        })
+            deny_rules: Vec::new(),
+        }
     }
 
     /// Adds an extension policy. It must declare a package below `rustsso.extensions` and
@@ -90,6 +99,17 @@ impl PolicyEvaluator {
     /// If the policy does not compile, uses another package, or has no usable `deny` rule. The
     /// evaluator is left unchanged in that case.
     pub fn add_policy(&mut self, name: &str, rego: &str) -> Result<(), Error> {
+        // Evaluate once against an empty bundle so a missing or malformed `deny` fails here.
+        self.add_probed(name, rego, policy_input(&ConfigBundle::default(), 0)?)
+    }
+
+    /// [`PolicyEvaluator::add_policy`] for any input document; `probe` is a minimal one.
+    pub(crate) fn add_probed(
+        &mut self,
+        name: &str,
+        rego: &str,
+        probe: serde_json::Value,
+    ) -> Result<(), Error> {
         let mut engine = self.engine.clone();
         let package = engine
             .add_policy(name.to_owned(), rego.to_owned())
@@ -101,8 +121,7 @@ impl PolicyEvaluator {
             });
         }
         let deny_rule = format!("{package}.deny");
-        // Evaluate once against an empty bundle so a missing or malformed `deny` fails here.
-        engine.set_input(policy_input(&ConfigBundle::default(), 0)?.into());
+        engine.set_input(probe.into());
         eval_deny(&mut engine, &deny_rule)?;
 
         self.engine = engine;
@@ -135,8 +154,13 @@ impl PolicyEvaluator {
         now_epoch_sec: i64,
     ) -> Result<PolicyReport, Error> {
         bundle.validate()?;
+        let violations = self.eval_input(policy_input(bundle, now_epoch_sec)?)?;
+        Ok(PolicyReport { violations })
+    }
+
+    fn eval_input(&self, input: serde_json::Value) -> Result<Vec<Violation>, Error> {
         let mut engine = self.engine.clone();
-        engine.set_input(policy_input(bundle, now_epoch_sec)?.into());
+        engine.set_input(input.into());
 
         let mut violations = Vec::new();
         for rule in &self.deny_rules {
@@ -144,7 +168,25 @@ impl PolicyEvaluator {
         }
         violations.sort();
         violations.dedup();
-        Ok(PolicyReport { violations })
+        Ok(violations)
+    }
+
+    /// Records every violation as a denial; a failed evaluation denies as `error_rule_id`.
+    pub(crate) fn trace_denials(
+        &self,
+        input: serde_json::Value,
+        error_rule_id: &str,
+        trace: &mut Trace,
+    ) {
+        match self.eval_input(input) {
+            Ok(violations) => {
+                for v in violations {
+                    let reason = format!("{}: {}", v.resource, v.reason);
+                    trace.push(v.rule_id, RuleEffect::Deny, reason);
+                }
+            }
+            Err(err) => trace.push(error_rule_id, RuleEffect::Deny, err.to_string()),
+        }
     }
 }
 

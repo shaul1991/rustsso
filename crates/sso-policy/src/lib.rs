@@ -5,9 +5,16 @@
 //! - [`check_dir`] / [`plan_checked`] are the gated entry points: no bundle or plan comes back
 //!   while any policy denies.
 //! - [`PolicyEvaluator`] runs the built-in `OPA-01`..`OPA-12` guardrails (fail-closed).
+//! - [`delegation_policy`] decides AI delegation and `authorization_details` requests.
+//! - [`conditional_access`] decides logins, step-ups and token issuance from their context.
+//! - [`attestation_policy`] decides which `WebAuthn` authenticators a realm or client accepts.
 //! - [`export_schemas`] emits the JSON Schema of each document kind.
 
+pub mod attestation_policy;
 mod bundle;
+pub mod conditional_access;
+pub mod delegation_policy;
+mod engine;
 mod evaluator;
 pub mod model;
 
@@ -15,6 +22,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub use bundle::{Change, ChangeAction, ConfigBundle, Plan, ResourceKey, ResourceKind, diff, plan};
+pub use engine::{Decision, PolicyDocument, PolicyEngine, RuleEffect, RuleTrace};
 pub use evaluator::{PolicyEvaluator, PolicyReport, Violation, check_dir, plan_checked};
 
 #[derive(Debug, thiserror::Error)]
