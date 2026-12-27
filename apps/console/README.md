@@ -1,7 +1,7 @@
 # rustsso console (`apps/console`)
 
 rustsso 운영자용 웹 콘솔이다. Next.js 16 App Router standalone 빌드이며, 브라우저는 같은 출처의
-BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 27개 경로만 `RUSTSSO_ADMIN_INTERNAL_URL` +
+BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 29개 경로만 `RUSTSSO_ADMIN_INTERNAL_URL` +
 `/admin/v1/<경로>`로 전달한다.
 
 ## 보안 불변식 (`src/lib/bff.ts`)
@@ -17,8 +17,9 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 27개 경로만 `RU
   또는 `http://localhost[:port]`일 때만 `rustsso_admin_dev`도 허용한다(로컬 E2E 전용).
 - `Set-Cookie`는 `/session/finish`·`/session/logout`의 2xx 응답에서 위 세션 쿠키만 돌려준다. 그 외 경로와
   비 2xx 응답의 `Set-Cookie`는 모두 버린다.
-- `POST`는 `Origin`이 `CONSOLE_ALLOWED_ORIGIN`과 정확히 일치해야 하고, `/session/start`·`/session/finish`를
-  제외하면 비어 있지 않은 `X-CSRF-Token`이 필요하다.
+- `POST`는 `Origin`이 `CONSOLE_ALLOWED_ORIGIN`과 정확히 일치해야 하고, 세션이 없는 단계인
+  `/session/start`·`/session/finish`·`/bootstrap/start`·`/bootstrap/finish`를 제외하면 비어 있지 않은
+  `X-CSRF-Token`이 필요하다. `/bootstrap/*`에는 세션 쿠키도 전달하지 않는다.
 - `RUSTSSO_ADMIN_INTERNAL_URL`이 없거나 경로를 포함하면, 또는 `CONSOLE_ALLOWED_ORIGIN`이 없으면 `503`이다.
 - 요청 본문 256 KiB(`413`), upstream 응답 1 MiB(`502`), 헤더와 본문을 합친 upstream 제한 15초(`504`).
   오류를 포함한 모든 응답이 `Cache-Control: no-store`다.
@@ -27,6 +28,21 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 27개 경로만 `RU
 - 문서 응답은 `src/proxy.ts`의 요청별 nonce CSP, 그 외 응답은 `next.config.ts`의 정적 보안 헤더를 받는다.
 - 정책 적용과 break-glass는 콘솔에 없다. 오프라인 CLI 전용이다.
 - `..`와 `%2e%2e`는 Next.js 서버가 라우팅 전에 정규화하므로, 정규화된 경로가 허용 목록 검사를 받는다.
+
+## 첫 운영자 등록 (`/bootstrap`)
+
+서버에서 `rustsso bootstrap-admin`이 출력한 10분짜리 1회용 토큰으로 첫 운영자의 Passkey를 등록한다. `/login`에서
+링크로 연결된다. BFF 허용 경로는 `POST /bootstrap/start`와 `POST /bootstrap/finish`이고 쿼리를 받지 않는다(있으면 `404`).
+
+- 세션이 없는 단계라 CSRF 토큰은 요구하지 않지만 `Origin` 일치와 Cloudflare Access 검증은 `/login`과 같다.
+  쿠키는 어느 방향으로도 전달하지 않는다.
+- 요청·응답은 `crates/sso-cli/src/serve/admin/bootstrap.rs`와 같다: `start`는 `{ token }` → `{ challenge_id, options }`,
+  `finish`는 `{ token, challenge_id, credential, label? }` → `{ credential_id, label }`. 라벨이 비어 있으면 필드를 뺀다.
+- `start`는 토큰을 소모하지 않으므로 프롬프트를 닫았으면 같은 토큰을 다시 붙여 넣으면 된다. `finish`는 Passkey를 검증하기 전에
+  토큰을 소모하므로, 거부되면 새 토큰이 필요하다.
+- 토큰 입력란은 비제어 입력이라 토큰이 React state나 HTML `value` 속성에 남지 않는다. 제출하는 즉시 입력란을 비우고,
+  페이지를 떠나면 입력란을 비운 뒤 프롬프트를 취소하고 `finish`를 보내지 않는다. `localStorage`·`sessionStorage`에 쓰지 않는다.
+- 등록은 로그인이 아니다. 성공 화면의 버튼으로 `/login`에 가서 새 Passkey로 로그인한다.
 
 ## 초대 코드와 조직 (`/realms/{realm}/invites`, `/realms/{realm}/organizations`)
 

@@ -2,6 +2,7 @@
 
 import { useState, type FormEvent, type ReactNode } from "react";
 import { api, formatTime } from "@/lib/api";
+import { textError, trim } from "@/lib/text";
 import type { Invite, InviteCreated, Organization } from "@/lib/types";
 import { useAction, usePage } from "@/lib/use-api";
 import { OtherRealm, RealmHeader } from "./realm";
@@ -32,7 +33,7 @@ function CreateForm(props: { noun: string; create: (field: (name: string) => str
     event.preventDefault();
     const form = event.currentTarget;
     const data = new FormData(form);
-    run(() => props.create((name) => String(data.get(name) ?? "").trim()).then(() => form.reset()));
+    run(() => props.create((name) => trim(String(data.get(name) ?? ""))).then(() => form.reset()));
   };
   return (
     <form className="flex flex-wrap items-end gap-3 border-b border-slate-200 px-4 py-3 dark:border-slate-800" onSubmit={submit}>
@@ -161,15 +162,9 @@ function InviteCodes({ realm }: { realm: string }) {
   );
 }
 
-// What the server and the CHECK constraints of `organizations` take. A name is trimmed, counted
-// in code points and free of control characters; a `pattern` cannot say that, as its `.` leaves
-// out U+2028 and U+2029 and lets a tab through.
+// What the server and the CHECK constraints of `organizations` take.
 const SLUG = String.raw`[a-z0-9][a-z0-9\-]{0,62}`;
-const nameError = (typed: string) => {
-  const name = typed.trim();
-  const length = [...name].length;
-  return length >= 1 && length <= 200 && !/\p{Cc}/u.test(name) ? "" : "Use 1 to 200 characters, without tabs or other control characters.";
-};
+const MAX_NAME_CHARS = 200;
 
 export function Organizations({ realm }: { realm: string }) {
   const csrf = useSession().csrf_token;
@@ -187,7 +182,7 @@ export function Organizations({ realm }: { realm: string }) {
             <input className="input" name="slug" pattern={SLUG} title="1 to 63 lowercase letters, digits or -, not starting with -" required />
           </Field>
           <Field label="Name">
-            <input className="input" name="name" title="1 to 200 characters" onChange={(event) => event.target.setCustomValidity(nameError(event.target.value))} required />
+            <input className="input" name="name" title="1 to 200 characters" onChange={(event) => event.target.setCustomValidity(textError(event.target.value, MAX_NAME_CHARS))} required />
           </Field>
         </CreateForm>
         <ResourceView resource={organizations} empty={{ when: (d) => d.items.length === 0, message: "No organizations exist in this realm." }}>

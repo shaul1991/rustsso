@@ -10,6 +10,8 @@ export const UPSTREAM_TIMEOUT_MS = 15_000;
 const UPSTREAM_PREFIX = "/admin/v1";
 // Only these routes may set a cookie, and only the admin session cookie.
 const COOKIE_ROUTES = new Set(["/session/finish", "/session/logout"]);
+// Opened by the one-time token in the body, never by a session: no cookie is sent along.
+const COOKIELESS_ROUTES = new Set(["/bootstrap/start", "/bootstrap/finish"]);
 // The names of `admin/mod.rs`: COOKIE_NAME, and DEV_COOKIE_NAME of an `http://` loopback origin.
 const SESSION_COOKIE = "__Host-rustsso_admin";
 const DEV_SESSION_COOKIE = "rustsso_admin_dev";
@@ -42,6 +44,9 @@ const ROUTES: readonly Route[] = [
   route("POST", "/session/start", false),
   route("POST", "/session/finish", false),
   route("POST", "/session/logout"),
+  // The first operator's passkey: before anybody has a session.
+  route("POST", "/bootstrap/start", false),
+  route("POST", "/bootstrap/finish", false),
   route("GET", "/status"),
   list("/realms"),
   list(`/realms/${REALM}/clients`),
@@ -143,7 +148,7 @@ function upstreamOrigin(value: string | undefined): string | null {
 
 /**
  * Same-origin BFF: validates the request against the allowlist and forwards it
- * to the admin API with the caller's own session cookie. It holds no credential
+ * to the admin API with the caller's own session cookie, if the route takes one. It holds no credential
  * of its own, emits no CORS headers, and never logs headers or bodies. Every
  * response, including an unexpected failure, is `Cache-Control: no-store`.
  */
@@ -173,7 +178,7 @@ async function forward(req: Request, segments: readonly string[], env: Env): Pro
   const headers = new Headers({ Accept: "application/json" });
   const cookieNames = sessionCookieNames(env);
   const cookies = (req.headers.get("cookie") ?? "").split(";").filter((pair) => cookieNames.includes(cookieName(pair)));
-  if (cookies.length) headers.set("Cookie", cookies.map((pair) => pair.trim()).join("; "));
+  if (cookies.length && !COOKIELESS_ROUTES.has(match.path)) headers.set("Cookie", cookies.map((pair) => pair.trim()).join("; "));
 
   let body: Uint8Array<ArrayBuffer> | undefined;
   if (match.method !== "GET") {

@@ -1,3 +1,4 @@
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleBff, matchRoute, MAX_BODY_BYTES, MAX_UPSTREAM_BYTES } from "@/lib/bff";
 
@@ -468,5 +469,80 @@ describe("invites and organizations", () => {
     }
     expect(matchRoute("DELETE", ["realms", "acme", "invites"])).toEqual({ kind: "method_not_allowed", allow: "GET, POST" });
     expect(matchRoute("GET", INVITE.split("/"))).toEqual({ kind: "method_not_allowed", allow: "DELETE" });
+  });
+});
+
+describe("first-operator /bootstrap routes", () => {
+  const PATHS = ["bootstrap/start", "bootstrap/finish"];
+  const HEADERS = { Origin: ORIGIN, "Content-Type": "application/json" };
+  const body = '{"token":"one-time"}';
+
+  it.each(PATHS)("forwards POST /%s without any cookie, and answers no-store without Set-Cookie", async (path) => {
+    for (const status of [200, 401]) {
+      upstream.mockClear().mockImplementation(async () => {
+        const headers = new Headers({ "Content-Type": "application/json" });
+        for (const cookie of ["__Host-rustsso_admin=planted; Path=/; Secure", "rustsso_admin_dev=x; Path=/"]) headers.append("Set-Cookie", cookie);
+        return new Response("{}", { status, headers });
+      });
+      const headers = { ...HEADERS, Cookie: "__Host-rustsso_admin=tok; rustsso_admin_dev=dev; sid=1", Authorization: "Bearer leaked" };
+      const res = await call("POST", path, { headers, body });
+      expect(res.status).toBe(status);
+      expect(Object.fromEntries(res.headers)).toEqual({ "cache-control": "no-store", "content-type": "application/json" });
+      expect(res.headers.getSetCookie()).toEqual([]);
+      expect(sent().url).toBe(`http://admin.internal:8081/admin/v1/${path}`);
+      expect(Object.fromEntries(sent().headers)).toEqual({ accept: "application/json", "content-type": "application/json", origin: ORIGIN });
+      expect(new TextDecoder().decode(sent().init.body as Uint8Array)).toBe(body);
+    }
+  });
+
+  it.each(PATHS)("sends no cookie of a loopback deployment to /%s either", async (path) => {
+    const origin = "http://127.0.0.1:3000";
+    const env = { ...ENV, RUSTSSO_ADMIN_DEV_LOOPBACK: "true", CONSOLE_ALLOWED_ORIGIN: origin };
+    await call("POST", path, { headers: { ...HEADERS, Origin: origin, Cookie: "rustsso_admin_dev=dev" }, body }, env);
+    expect(sent().headers.has("cookie")).toBe(false);
+  });
+
+  it.each(PATHS)("refuses other methods, queries, origins, media types and sizes for /%s before the upstream", async (path) => {
+    const refused = async (method: string, target: string, init: RequestInit) => {
+      const res = await call(method, target, init);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      return res.status;
+    };
+    for (const method of ["GET", "PUT", "PATCH", "DELETE", "OPTIONS"]) expect(await refused(method, path, { headers: HEADERS })).toBe(405);
+    for (const query of ["token=one-time", "limit=1", "x="]) expect(await refused("POST", `${path}?${query}`, { headers: HEADERS, body })).toBe(404);
+    for (const Origin of ["https://evil.test", `${ORIGIN}/`, "null", ""]) expect(await refused("POST", path, { headers: { ...HEADERS, Origin }, body })).toBe(403);
+    expect(await refused("POST", path, { headers: { "Content-Type": "application/json" }, body })).toBe(403);
+    expect(await refused("POST", path, { headers: { ...HEADERS, "Content-Type": "text/plain" }, body })).toBe(415);
+    expect(await refused("POST", path, { headers: HEADERS, body: new Uint8Array(MAX_BODY_BYTES + 1) })).toBe(413);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("allows nothing beside or under the two", () => {
+    for (const segments of [["bootstrap"], ["bootstrap", "status"], ["bootstrap", "start", "x"], ["bootstrap", "..", "start"], ["bootstrap/start"]]) {
+      expect(matchRoute("POST", segments)).toEqual({ kind: "not_found" });
+    }
+  });
+
+  it("puts them behind Cloudflare Access exactly as the sign-in routes", async () => {
+    const domain = "bff-test.cloudflareaccess.com";
+    const env = { ...ENV, CLOUDFLARE_ACCESS_ENABLED: "true", CLOUDFLARE_ACCESS_TEAM_DOMAIN: domain, CLOUDFLARE_ACCESS_AUD: "aud-1" };
+    const { publicKey, privateKey } = await generateKeyPair("RS256");
+    const keys = { keys: [{ ...(await exportJWK(publicKey)), alg: "RS256", kid: "k1" }] };
+    upstream.mockImplementation(async (url) => Response.json(String(url).startsWith(`https://${domain}/`) ? keys : { ok: true }));
+    const assertion = (aud: string) =>
+      new SignJWT({}).setProtectedHeader({ alg: "RS256", kid: "k1" }).setIssuer(`https://${domain}`).setAudience(aud).setExpirationTime("5m").sign(privateKey);
+    const forwarded = () => upstream.mock.calls.filter(([url]) => String(url).startsWith("http://admin.internal"));
+
+    for (const path of ["session/start", "session/finish", ...PATHS]) {
+      upstream.mockClear();
+      for (const headers of [HEADERS, { ...HEADERS, "Cf-Access-Jwt-Assertion": "not.a.jwt" }, { ...HEADERS, "Cf-Access-Jwt-Assertion": await assertion("other") }]) {
+        const res = await call("POST", path, { headers, body }, env);
+        expect([res.status, await res.json()]).toEqual([403, { error: "access_denied" }]);
+      }
+      expect(forwarded()).toHaveLength(0);
+      const headers = { ...HEADERS, "Cf-Access-Jwt-Assertion": await assertion("aud-1") };
+      expect((await call("POST", path, { headers, body }, env)).status).toBe(200);
+      expect(forwarded()).toHaveLength(1);
+    }
   });
 });

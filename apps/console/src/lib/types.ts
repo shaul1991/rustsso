@@ -221,6 +221,15 @@ export interface PasskeyRegisterStartResponse {
   };
 }
 
+/** The `RegisterPublicKeyCredential` of webauthn-rs, with only the members the admin API lets through. */
+export interface RegistrationCredentialJson {
+  id: string;
+  rawId: string;
+  type: string;
+  response: { attestationObject: string; clientDataJSON: string; transports?: string[] };
+  clientExtensionResults: { credProps?: { rk?: boolean } };
+}
+
 export interface PasskeyRegisterFinishResponse {
   credential_id: string;
   label: string | null;
@@ -263,4 +272,27 @@ export interface TotpVerifyResponse {
 export interface TotpDisableResponse {
   enabled: false;
   disabled_at: string;
+}
+
+// The first operator's passkey (`/bootstrap/*`), without a session. A refused token is 401
+// `invalid_bootstrap_token`, whatever is wrong with it.
+
+/** `POST /bootstrap/start`. It does not spend the token. */
+export interface BootstrapStartRequest {
+  token: string;
+}
+
+export type BootstrapStartResponse = PasskeyRegisterStartResponse;
+
+/** `POST /bootstrap/finish`. It spends the token, even if the passkey is then refused. */
+export interface BootstrapFinishRequest {
+  token: string;
+  challenge_id: string;
+  credential: RegistrationCredentialJson;
+  label?: string;
+}
+
+export interface BootstrapFinishResponse {
+  credential_id: string;
+  label: string | null;
 }
