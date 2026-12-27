@@ -2,8 +2,9 @@
 
 import Link from "next/link";
 import { api, ApiError } from "@/lib/api";
-import type { Page, PolicyRequest, Realm, ResourceServers, ServiceStatus } from "@/lib/types";
+import type { Overview, Page, PolicyRequest, Realm, ResourceServers, ServiceStatus } from "@/lib/types";
 import { useApi, useLoader } from "@/lib/use-api";
+import { RealmInspector, SetupChecklist, SetupProgress } from "./overview";
 import { OtherRealm } from "./realm";
 import { Badge, Notice, Panel, ResourceView, Table, type Tone } from "./ui";
 
@@ -85,6 +86,8 @@ function ServicePanel() {
 }
 
 export function Dashboard() {
+  const overview = useApi<Overview>("/overview");
+  const unsupported = overview.state === "error" && overview.error.status === 404;
   const rows = useLoader(loadRealmRows);
   const data = rows.state === "ok" ? rows.data : [];
   const count = (row: RealmRow) => (typeof row.pending === "number" ? row.pending : 0);
@@ -111,8 +114,18 @@ export function Dashboard() {
       {unknown.length > 0 && (
         <Notice tone="bad">Pending approvals could not be loaded for {unknown.join(", ")}. Open the realm to check.</Notice>
       )}
+      {unsupported ? (
+        <Notice tone="neutral">
+          This admin API does not have the setup overview yet. Update the server to see the checklist and all realms here. Everything else works as before.
+        </Notice>
+      ) : (
+        <Panel title="Setup checklist" action={overview.state === "ok" && <SetupProgress checklist={overview.data.checklist} />}>
+          <ResourceView resource={overview}>{(data) => <SetupChecklist overview={data} />}</ResourceView>
+        </Panel>
+      )}
+      {overview.state === "ok" && <RealmInspector overview={overview.data} />}
       <ServicePanel />
-      <Panel title="Realms">
+      <Panel title="Operator realm">
         <ResourceView resource={rows} empty={{ when: (data) => data.length === 0, message: "No realms are configured." }}>
           {(data) => (
             <Table head={["Realm", "MFA policy", "Resource servers", "Allowed audiences", "Pending approvals", ""]}>
@@ -160,12 +173,14 @@ export function Dashboard() {
           )}
         </ResourceView>
       </Panel>
-      <Panel title="Ecosystem realms">
-        <div className="space-y-3 px-4 py-3">
-          <p className="muted">The list above has your own realm only. Enter the ID of an ecosystem realm to manage its invites and organizations.</p>
-          <OtherRealm />
-        </div>
-      </Panel>
+      {overview.state === "error" && (
+        <Panel title="Ecosystem realms">
+          <div className="space-y-3 px-4 py-3">
+            <p className="muted">The list above has your own realm only. Enter the ID of an ecosystem realm to manage its invites and organizations.</p>
+            <OtherRealm />
+          </div>
+        </Panel>
+      )}
     </>
   );
 }

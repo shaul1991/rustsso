@@ -19,6 +19,8 @@ const LOOPBACK_ORIGIN = /^http:\/\/(127\.0\.0\.1|localhost)(:\d{1,5})?$/;
 
 // The realm slug of `admin/read.rs`: a lowercase letter, then letters, digits, `_` or `-`.
 const REALM = "[a-z][a-z0-9_-]{0,62}";
+// The summary takes any realm segment; the upstream answers for the ones it does not know.
+const SUMMARY_REALM = "[A-Za-z0-9_-]{1,64}";
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
 // The query parameters the upstream reads; it answers 400 to any other, so none is forwarded.
 const PAGE = ["limit", "cursor"];
@@ -48,7 +50,9 @@ const ROUTES: readonly Route[] = [
   route("POST", "/bootstrap/start", false),
   route("POST", "/bootstrap/finish", false),
   route("GET", "/status"),
+  route("GET", "/overview"),
   list("/realms"),
+  route("GET", `/realms/${SUMMARY_REALM}/summary`),
   list(`/realms/${REALM}/clients`),
   list(`/realms/${REALM}/nhi`),
   route("POST", `/realms/${REALM}/nhi/${UUID}/revoke`),
@@ -159,6 +163,12 @@ export async function handleBff(req: Request, segments: readonly string[], env: 
     console.error(`bff: internal error ${err instanceof Error ? err.name : "Error"}`);
     return reply(500, "internal_error");
   }
+}
+
+/** `/realms/{realm}/summary`: a malformed realm is the caller's mistake, a 400 rather than an unknown route. */
+export async function handleRealmSummary(req: Request, realm: string): Promise<Response> {
+  if (!new RegExp(`^${SUMMARY_REALM}$`).test(realm)) return reply(400, "invalid_realm");
+  return handleBff(req, ["realms", realm, "summary"]);
 }
 
 async function forward(req: Request, segments: readonly string[], env: Env): Promise<Response> {

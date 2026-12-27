@@ -45,6 +45,46 @@ export interface Realm {
   created_at: string;
 }
 
+export interface RealmCounts {
+  subjects: number;
+  clients: number;
+  active_nhis: number;
+  open_invites: number;
+  organizations: number;
+}
+
+/** `GET /overview`: every configured realm, unlike `GET /realms`, which has the operator's own only. */
+export interface Overview {
+  operator_realm: string;
+  admin_rp_id: string;
+  checklist: {
+    operator_passkey_enrolled: boolean;
+    recovery_or_totp_ready: boolean;
+    application_realm_configured: boolean;
+    oidc_client_registered: boolean;
+    active_invite_exists: boolean;
+    nhi_principal_active: boolean;
+  };
+  realms: ({ realm_id: string; kind: string } & RealmCounts)[];
+}
+
+/** `GET /realms/{realm}/summary`. */
+export interface RealmSummary {
+  realm_id: string;
+  kind: string;
+  counts: RealmCounts;
+  clients: { client_id: string; tier: string; allowed_scopes: string[]; redirect_uri_count: number }[];
+  nhis: {
+    nhi_id: string;
+    kind: string;
+    owner_subject: string;
+    audiences: string[];
+    scopes: string[];
+    expires_at: string;
+    revoked: boolean;
+  }[];
+}
+
 export interface Client {
   client_id: string;
   tier: string;

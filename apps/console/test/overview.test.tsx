@@ -1,0 +1,176 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { Dashboard } from "@/components/dashboard";
+import type { Overview, RealmSummary } from "@/lib/types";
+
+const NONE = { subjects: 0, clients: 0, active_nhis: 0, open_invites: 0, organizations: 0 };
+const CHECKLIST = {
+  operator_passkey_enrolled: true,
+  recovery_or_totp_ready: false,
+  application_realm_configured: true,
+  oidc_client_registered: false,
+  active_invite_exists: false,
+  nhi_principal_active: false,
+};
+const ALL_DONE = Object.fromEntries(Object.keys(CHECKLIST).map((key) => [key, true])) as Overview["checklist"];
+const OVERVIEW: Overview = {
+  operator_realm: "admin",
+  admin_rp_id: "sso.example.test",
+  checklist: CHECKLIST,
+  realms: [
+    { realm_id: "admin", kind: "workforce_admin", ...NONE, subjects: 1 },
+    { realm_id: "ecosystem", kind: "ecosystem", subjects: 12, clients: 1, active_nhis: 1, open_invites: 3, organizations: 4 },
+  ],
+};
+const nhi = (nhi_id: string, expires_at: string, revoked: boolean) => ({ nhi_id, kind: "ai_agent", owner_subject: "o", audiences: ["api:example"], scopes: ["read"], expires_at, revoked });
+const ECOSYSTEM: RealmSummary = {
+  realm_id: "ecosystem",
+  kind: "ecosystem",
+  counts: { subjects: 12, clients: 1, active_nhis: 1, open_invites: 3, organizations: 4 },
+  clients: [{ client_id: "web-app", tier: "first_party", allowed_scopes: ["openid", "orders:read"], redirect_uri_count: 2 }],
+  nhis: [nhi("live", "2999-01-01T00:00:00Z", false), nhi("gone", "2999-01-01T00:00:00Z", true), nhi("old", "2020-01-01T00:00:00Z", false)],
+};
+const ADMIN: RealmSummary = { realm_id: "admin", kind: "workforce_admin", counts: { ...NONE, subjects: 1 }, clients: [], nhis: [] };
+
+const calls: string[] = [];
+const assign = vi.fn();
+const fail = (status: number) => () => Response.json({ error: "error" }, { status });
+
+/** Answers `GET` paths of the BFF; an unlisted one is a 404, as on a server that does not have it. */
+function show(routes: Record<string, unknown>) {
+  vi.stubGlobal("fetch", async (url: string) => {
+    const path = url.replace("/api/admin", "");
+    calls.push(path);
+    const reply = path in routes ? routes[path] : path === "/realms" ? { items: [], limit: 50, next_cursor: null } : undefined;
+    if (reply === undefined) return fail(404)();
+    return typeof reply === "function" ? reply() : Response.json(reply);
+  });
+  return render(<Dashboard />);
+}
+const step = async (label: string) => (await screen.findByText(label)).closest("li")!;
+const href = (scope: HTMLElement, name: string) => within(scope).getByRole("link", { name }).getAttribute("href");
+
+beforeEach(() => {
+  calls.length = 0;
+  assign.mockReset();
+  vi.stubGlobal("location", { assign });
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+it("checklist counts what is done and says how to do the rest", async () => {
+  show({ "/overview": OVERVIEW, "/realms/ecosystem/summary": ECOSYSTEM });
+  expect(await screen.findByText("2 / 6 complete")).toBeTruthy();
+  expect(within(screen.getByRole("list", { name: "Setup items" })).getAllByRole("listitem")).toHaveLength(6);
+
+  const passkey = await step("Operator passkey enrolled");
+  expect(passkey.textContent).toMatch(/^Done.*sso\.example\.test/);
+  expect(href(passkey, "Passkeys")).toBe("/security");
+  const recovery = await step("Recovery codes or TOTP ready");
+  expect(recovery.textContent).toMatch(/^To do/);
+  expect(href(recovery, "Recovery and TOTP")).toBe("/security");
+  expect((await step("Application realm configured")).textContent).toBe("DoneApplication realm configuredecosystem");
+  expect((await step("OIDC client registered")).textContent).toMatch(/^To do.*apps\/\*\.yaml.*rustsso plan <config-dir>/);
+  expect(href(await step("Signup invite created"), "Invites")).toBe("/realms/ecosystem/invites");
+  expect((await step("Non-human identity active")).textContent).toMatch(/^To do.*nhi\/\*\.yaml.*nhi-keys\.json/);
+});
+
+it("checklist folds away once all six are done", async () => {
+  show({ "/overview": { ...OVERVIEW, checklist: ALL_DONE }, "/realms/ecosystem/summary": ECOSYSTEM });
+  expect(await screen.findByText("6 / 6 complete")).toBeTruthy();
+  const details = screen.getByText(/Setup is complete/).closest("details")!;
+  expect(details.open).toBe(false);
+  expect(within(details).getAllByText("Done")).toHaveLength(6);
+  expect(within(details).queryByText("To do")).toBeNull();
+  expect(details.textContent).not.toMatch(/Declare one|No invite is open/);
+});
+
+it("without an application realm, explains how to add one and offers no invite link", async () => {
+  const checklist = { ...CHECKLIST, application_realm_configured: false };
+  show({ "/overview": { ...OVERVIEW, checklist, realms: OVERVIEW.realms.slice(0, 1) }, "/realms/admin/summary": ADMIN });
+  expect((await step("Application realm configured")).textContent).toMatch(/^To do.*realms\/<realm>\.yaml.*kind: ecosystem/);
+  const invite = await step("Signup invite created");
+  expect(invite.textContent).toContain("Needs an application realm first.");
+  expect(within(invite).queryByRole("link")).toBeNull();
+});
+
+it("lists every realm and shows the clients and NHIs of the application realm first", async () => {
+  show({ "/overview": OVERVIEW, "/realms/ecosystem/summary": ECOSYSTEM });
+  const row = (await screen.findByRole("button", { name: "ecosystem", pressed: true })).closest("tr")!;
+  expect([...row.cells].map((cell) => cell.textContent)).toEqual(["ecosystem", "ecosystem", "12", "1", "1", "3", "4"]);
+  expect(screen.getByRole("button", { name: "admin", pressed: false })).toBeTruthy();
+
+  const cells = (label: string) => [...screen.getByText(label).closest("tr")!.cells].map((cell) => cell.textContent);
+  await screen.findByText("web-app");
+  expect(cells("web-app")).toEqual(["web-app", "first_party", "openid orders:read", "2"]);
+  expect(cells("live")).toEqual(["live", "ai_agent", "api:example", "read", "2999-01-01 00:00 UTC", "Active"]);
+  expect(cells("gone").at(-1)).toBe("Revoked");
+  expect(cells("old").at(-1)).toBe("Expired");
+  const panel = screen.getByText("web-app").closest<HTMLElement>("section:has(h2)")!;
+  expect(href(panel, "Organizations")).toBe("/realms/ecosystem/organizations");
+  expect(within(panel).queryByRole("link", { name: "Open realm" })).toBeNull();
+  expect(screen.queryByLabelText("Ecosystem realm ID")).toBeNull(); // the list names them all
+});
+
+it("switching realms drops the old rows at once and explains empty tables", async () => {
+  let answer!: (res: Response) => void;
+  const pending = new Promise<Response>((resolve) => (answer = resolve));
+  show({ "/overview": OVERVIEW, "/realms/ecosystem/summary": ECOSYSTEM, "/realms/admin/summary": () => pending });
+  await screen.findByText("web-app");
+  fireEvent.click(screen.getByRole("button", { name: "admin" }));
+  expect(screen.getByRole("button", { name: "admin", pressed: true })).toBeTruthy();
+  expect(screen.queryByText("web-app")).toBeNull();
+
+  answer(Response.json(ADMIN));
+  const clients = await screen.findByRole("region", { name: "OIDC clients" });
+  expect(clients.textContent).toContain("No OIDC clients in this realm. Declare one in apps/*.yaml");
+  expect(screen.getByRole("region", { name: "Non-human identities" }).textContent).toContain("No non-human identities in this realm.");
+  expect(screen.getByRole("link", { name: "Open realm" }).getAttribute("href")).toBe("/realms/admin");
+  expect(calls.filter((path) => path.endsWith("/summary"))).toEqual(["/realms/ecosystem/summary", "/realms/admin/summary"]);
+});
+
+it("says so when a realm has more clients than were listed", async () => {
+  show({ "/overview": OVERVIEW, "/realms/ecosystem/summary": { ...ECOSYSTEM, counts: { ...ECOSYSTEM.counts, clients: 80 } } });
+  expect(await screen.findByText("1 listed here, 80 in the realm.")).toBeTruthy();
+});
+
+it("says so when no realm is configured", async () => {
+  show({ "/overview": { ...OVERVIEW, realms: [] }, "/realms": fail(403) });
+  expect(await screen.findByText("No realms are configured.")).toBeTruthy();
+  expect(calls.some((path) => path.endsWith("/summary"))).toBe(false);
+});
+
+it("falls back on an older server without the overview, keeping the rest of the dashboard", async () => {
+  show({});
+  const notice = await screen.findByText(/does not have the setup overview yet/);
+  expect(notice.getAttribute("role")).toBe("status");
+  expect(screen.queryByText("Setup checklist")).toBeNull();
+  expect(screen.queryByText("All realms")).toBeNull();
+  expect(screen.getByText("Service")).toBeTruthy();
+  expect(screen.getByLabelText("Ecosystem realm ID")).toBeTruthy();
+});
+
+it("shows a failed overview with a retry, and a failed summary without losing the realm list", async () => {
+  const overview = vi.fn<() => Response>(fail(503));
+  const summary = vi.fn<() => Response>(fail(500));
+  show({ "/overview": overview, "/status": fail(403), "/realms/ecosystem/summary": summary });
+  expect((await screen.findByText(/unavailable \(503\)/)).closest("[role=alert]")).toBeTruthy();
+  expect(screen.getByLabelText("Ecosystem realm ID")).toBeTruthy();
+
+  overview.mockImplementation(() => Response.json(OVERVIEW));
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText(/unavailable \(500\)/)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "admin" })).toBeTruthy();
+
+  summary.mockImplementation(() => Response.json(ECOSYSTEM));
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("web-app")).toBeTruthy();
+});
+
+it("sends the operator to sign-in when the overview answers 401", async () => {
+  show({ "/overview": fail(401) });
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
+});
