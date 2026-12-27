@@ -48,8 +48,10 @@ export function Bootstrap() {
     () => typeof window.PublicKeyCredential === "function",
     () => true,
   );
-  // In memory only, and only until the attempt ends, however it ends.
-  const [token, setToken] = useState("");
+  // Uncontrolled: React copies a controlled value into the `value` attribute, where the serialized
+  // page would show the token. It is in the field until submit, then only in the running attempt.
+  const tokenInput = useRef<HTMLInputElement>(null);
+  const [hasToken, setHasToken] = useState(false);
   const [shown, setShown] = useState(false);
   const [label, setLabel] = useState("");
   const [busy, setBusy] = useState(false);
@@ -57,13 +59,27 @@ export function Bootstrap() {
   const [enrolled, setEnrolled] = useState<Enrolled | null>(null);
   const attempt = useRef<AbortController | null>(null);
 
-  // Leaving the page closes the prompt, and the token is not sent again.
-  useEffect(() => () => attempt.current?.abort(), []);
+  const clearToken = () => {
+    if (tokenInput.current) tokenInput.current.value = "";
+    setHasToken(false);
+    setShown(false);
+  };
+
+  // Leaving the page empties the field and closes the prompt, and the token is not sent again.
+  useEffect(() => {
+    const input = tokenInput.current; // the ref is already null when the cleanup runs
+    return () => {
+      if (input) input.value = "";
+      attempt.current?.abort();
+    };
+  }, []);
 
   const enroll = async (event: FormEvent) => {
     event.preventDefault();
+    const secret = trim(tokenInput.current?.value ?? "");
+    clearToken();
+    if (!secret) return;
     const { signal } = (attempt.current = new AbortController());
-    const secret = trim(token);
     const name = trim(label);
     let finishing = false;
     setBusy(true);
@@ -87,8 +103,7 @@ export function Bootstrap() {
     } catch (err) {
       if (!signal.aborted) setError(explain(err, finishing));
     } finally {
-      setToken("");
-      setShown(false);
+      clearToken();
       setBusy(false);
     }
   };
@@ -146,17 +161,17 @@ export function Bootstrap() {
                 </label>
                 <div className="flex gap-2">
                   <input
+                    ref={tokenInput}
                     id="bootstrap-token"
                     className="input min-w-0 flex-1 font-mono"
                     type={shown ? "text" : "password"}
-                    autoComplete="one-time-code"
+                    autoComplete="off"
                     autoCapitalize="none"
                     spellCheck={false}
                     aria-describedby="token-help"
                     required
                     disabled={busy}
-                    value={token}
-                    onChange={(event) => setToken(event.target.value)}
+                    onChange={(event) => setHasToken(trim(event.currentTarget.value) !== "")}
                   />
                   <button type="button" className="btn" aria-controls="bootstrap-token" disabled={busy} onClick={() => setShown(!shown)}>
                     {shown ? "Hide token" : "Show token"}
@@ -181,7 +196,7 @@ export function Bootstrap() {
                   }}
                 />
               </div>
-              <button type="submit" className="btn btn-primary h-9 w-full justify-center" disabled={busy || !supported || !trim(token)}>
+              <button type="submit" className="btn btn-primary h-9 w-full justify-center" disabled={busy || !supported || !hasToken}>
                 {busy ? "Waiting for passkey…" : "Enroll passkey"}
               </button>
             </form>

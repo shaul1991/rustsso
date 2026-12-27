@@ -46,6 +46,17 @@ const label = () => screen.getByLabelText<HTMLInputElement>("Passkey label (opti
 const button = () => screen.getByRole<HTMLButtonElement>("button", { name: "Enroll passkey" });
 const type = (input: HTMLInputElement, value: string) => fireEvent.change(input, { target: { value } });
 const paths = () => calls.map((c) => c.url);
+/** The token is in no attribute and nowhere in the serialized page. */
+const expectUnserialized = () => {
+  const input = screen.queryByLabelText<HTMLInputElement>("Bootstrap token");
+  if (input) expect([input.getAttribute("value"), input.hasAttribute("name")]).toEqual([null, false]);
+  expect(document.documentElement.outerHTML).not.toContain(TOKEN);
+};
+const deferred = () => {
+  let answer!: (response: Response) => void;
+  const promise = new Promise<Response>((resolve) => (answer = resolve));
+  return { promise, answer };
+};
 const attempt = (value = TOKEN) => {
   type(token(), value);
   fireEvent.click(button());
@@ -66,6 +77,7 @@ beforeEach(() => {
   vi.spyOn(Storage.prototype, "setItem").mockImplementation(stored);
 });
 afterEach(() => {
+  expectUnserialized();
   cleanup();
   expect(stored).not.toHaveBeenCalled(); // no path may write to localStorage or sessionStorage
   expect([localStorage.length, sessionStorage.length]).toEqual([0, 0]);
@@ -117,6 +129,51 @@ it("enrolls: start → navigator.credentials.create → finish → confirmation,
   expect(view.container.innerHTML).not.toContain(TOKEN);
 });
 
+it("never serializes the token: while typing, toggling, in flight, or after success", async () => {
+  const [starting, finishing] = [deferred(), deferred()];
+  start.mockReturnValue(starting.promise);
+  finish.mockReturnValue(finishing.promise);
+  render(<BootstrapPage />);
+  expect(token().autocomplete).toBe("off");
+  for (const length of [1, 20, TOKEN.length]) {
+    type(token(), TOKEN.slice(0, length));
+    expect([token().value, token().getAttribute("value")]).toEqual([TOKEN.slice(0, length), null]);
+  }
+  expectUnserialized();
+  for (const [name, shown] of [["Show token", "text"], ["Hide token", "password"], ["Show token", "text"]] as const) {
+    fireEvent.click(screen.getByRole("button", { name }));
+    expect([token().type, token().value]).toEqual([shown, TOKEN]); // toggling keeps what was typed
+    expectUnserialized();
+  }
+
+  const input = token();
+  fireEvent.click(button());
+  expect([input.value, input.type, input.disabled]).toEqual(["", "password", true]); // emptied by the submit itself
+  await waitFor(() => expect(paths()).toEqual(["/api/admin/bootstrap/start"]));
+  expectUnserialized();
+
+  starting.answer(Response.json(START));
+  await waitFor(() => expect(paths()).toHaveLength(2));
+  expect([token(), token().value, token().disabled]).toEqual([input, "", true]);
+  expectUnserialized();
+
+  finishing.answer(Response.json({ credential_id: CRED, label: null }));
+  await screen.findByRole("heading", { name: "First operator enrolled" });
+  expect(calls.map((c) => (c.body as { token: string }).token)).toEqual([TOKEN, TOKEN]);
+  expect(input.value).toBe("");
+  expectUnserialized();
+});
+
+it("empties the field when the page is left before a submit", async () => {
+  const { unmount } = render(<BootstrapPage />);
+  const input = token();
+  type(input, TOKEN);
+  unmount();
+  await waitFor(() => expect(input.value).toBe(""));
+  expect([input.getAttribute("value"), input.outerHTML.includes(TOKEN)]).toEqual([null, false]);
+  expectUnserialized();
+});
+
 it("leaves a blank label out of the request", async () => {
   render(<BootstrapPage />);
   type(label(), " \u0085 ");
@@ -150,6 +207,7 @@ it.each([
   attempt();
   expect((await screen.findByRole("alert")).textContent).toMatch(message);
   expect([token().value, token().type, document.body.innerHTML.includes(TOKEN)]).toEqual(["", "password", false]);
+  expectUnserialized();
   expect(create).not.toHaveBeenCalled();
   expect(paths()).toEqual(["/api/admin/bootstrap/start"]);
 });
@@ -167,6 +225,7 @@ it.each([
   attempt();
   expect((await screen.findByRole("alert")).textContent).toMatch(message);
   expect([token().value, button().disabled]).toEqual(["", true]);
+  expectUnserialized();
   expect(screen.queryByRole("heading", { name: "First operator enrolled" })).toBeNull();
 });
 

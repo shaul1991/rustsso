@@ -40,8 +40,8 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 29개 경로만 `RU
   `finish`는 `{ token, challenge_id, credential, label? }` → `{ credential_id, label }`. 라벨이 비어 있으면 필드를 뺀다.
 - `start`는 토큰을 소모하지 않으므로 프롬프트를 닫았으면 같은 토큰을 다시 붙여 넣으면 된다. `finish`는 Passkey를 검증하기 전에
   토큰을 소모하므로, 거부되면 새 토큰이 필요하다.
-- 토큰은 React state에만 있고 성공·실패와 무관하게 시도가 끝나면 비운다. 페이지를 떠나면 프롬프트를 취소하고 `finish`를
-  보내지 않는다. `localStorage`·`sessionStorage`에 쓰지 않는다.
+- 토큰 입력란은 비제어 입력이라 토큰이 React state나 HTML `value` 속성에 남지 않는다. 제출하는 즉시 입력란을 비우고,
+  페이지를 떠나면 입력란을 비운 뒤 프롬프트를 취소하고 `finish`를 보내지 않는다. `localStorage`·`sessionStorage`에 쓰지 않는다.
 - 등록은 로그인이 아니다. 성공 화면의 버튼으로 `/login`에 가서 새 Passkey로 로그인한다.
 
 ## 초대 코드와 조직 (`/realms/{realm}/invites`, `/realms/{realm}/organizations`)
