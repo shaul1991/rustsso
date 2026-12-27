@@ -8,8 +8,9 @@
 //! the single-use request id, the provider configuration and the claim mapping.
 //!
 //! # XML signature
-//! This workspace links no XML-DSig / exclusive-C14N implementation, so signature
-//! cryptography is the [`XmlSignatureVerifier`] port. The validator decides *which* bytes
+//! Signature cryptography is the [`XmlSignatureVerifier`] port, and
+//! [`XmlDsigVerifier`](crate::XmlDsigVerifier) is its implementation: exclusive C14N, SHA-2
+//! digests, RSA-SHA256 and ECDSA-P256-SHA256. The validator decides *which* bytes
 //! the signature must cover and hands them to the port as byte ranges of the one assertion
 //! it then reads; the port canonicalises them, checks the digest and the RSA or ECDSA
 //! signature with a key pinned in [`SamlProviderConfig::key_pins`], and names that key.

@@ -21,9 +21,9 @@ const PROTOCOL_NS: &str = "urn:oasis:names:tc:SAML:2.0:protocol";
 const ASSERTION_NS: &str = "urn:oasis:names:tc:SAML:2.0:assertion";
 const STATUS_SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
 const BEARER: &str = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
-const DSIG_NS: &str = "http://www.w3.org/2000/09/xmldsig#";
+pub(crate) const DSIG_NS: &str = "http://www.w3.org/2000/09/xmldsig#";
 const ENVELOPED_SIGNATURE: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
-const EXCLUSIVE_C14N: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
+pub(crate) const EXCLUSIVE_C14N: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
 /// `SignatureMethod` algorithms a response may name. No SHA-1, no HMAC.
 const SIGNATURE_METHODS: [&str; 6] = [
     "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
@@ -234,25 +234,10 @@ impl<C: MonotonicClock> SamlResponseValidator<C> {
         if expected_in_response_to.is_empty() {
             return Err(Error::InvalidInput("in_response_to"));
         }
-        if xml.len() > MAX_RESPONSE_BYTES {
-            return Err(Error::SamlMalformed("response is too large"));
-        }
-        if declares_dtd_or_entity(xml.as_bytes()) {
-            return Err(Error::SamlXxeRejected);
-        }
+        let document = parse_response(xml)?;
         let Some(verifier) = self.verifier.as_deref() else {
             return Err(Error::SamlSignatureUnverified);
         };
-
-        let options = ParsingOptions {
-            allow_dtd: false,
-            nodes_limit: MAX_NODES,
-            ..ParsingOptions::default()
-        };
-        let document = Document::parse_with_options(xml, options).map_err(|err| match err {
-            roxmltree::Error::DtdDetected => Error::SamlXxeRejected,
-            _ => Error::SamlMalformed("not well-formed XML"),
-        })?;
         let (response, assertion) = single_assertion(&document)?;
         id_of(response)?;
         let assertion_id = id_of(assertion)?;
@@ -433,9 +418,28 @@ fn declares_dtd_or_entity(xml: &[u8]) -> bool {
     contains(b"<!DOCTYPE") || contains(b"<!ENTITY")
 }
 
+/// Parses `xml` with DTDs refused, by this function and by the parser, and nodes limited.
+pub(crate) fn parse_response(xml: &str) -> Result<Document<'_>, Error> {
+    if xml.len() > MAX_RESPONSE_BYTES {
+        return Err(Error::SamlMalformed("response is too large"));
+    }
+    if declares_dtd_or_entity(xml.as_bytes()) {
+        return Err(Error::SamlXxeRejected);
+    }
+    let options = ParsingOptions {
+        allow_dtd: false,
+        nodes_limit: MAX_NODES,
+        ..ParsingOptions::default()
+    };
+    Document::parse_with_options(xml, options).map_err(|err| match err {
+        roxmltree::Error::DtdDetected => Error::SamlXxeRejected,
+        _ => Error::SamlMalformed("not well-formed XML"),
+    })
+}
+
 /// The `Response` root and its one `Assertion`, after the structural checks that make the
 /// document unambiguous.
-fn single_assertion<'a, 'input>(
+pub(crate) fn single_assertion<'a, 'input>(
     document: &'a Document<'input>,
 ) -> Result<(Node<'a, 'input>, Node<'a, 'input>), Error> {
     let mut ids = HashSet::new();
@@ -480,7 +484,7 @@ fn single_assertion<'a, 'input>(
 
 /// Locates the signature of `assertion` and checks that it can only be a signature over that
 /// very element.
-fn signed_assertion<'a>(
+pub(crate) fn signed_assertion<'a>(
     trust: &'a IdpTrustContext,
     xml: &'a str,
     response: Node<'a, '_>,
@@ -583,13 +587,13 @@ fn signed_assertion<'a>(
     })
 }
 
-fn is(node: Node<'_, '_>, namespace: &str, name: &str) -> bool {
+pub(crate) fn is(node: Node<'_, '_>, namespace: &str, name: &str) -> bool {
     node.is_element()
         && node.tag_name().namespace() == Some(namespace)
         && node.tag_name().name() == name
 }
 
-fn children<'a, 'input>(
+pub(crate) fn children<'a, 'input>(
     parent: Node<'a, 'input>,
     namespace: &'static str,
     name: &'static str,

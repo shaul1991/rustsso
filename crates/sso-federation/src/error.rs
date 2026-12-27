@@ -129,6 +129,13 @@ pub enum Error {
     #[error("the assertion replay store is full")]
     ReplayStoreSaturated,
 
+    /// A workload's JWT-SVID failed a check: its form, signature, claims or SPIFFE ID.
+    #[error("the workload's JWT-SVID was rejected")]
+    SvidRejected(#[source] CryptoError),
+    /// The JWT-SVID was presented before.
+    #[error("the workload's JWT-SVID was already used")]
+    SvidReplay,
+
     /// The request carries no SCIM bearer token.
     #[error("authentication required")]
     Unauthenticated,
@@ -186,6 +193,9 @@ impl Error {
             Self::BrokerStateRejected => (StatusCode::BAD_REQUEST, "invalid_state"),
 
             Self::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
+            Self::SvidRejected(_) | Self::SvidReplay => {
+                (StatusCode::UNAUTHORIZED, "invalid_client")
+            }
             Self::SessionSuperseded => (StatusCode::UNAUTHORIZED, "session_superseded"),
             Self::IdTokenRejected(_) => (StatusCode::UNAUTHORIZED, "id_token_rejected"),
             Self::SamlSignatureUnverified | Self::SamlAssertionRejected(_) | Self::SamlReplay => {

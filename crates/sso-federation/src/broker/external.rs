@@ -289,7 +289,8 @@ pub trait BrokerHttp: Send + Sync {
     ) -> impl Future<Output = Result<BrokerHttpResponse, Error>> + Send;
 }
 
-async fn fetch_json<H: BrokerHttp>(
+/// The JSON answer to one request to a `url` that [`check_outbound_url`] admits.
+pub(crate) async fn fetch_json<H: BrokerHttp>(
     http: &H,
     policy: OutboundPolicy,
     url: &str,
