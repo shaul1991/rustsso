@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import LoginPage from "@/app/login/page";
+import { Invites, Organizations } from "@/components/access";
 import { Approvals } from "@/components/approvals";
 import { AuditTriage } from "@/components/audit";
 import { Dashboard } from "@/components/dashboard";
@@ -298,4 +301,97 @@ it("login runs start → navigator.credentials.get → finish and reports a dism
     challenge_id: CHALLENGE_ID,
     credential: { id: "cred-1", rawId: "AQID", type: "public-key", response: { clientDataJSON: "AQ", authenticatorData: "Ag", signature: "-_8", userHandle: "AY88Hm8KfX6aUx8uPUxbag" } },
   });
+});
+
+it("creates an invite, shows its code once and stores it nowhere, and revokes after confirmation", async () => {
+  const invite = { id: UUID, allowed_email: "new@example.com", max_uses: 1, use_count: 0, expires_at: "2099-01-01T00:00:00Z", revoked_at: null, created_at: "2026-12-01T00:00:00Z" };
+  const stored = vi.spyOn(Storage.prototype, "setItem");
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  mockApi({
+    "GET /realms/eco/invites": page([invite, { ...invite, id: "spent", use_count: 1 }, { ...invite, id: "gone", revoked_at: "2026-12-02T00:00:00Z" }]),
+    "POST /realms/eco/invites": { ...invite, code: "one-time-code" },
+    [`DELETE /realms/eco/invites/${UUID}`]: invite,
+  });
+  inSession(<Invites realm="eco" />);
+  expect((await screen.findByText("spent")).closest("tr")!.textContent).toContain("used");
+  expect(screen.getByText("gone").closest("tr")!.textContent).toContain("revoked");
+
+  fireEvent.change(screen.getByLabelText("Email (optional)"), { target: { value: "new@example.com" } });
+  fireEvent.submit(screen.getByRole("button", { name: "Create invite" }).closest("form")!);
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByText("one-time-code")).toBeTruthy();
+  expect(posts()[0]!.body).toEqual({ allowed_email: "new@example.com", max_uses: 1, ttl_secs: 604_800 });
+  expect(posts()[0]!.headers.get("x-csrf-token")).toBe("csrf-1");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Copy code" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith("one-time-code"));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+  expect(document.body.innerHTML).not.toContain("one-time-code");
+  expect(stored).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+  expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Revoke now" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(calls.find((c) => c.method === "DELETE")!.headers.get("x-csrf-token")).toBe("csrf-1");
+});
+
+it("takes no invites for the operators' own realm, and leads to those of an ecosystem realm", () => {
+  mockApi({});
+  inSession(<Invites realm="acme" />);
+  expect(screen.getByRole("status").textContent).toContain("takes no invites");
+  expect(screen.queryByRole("button", { name: "Create invite" })).toBeNull();
+  expect(calls).toEqual([]);
+  const id = screen.getByLabelText("Ecosystem realm ID");
+  const links = () => within(id.closest("section")!).queryAllByRole("link").map((link) => link.getAttribute("href"));
+  for (const typed of ["", "../acme", "Eco", "eco/x"]) {
+    fireEvent.change(id, { target: { value: typed } });
+    expect(links()).toEqual([]);
+  }
+  fireEvent.change(id, { target: { value: " eco " } });
+  expect(links()).toEqual(["/realms/eco/invites", "/realms/eco/organizations"]);
+});
+
+it("shows the sections the server refuses for another realm in the operator's own only", () => {
+  mockApi({});
+  const sections = () => within(screen.getByRole("navigation", { name: "Realm sections" })).getAllByRole("link").map((link) => link.textContent);
+  const { unmount } = inSession(<Organizations realm="acme" />);
+  expect(sections()).toEqual(["Overview", "Audit triage", "Approvals", "Invites", "Organizations"]);
+  unmount();
+  inSession(<Organizations realm="eco" />);
+  expect(sections()).toEqual(["Invites", "Organizations"]);
+});
+
+it("takes the slugs and names of organizations that the database takes", () => {
+  const sql = readFileSync(join(process.cwd(), "../../migrations/0007_v12_v13_enterprise.sql"), "utf8");
+  const table = /CREATE TABLE organizations \(([^;]*)\);/.exec(sql)![1]!;
+  const slug = new RegExp(/slug ~ '([^']+)'/.exec(table)![1]!);
+  const longest = Number(/char_length\(display_name\) <= (\d+)/.exec(table)![1]);
+  mockApi({});
+  inSession(<Organizations realm="acme" />);
+  const takes = (label: string, value: string) => {
+    const input = screen.getByLabelText<HTMLInputElement>(label);
+    fireEvent.change(input, { target: { value } });
+    return input.checkValidity();
+  };
+  const slugs = ["a", "0", "9-lives", "a--", "a".repeat(63), "", "-a", "a_b", "A", "a b", "é", "a".repeat(64)];
+  for (const value of slugs) expect(takes("Slug", value), value).toBe(slug.test(value));
+  // Characters, not UTF-16 units: one of these takes two. No control characters, as in the admin API.
+  const names = [
+    ["A\u2028B", true], ["A\u2029B", true], ["A\tB", false], ["A\u007fB", false], ["A\u0085B", false], ["\tNorth\t", true],
+    ["N", true], [" North Ltd ", true], ["북", true], ["😀".repeat(longest), true], ["", false], ["   ", false], ["n".repeat(longest + 1), false], ["😀".repeat(longest + 1), false],
+  ] as const;
+  for (const [value, valid] of names) expect(takes("Name", value), JSON.stringify(value)).toBe(valid);
+});
+
+it("lists and creates organizations, and explains a taken slug", async () => {
+  const organization = { id: UUID, slug: "north", display_name: "North Ltd", status: "active", created_at: "2026-12-01T00:00:00Z" };
+  mockApi({ "GET /realms/acme/organizations": page([organization]), "POST /realms/acme/organizations": fail(409, "slug_taken") });
+  inSession(<Organizations realm="acme" />);
+  expect((await screen.findByText("North Ltd")).closest("tr")!.textContent).toContain("active");
+  fireEvent.change(screen.getByLabelText("Slug"), { target: { value: "north" } });
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: " North " } });
+  fireEvent.submit(screen.getByRole("button", { name: "Create organization" }).closest("form")!);
+  expect(await screen.findByText("An organization with this slug already exists.")).toBeTruthy();
+  expect(posts()[0]!.body).toEqual({ slug: "north", display_name: "North" });
 });

@@ -8,13 +8,17 @@ import { useAction, useApi, usePage } from "@/lib/use-api";
 import { useSession } from "./session";
 import { Badge, ConfirmDialog, Mono, Pager, Panel, ResourceView, Table, type Tone } from "./ui";
 
+/** `own`: only of the operator's realm. The server refuses it for every other one. */
 const SECTIONS = [
-  { href: "", label: "Overview" },
-  { href: "/audit", label: "Audit triage" },
-  { href: "/approvals", label: "Approvals" },
+  { href: "", label: "Overview", own: true },
+  { href: "/audit", label: "Audit triage", own: true },
+  { href: "/approvals", label: "Approvals", own: true },
+  { href: "/invites", label: "Invites", own: false },
+  { href: "/organizations", label: "Organizations", own: false },
 ] as const;
 
 export function RealmHeader({ realm, current }: { realm: string; current: (typeof SECTIONS)[number]["label"] }) {
+  const own = useSession().realm === realm;
   return (
     <div className="space-y-3">
       <div>
@@ -26,7 +30,7 @@ export function RealmHeader({ realm, current }: { realm: string; current: (typeo
         </h1>
       </div>
       <nav aria-label="Realm sections" className="flex gap-4 border-b border-slate-200 dark:border-slate-800">
-        {SECTIONS.map((section) => (
+        {SECTIONS.filter((section) => own || !section.own).map((section) => (
           <Link
             key={section.label}
             href={`/realms/${realm}${section.href}`}
@@ -37,6 +41,31 @@ export function RealmHeader({ realm, current }: { realm: string; current: (typeo
           </Link>
         ))}
       </nav>
+    </div>
+  );
+}
+
+/** Opens the invites or organizations of a realm that is not the operator's: no list names those. */
+export function OtherRealm() {
+  const [realm, setRealm] = useState("");
+  const id = realm.trim();
+  const known = /^[a-z][a-z0-9_-]{0,62}$/.test(id);
+  return (
+    <div className="flex flex-wrap items-end gap-3">
+      <label>
+        <span className="muted block text-xs">Ecosystem realm ID</span>
+        <input className="input" value={realm} onChange={(event) => setRealm(event.target.value)} spellCheck={false} autoComplete="off" />
+      </label>
+      {known && (
+        <>
+          <Link className="link" href={`/realms/${id}/invites`}>
+            Invites
+          </Link>
+          <Link className="link" href={`/realms/${id}/organizations`}>
+            Organizations
+          </Link>
+        </>
+      )}
     </div>
   );
 }

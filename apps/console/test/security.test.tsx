@@ -150,7 +150,7 @@ it("lists passkeys with sync badges and removes one only after confirmation, sur
   remove.mockImplementation(() => Response.json({ credential_id: CRED_B, deleted: true }));
   click("Remove passkey", within(dialog));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  expect(reads()).toBe(2); // list reloaded
+  await waitFor(() => expect(reads()).toBe(2)); // list reloaded
 });
 
 it("disables and explains removal of the last passkey", async () => {
@@ -191,6 +191,7 @@ it("adds a passkey: start → navigator.credentials.create → finish → refres
   create.mockResolvedValueOnce(new FakeCredential());
   type(/Label/, "  YubiKey ");
   click("Add passkey");
+  await waitFor(() => expect(mutations()).toHaveLength(2)); // the notice of the first add may still be up
   expect(await screen.findByText("Passkey added.")).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
 
@@ -204,7 +205,7 @@ it("adds a passkey: start → navigator.credentials.create → finish → refres
   const options = create.mock.calls[2]![0].publicKey!;
   expect(toBase64Url((options.challenge as Uint8Array<ArrayBuffer>).buffer)).toBe(START.options.publicKey.challenge);
   expect(options.excludeCredentials![0]!.id).toBeInstanceOf(Uint8Array);
-  expect(screen.getByLabelText<HTMLInputElement>(/Label/).value).toBe("");
+  await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>(/Label/).value).toBe(""));
   await waitFor(() => expect(reads()).toBe(1)); // the list is read again after the add
 });
 
@@ -218,11 +219,12 @@ it("treats step_up_required as a re-authentication prompt only on a 403, in the 
   open();
   fireEvent.click(await screen.findByRole("button", { name: "Regenerate recovery codes" }));
   const dialog = screen.getByRole("dialog");
-  for (const status of [400, 503, 403]) {
+  for (const [status, message] of [[400, /\(400\)/], [503, /\(503\)/], [403, /recent passkey verification/]] as const) {
     regenerate.mockImplementation(fail(status, "step_up_required"));
+    await waitFor(() => expect(within(dialog).getByRole<HTMLButtonElement>("button", { name: "Regenerate" }).disabled).toBe(false));
     click("Regenerate", within(dialog));
-    await waitFor(() => expect(regenerate).toHaveBeenCalledTimes([400, 503, 403].indexOf(status) + 1));
-    const alert = await within(dialog).findByRole("alert");
+    // By its own wording: the alert of the attempt before may still be there.
+    const alert = (await within(dialog).findByText(message)).closest<HTMLElement>("[role=alert]")!;
     const link = within(alert).queryByRole("link", { name: "Sign in again" });
     expect([status, link?.getAttribute("href") ?? null, /sign in again/i.test(alert.textContent!)]).toEqual(status === 403 ? [403, "/login", true] : [status, null, false]);
   }
@@ -301,7 +303,7 @@ it("enrolls TOTP with an inline SVG QR and a copyable key, then drops the secret
   expect(screen.queryByRole("img", { name: /QR code/ })).toBeNull();
   expect(view.container.querySelector("svg")).toBeNull();
   expect(document.body.innerHTML).not.toMatch(/JBSW|otpauth/);
-  expect(reads()).toBe(2);
+  await waitFor(() => expect(reads()).toBe(2)); // the reload follows the notice
   expect([localStorage.length, sessionStorage.length]).toEqual([0, 0]);
 });
 

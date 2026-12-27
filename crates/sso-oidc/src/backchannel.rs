@@ -15,7 +15,7 @@
 //! supplies; the built-in [`PlainHttpTransport`] speaks `http` only, for loopback tests.
 
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -277,7 +277,7 @@ impl LogoutDispatcher for BackchannelLogoutDispatcher {
 }
 
 /// `(https, host, port, path and query)` of a URL of the one accepted shape.
-fn parse_logout_uri(uri: &str) -> Result<(bool, &str, u16, String), LogoutUriRefusal> {
+pub(crate) fn parse_logout_uri(uri: &str) -> Result<(bool, &str, u16, String), LogoutUriRefusal> {
     use LogoutUriRefusal::Malformed;
     let printable = |b: u8| (0x21..=0x7e).contains(&b) && b != b'\\' && b != b'#';
     if uri.len() > MAX_URI_LEN || !uri.bytes().all(printable) {
@@ -293,10 +293,16 @@ fn parse_logout_uri(uri: &str) -> Result<(bool, &str, u16, String), LogoutUriRef
         return Err(LogoutUriRefusal::Credentials);
     }
     let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if !port.contains(']') => (host, port.parse().map_err(|_| Malformed)?),
+        Some((host, port)) if !port.contains(']') => {
+            // `parse` alone would take a sign.
+            let digits = port.bytes().all(|b| b.is_ascii_digit());
+            let port = port.parse().ok().filter(|_| digits);
+            (host, port.ok_or(Malformed)?)
+        }
         _ => (authority, if https { 443 } else { 80 }),
     };
-    let bracketed = host.starts_with('[') && host.ends_with(']');
+    let literal = (host.strip_prefix('[')).and_then(|host| host.strip_suffix(']'));
+    let bracketed = literal.is_some_and(|ip| ip.parse::<Ipv6Addr>().is_ok());
     let name = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'-';
     if host.is_empty() || port == 0 || !(bracketed || host.bytes().all(name)) {
         return Err(Malformed);

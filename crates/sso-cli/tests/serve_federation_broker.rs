@@ -557,6 +557,7 @@ fn provider(broker: &Broker) -> (OidcState, Router) {
     };
     let transport = HttpsLogoutTransport::new().unwrap();
     let parts = PortalOidcParts {
+        shared: None,
         portal: broker.portal_config(),
         oidc: oidc.clone(),
         pool: broker.app.clone(),

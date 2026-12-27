@@ -150,7 +150,7 @@ printf "ALTER ROLE rustsso_app LOGIN PASSWORD '%s';\nALTER ROLE rustsso_realm_ad
     "$app_password" "$admin_password" | psql_as postgres
 
 echo "verification"
-# Everything below is compared with what migrations 0001..0006 and the steps above leave
+# Everything below is compared with what migrations 0001..0007 and the steps above leave
 # behind, exactly: a privilege too many fails like one too few. A later migration that
 # adds a table or a grant has to be added here too, or this refuses it.
 failed=$(
@@ -181,13 +181,40 @@ WITH roles (role) AS (
                WHEN name IN ('legal_hold_vault', 'break_glass_consumed', '_sqlx_migrations') THEN FALSE
                WHEN name = 'admin_sessions'
                    THEN role = 'rustsso_realm_admin' AND privilege IN ('SELECT', 'INSERT', 'UPDATE')
-               WHEN name IN ('totp_enrollments', 'user_portal_sessions', 'realm_signup_invites')
+               WHEN name IN ('totp_enrollments', 'user_portal_sessions', 'realm_signup_invites',
+                             'realm_signing_keys', 'organizations', 'organization_memberships',
+                             'scim_groups', 'scim_group_members', 'auth_rate_limit_buckets')
                    THEN role = 'rustsso_app' AND privilege IN ('SELECT', 'INSERT', 'UPDATE')
+               WHEN name IN ('ephemeral_state_entries', 'organization_domains')
+                   THEN role = 'rustsso_app' AND privilege IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE')
                WHEN name IN ('realms', 'reconcile_snapshots', 'audit_events') THEN privilege = 'SELECT'
                WHEN name = 'pii_encryption_keys' THEN privilege IN ('SELECT', 'INSERT', 'UPDATE')
                ELSE privilege IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE')
            END AS wanted
     FROM roles, privileges, tables
+), enterprise (name, columns) AS (
+    -- Migration 0007, table by table with every column in order.
+    VALUES
+        ('ephemeral_state_entries',
+         'realm_id namespace state_key payload expires_at consumed_at created_at'),
+        ('realm_signing_keys',
+         'realm_id kid algorithm public_jwk encrypted_pkcs8 nonce key_version state created_at '
+         'rotated_at grace_until retired_at'),
+        ('organizations', 'realm_id id slug display_name status created_at updated_at'),
+        ('organization_domains',
+         'realm_id org_id domain verified_at default_idp_slug verification_token_hash'),
+        ('organization_memberships', 'realm_id org_id subject_id role created_at revoked_at'),
+        ('scim_groups', 'realm_id id external_id display_name active created_at updated_at'),
+        ('scim_group_members', 'realm_id group_id subject_id added_at removed_at'),
+        ('auth_rate_limit_buckets',
+         'realm_id bucket_key window_start count blocked_until updated_at')
+), policies (name, policy, rule) AS (
+    SELECT name, 'realm_isolation',
+           'PERMISSIVE ALL {public} (realm_id = app_realm_id()) (realm_id = app_realm_id())'
+    FROM enterprise
+    UNION ALL
+    VALUES ('ephemeral_state_entries', 'delete_expired_only',
+            'RESTRICTIVE DELETE {public} (expires_at <= now()) -')
 )
 SELECT format('%s must%s have %s on %s.%s', role, CASE WHEN wanted THEN '' ELSE ' not' END,
               privilege, schema, name)
@@ -210,10 +237,49 @@ FROM (SELECT g.*, a.attname,
         AND g.held IS NOT DISTINCT FROM g.wanted) AS columns
 WHERE column_held IS DISTINCT FROM column_wanted
 UNION ALL
+-- No migration gives anybody a privilege to pass on, and none of the comparisons above sees
+-- it: to the holder itself such a grant looks like any other. Whoever holds it, on a table,
+-- view or sequence as a whole or on one column.
+SELECT format('%s must not have %s on %s.%s WITH GRANT OPTION',
+              CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(g.grantee) END,
+              g.privilege, n.nspname, g.name)
+FROM (SELECT c.relnamespace, c.relowner, c.relname::text AS name, acl.grantee,
+             acl.privilege_type AS privilege
+      FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) AS acl
+      WHERE acl.is_grantable
+      UNION ALL
+      SELECT c.relnamespace, c.relowner, format('%s.%s', c.relname, a.attname), acl.grantee,
+             acl.privilege_type
+      FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND NOT a.attisdropped
+      CROSS JOIN LATERAL aclexplode(a.attacl) AS acl
+      WHERE acl.is_grantable) AS g
+JOIN pg_namespace n ON n.oid = g.relnamespace
+WHERE n.nspname IN ('public', 'rustsso_oidc') AND g.grantee <> g.relowner
+UNION ALL
 SELECT format('%s.%s must have row-level security both enabled and forced', schema, name)
 FROM tables
 WHERE schema = 'public' AND NOT protected
   AND name NOT IN ('realms', 'legal_hold_vault', 'break_glass_consumed', '_sqlx_migrations')
+UNION ALL
+SELECT format('public.%s must have exactly the columns: %s', name, columns)
+FROM enterprise
+WHERE columns IS DISTINCT FROM (
+    SELECT string_agg(a.attname, ' ' ORDER BY a.attnum)
+    FROM tables t JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped
+    WHERE t.schema = 'public' AND t.name = enterprise.name)
+UNION ALL
+-- Its policies too: permissive ones are OR-ed, so a single one too many opens the table.
+SELECT format('public.%s must%s have policy %s: %s', COALESCE(w.name, p.tablename),
+              CASE WHEN w.name IS NULL THEN ' not' ELSE '' END,
+              COALESCE(w.policy, p.policyname), COALESCE(w.rule, p.rule))
+FROM policies w
+FULL JOIN (SELECT tablename::text, policyname::text,
+                  concat_ws(' ', permissive, cmd, roles, COALESCE(qual, '-'),
+                            COALESCE(with_check, '-')) AS rule
+           FROM pg_policies
+           WHERE schemaname = 'public' AND tablename IN (SELECT name FROM enterprise)) AS p
+    ON p.tablename = w.name AND p.policyname = w.policy AND p.rule = w.rule
+WHERE w.name IS NULL OR p.tablename IS NULL
 UNION ALL
 SELECT format('%s.%s must be owned by rustsso_owner, not %s', schema, name, owner)
 FROM tables WHERE owner <> 'rustsso_owner'
@@ -246,7 +312,7 @@ SELECT 'rustsso_legal_hold must not be able to log in'
 FROM pg_roles WHERE rolname = 'rustsso_legal_hold' AND rolcanlogin
 UNION ALL
 SELECT format('migration %s must be recorded as applied', wanted)
-FROM generate_series(1, 6) AS wanted
+FROM generate_series(1, 7) AS wanted
 WHERE NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = wanted AND success);
 SQL
 )

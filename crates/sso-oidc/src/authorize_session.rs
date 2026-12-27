@@ -21,7 +21,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::json;
 use sso_crypto::hash::constant_time_eq;
-use sso_domain::AccessDecision;
+use sso_domain::{AccessDecision, Audience};
 use sso_storage::{AuditOutcome, RealmTx, begin_realm_tx};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -31,8 +31,9 @@ use crate::browser_login::{
     AuthorizeStep, BrowserSsoSession, ConsentPrompt, LoginPrompt, Prompt, RedirectUrl,
 };
 use crate::client::load_client;
-use crate::code::CodeGrant;
+use crate::code::{CodeGrant, issue};
 use crate::error::{ErrorCode, OAuthError};
+use crate::par_device::resolve_pushed;
 use crate::params::Params;
 use crate::state::OidcState;
 use crate::store::{Audit, audit, load_active_subject};
@@ -56,8 +57,9 @@ pub enum ConsentDecision {
     Deny,
 }
 
-/// The login bindings of one realm that were spent, by their random id, in this process:
-/// like its authorization codes, a login prompt and the run after it need one instance.
+/// The login bindings of one realm that were spent, by their random id, in this process.
+/// Instances that share their authorization codes also claim each in
+/// [`OidcConfig::dpop_replay_store`](crate::OidcConfig::dpop_replay_store).
 #[derive(Debug, Default)]
 pub(crate) struct SpentLoginBindings(Mutex<HashMap<String, i128>>);
 
@@ -101,6 +103,8 @@ impl BoundRequest<'_> {
             &opt(request.state.as_deref()),
             &opt(self.prompt),
             &opt(self.max_age),
+            &opt(request.resource.as_ref().map(Audience::as_str)),
+            &opt(request.dpop_jkt.as_deref()),
         ];
         let mut mac = hmac::Context::with_key(self.key);
         mac.update(domain);
@@ -199,13 +203,16 @@ impl OidcState {
         now: OffsetDateTime,
     ) -> Result<AuthorizeStep, Rejection> {
         let store = self.realm(realm)?;
-        let params = Params::from_pairs(pairs)?;
+        let params = Params::from_pairs(pairs)?.known_to(self.inner().extensions);
+        // Only read for now: a login or consent page may bring the same request back.
+        let asked = params.clone();
+        let params = resolve_pushed(self, realm, params, false, now).await?;
         let client_id = params.require("client_id")?;
         let mut tx = begin_realm_tx(self.pool(), realm).await?;
         let client = load_client(&mut tx, client_id)
             .await?
             .ok_or(OAuthError::invalid_request("unknown client"))?;
-        let request = validate(&client, &params)?;
+        let request = validate(&client, &params, self.inner().allow_loopback_resources)?;
         let client_id = client.client_id.as_str();
         let bound = BoundRequest {
             key: &store.mac_key,
@@ -219,7 +226,7 @@ impl OidcState {
         // done if the session authenticated after the recent login prompt of this very
         // request; and a consent page (binding checked below) is only shown once both are met.
         let nanos = OffsetDateTime::unix_timestamp_nanos;
-        let fresh = (session.as_ref().zip(login_binding)).is_some_and(|(session, binding)| {
+        let mut fresh = (session.as_ref().zip(login_binding)).is_some_and(|(session, binding)| {
             let (id, sealed) = binding.split_once('.').unwrap_or_default();
             let (asked, cutoff) = (
                 bound.stamp(LOGIN_DOMAIN, id, sealed),
@@ -229,6 +236,13 @@ impl OidcState {
             let unspent = |at| store.login_bindings.spend(id, at, cutoff);
             asked.is_some_and(|at| at <= nanos(session.auth_time) && cutoff < at && unspent(at))
         });
+        if let (true, Some(_), Some(binding)) = (fresh, &self.inner().shared_codes, login_binding) {
+            // Another instance may have seen it: the store they claim proofs in decides.
+            let (id, _) = binding.split_once('.').unwrap_or_default();
+            let claims = &self.inner().dpop_replays;
+            let claim = claims.claim_jti_once(realm, "login-binding", id, now + PROMPT_TTL);
+            fresh = claim.await.is_ok();
+        }
         let mut checked = request.clone();
         if decision.is_some() || fresh {
             (checked.force_login, checked.max_age) = (false, None);
@@ -241,6 +255,7 @@ impl OidcState {
         let prompt =
             Prompt::parse(params.get("prompt")).ok_or_else(|| deny(ErrorCode::InvalidRequest))?;
         if decision == Some(ConsentDecision::Deny) {
+            resolve_pushed(self, realm, asked, true, now).await?;
             return Err(deny(ErrorCode::AccessDenied));
         }
 
@@ -274,7 +289,7 @@ impl OidcState {
                 return Ok(AuthorizeStep::RequireLogin(LoginPrompt {
                     reauthenticate: session.is_some() && subject.is_some(),
                     acr_values: request.acr_values.clone(),
-                    federated_refused: session.is_some_and(|session| !client.accepts(&session.amr)),
+                    method_refused: session.is_some_and(|session| !client.accepts(&session.amr)),
                     binding: format!("{id}.{}", bound.seal(LOGIN_DOMAIN, &id, nanos(now))),
                 }));
             }
@@ -330,9 +345,12 @@ impl OidcState {
                 redirect_uri: request.redirect_uri.clone(),
                 binding: bound.seal(CONSENT_DOMAIN, &who, stamp),
                 scopes,
+                resource: request.resource.as_ref().map(|uri| uri.as_str().to_owned()),
                 expires_at,
             }));
         }
+
+        resolve_pushed(self, realm, asked, true, now).await?;
 
         // Too many codes for this subject, or a full store, is answered directly (429 / 503).
         let family_id = Uuid::now_v7();
@@ -352,8 +370,10 @@ impl OidcState {
             amr: session.amr.clone(),
             sid: Some(session.session_id.clone()),
             locale: request.locale.clone().unwrap_or(subject.locale),
+            resource: request.resource.clone(),
+            dpop_jkt: request.dpop_jkt.clone(),
         };
-        store.codes.issue(&code, grant, now)?;
+        issue(self, realm, &code, grant, now).await?;
         let event = record("oauth.authorize", AuditOutcome::Allow, "code_issued");
         audit(&mut tx, event).await?;
         tx.commit().await?;

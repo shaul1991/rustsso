@@ -65,14 +65,14 @@ type Answer = Result<Json<Value>, AdminError>;
 /// `?limit=&cursor=`, and nothing else.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Page {
+pub(super) struct Page {
     limit: Option<u32>,
     cursor: Option<String>,
 }
 
 impl Page {
     /// The limit and the cursor asked for, within their bounds.
-    fn bounds(
+    pub(super) fn bounds(
         asked: Result<Query<Self>, QueryRejection>,
     ) -> Result<(u32, Option<String>), AdminError> {
         let Ok(Query(Self { limit, cursor })) = asked else {
@@ -90,7 +90,7 @@ impl Page {
     }
 
     /// [`Self::bounds`] for a list whose cursor is a UUID.
-    fn by_uuid(
+    pub(super) fn by_uuid(
         asked: Result<Query<Self>, QueryRejection>,
     ) -> Result<(u32, Option<Uuid>), AdminError> {
         let (limit, cursor) = Self::bounds(asked)?;
@@ -117,7 +117,7 @@ struct NoQuery {}
 /// # Errors
 ///
 /// [`AdminError::Unavailable`] for a row that is larger than a page by itself.
-fn page<T: Serialize>(
+pub(super) fn page<T: Serialize>(
     rows: Vec<T>,
     limit: u32,
     key: impl Fn(&T) -> String,
@@ -146,7 +146,14 @@ fn page<T: Serialize>(
 ///
 /// [`AdminError::InvalidRequest`], then [`AdminError::Forbidden`].
 pub(super) fn in_realm(principal: &AdminPrincipal, realm: &str) -> Result<RealmId, AdminError> {
-    // The check constraint of `realms.realm_id`, which is stricter than a [`RealmId`].
+    let slug = realm_slug(realm)?;
+    principal.require_realm(realm)?;
+    Ok(slug)
+}
+
+/// `realm` if the check constraint of `realms.realm_id` takes it, which is stricter than a
+/// [`RealmId`].
+pub(super) fn realm_slug(realm: &str) -> Result<RealmId, AdminError> {
     let rest = realm.strip_prefix(|first: char| first.is_ascii_lowercase());
     let is_slug = realm.len() <= 63
         && rest.is_some_and(|rest| {
@@ -155,13 +162,11 @@ pub(super) fn in_realm(principal: &AdminPrincipal, realm: &str) -> Result<RealmI
             rest.bytes().all(allowed)
         });
     let slug = RealmId::new(realm).ok().filter(|_| is_slug);
-    let slug = slug.ok_or(AdminError::InvalidRequest)?;
-    principal.require_realm(realm)?;
-    Ok(slug)
+    slug.ok_or(AdminError::InvalidRequest)
 }
 
 /// A read-only transaction of `realm` as `rustsso_app`, bounded by [`READ_TIMEOUT`].
-async fn read_tx(state: &AdminState, realm: &str) -> Result<RealmTx, AdminError> {
+pub(super) async fn read_tx(state: &AdminState, realm: &str) -> Result<RealmTx, AdminError> {
     let mut tx = begin_realm_tx(&state.inner.app_pool, realm).await?;
     sqlx::query("SET TRANSACTION READ ONLY")
         .execute(&mut *tx)

@@ -16,6 +16,7 @@ use sso_policy::model::{MfaPolicy, RealmConfig, RealmKind};
 use sso_webauthn::{ReEnrollmentKey, RecoveryService};
 
 use super::admin::{AdminState, ENV_ADMIN_LISTEN_ADDR};
+use super::db_keys::DbKeys;
 use super::federation_broker::{
     self, FederationBrokerConfig, FederationBrokerRuntime, HttpsBrokerHttp,
 };
@@ -27,6 +28,7 @@ use super::portal_oidc::{
     ENV_PORTAL_ENABLED, HttpsLogoutTransport, PortalOidcConfig, PortalOidcParts, PortalOidcRuntime,
     PostLogoutRedirectUris,
 };
+use super::shared_state::SharedState;
 use super::{Pools, ServeError, ServeSettings, VerifiedConfig, read_hmac_key};
 use crate::db::DatabaseUrl;
 use crate::portal::{PortalConfig, RealmPortal, SignupMode, strict};
@@ -61,7 +63,7 @@ pub struct PortalSettings {
     email_hash_key: SecretBytes,
 }
 
-fn json_object<T: serde::de::DeserializeOwned>(
+pub(super) fn json_object<T: serde::de::DeserializeOwned>(
     name: &'static str,
     text: Option<String>,
     shape: &'static str,
@@ -248,16 +250,24 @@ pub(super) async fn build_ops(
     settings: &ServeSettings,
     pools: &Pools,
     keys: Option<(SigningKey, OidcState)>,
-) -> Result<(Option<AdminState>, Option<OpsAdminRuntime>), ServeError> {
+    shared_keys: Option<DbKeys>,
+) -> Result<
+    (
+        Option<AdminState>,
+        Option<OpsAdminRuntime>,
+        Option<RotatingKeys>,
+    ),
+    ServeError,
+> {
     let Some(ops) = ops else {
-        return Ok((admin, None));
+        return Ok((admin, None, None));
     };
     // Every route of theirs, and every event the webhook is told of, is the admin API's.
     let admin = admin.ok_or(ServeError::MissingSetting(ENV_ADMIN_LISTEN_ADDR))?;
     let webhook: Option<AuditWebhook> = ops.config.spawn_webhook()?;
     let admin = admin.with_webhook(webhook.clone());
     if !(ops.config.apply_enabled || ops.config.jwks_rotation_enabled) {
-        return Ok((Some(admin), None));
+        return Ok((Some(admin), None, None));
     }
     let apply = match ops.apply_url.filter(|_| ops.config.apply_enabled) {
         Some(url) => {
@@ -267,15 +277,16 @@ pub(super) async fn build_ops(
         None => None,
     };
     let keys = keys.map(|(key, provider)| RotatingKeys::new(admin.realm(), key, provider));
+    let keys = keys.transpose()?.map(|keys| keys.with_shared(shared_keys));
     let parts = OpsParts {
         realm_admin: pools.realm_admin.clone(),
         apply,
         config_dir: settings.config_dir.clone(),
-        keys: keys.transpose()?,
+        keys: keys.clone(),
         webhook,
     };
     let runtime = OpsAdminRuntime::new(&ops.config, &admin, parts).await?;
-    Ok((Some(admin), Some(runtime)))
+    Ok((Some(admin), Some(runtime), keys))
 }
 
 /// What the portal and the broker are built on, besides their settings.
@@ -285,6 +296,7 @@ pub(super) struct PortalHost<'a> {
     pub pools: &'a Pools,
     pub oidc: &'a OidcState,
     pub re_enrollment: &'a ReEnrollmentKey,
+    pub shared: Option<&'a SharedState>,
 }
 
 type Portal = (PortalOidcRuntime, Option<FederationBrokerRuntime>);
@@ -363,6 +375,7 @@ impl PortalHost<'_> {
             pool: app,
             post_logout_redirect_uris,
             dispatcher: BackchannelLogoutDispatcher::new(Arc::new(HttpsLogoutTransport::new()?)),
+            shared: self.shared.cloned(),
         };
         let runtime = PortalOidcRuntime::new(&portal.config, parts)?;
         Ok(Some((runtime, broker)))
@@ -394,12 +407,16 @@ impl PortalHost<'_> {
                 reason,
             ));
         }
-        FederationBrokerRuntime::new(
+        let broker = FederationBrokerRuntime::new(
             external,
             self.pools.app.clone(),
             &portal.email_hash_key,
             saml_verifier,
             HttpsBrokerHttp::new()?,
-        )
+        )?;
+        Ok(match self.shared {
+            Some(shared) => broker.with_shared_state(shared),
+            None => broker,
+        })
     }
 }

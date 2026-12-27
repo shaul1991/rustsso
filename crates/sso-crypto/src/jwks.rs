@@ -117,6 +117,29 @@ impl JwksKeyRing {
         Ok(())
     }
 
+    /// Adds `key` as `Retiring` until `retire_after`: a key that signed before this ring
+    /// existed (another process, or this one before a restart) and whose tokens still count.
+    ///
+    /// # Errors
+    /// [`CryptoError::DuplicateKid`] if the ring has ever held this `kid`.
+    pub fn admit_retiring(
+        &mut self,
+        key: VerifyingKey,
+        retire_after: OffsetDateTime,
+    ) -> Result<(), CryptoError> {
+        if self.entry(key.kid()).is_some() {
+            return Err(CryptoError::DuplicateKid);
+        }
+        self.entries.push(Entry {
+            key,
+            private: None,
+            state: KeyState::Retiring,
+            activated_at: None,
+            retire_after: Some(retire_after),
+        });
+        Ok(())
+    }
+
     /// Makes the `Staged` key `kid` the signing key.
     ///
     /// The previously `Active` key, if any, becomes `Retiring` in the same step: its private

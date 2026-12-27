@@ -1,7 +1,7 @@
 # rustsso console (`apps/console`)
 
 rustsso 운영자용 웹 콘솔이다. Next.js 16 App Router standalone 빌드이며, 브라우저는 같은 출처의
-BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 22개 경로만 `RUSTSSO_ADMIN_INTERNAL_URL` +
+BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 27개 경로만 `RUSTSSO_ADMIN_INTERNAL_URL` +
 `/admin/v1/<경로>`로 전달한다.
 
 ## 보안 불변식 (`src/lib/bff.ts`)
@@ -27,6 +27,13 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 22개 경로만 `RU
 - 문서 응답은 `src/proxy.ts`의 요청별 nonce CSP, 그 외 응답은 `next.config.ts`의 정적 보안 헤더를 받는다.
 - 정책 적용과 break-glass는 콘솔에 없다. 오프라인 CLI 전용이다.
 - `..`와 `%2e%2e`는 Next.js 서버가 라우팅 전에 정규화하므로, 정규화된 경로가 허용 목록 검사를 받는다.
+
+## 초대 코드와 조직 (`/realms/{realm}/invites`, `/realms/{realm}/organizations`)
+
+BFF 허용 경로는 `GET`·`POST /realms/{realm}/invites`, `DELETE /realms/{realm}/invites/{uuid}`,
+`GET`·`POST /realms/{realm}/organizations`다. 목록만 `limit`·`cursor`를 받고, 변경 요청의 `Origin`·CSRF 규칙은 위와 같다.
+초대 코드는 생성 응답에서 한 번만 표시한다. React state에만 있고 창을 닫으면 비우며, 웹 저장소와 URL에 쓰지 않는다.
+이 화면은 짝이 되는 admin API가 연결된 서버에서만 동작한다. 없는 서버에서는 `404` 오류를 표시한다.
 
 ## 본인 보안 설정 (`/security`)
 

@@ -598,3 +598,12 @@ pub fn build_portal_router(state: PortalState) -> Router {
         .layer(from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }
+
+/// `routes` of another module behind everything a signed-in route of the portal is behind:
+/// the origin, a live session that owes no second factor, its CSRF token and `no-store`.
+pub(crate) fn behind_the_session(state: PortalState, routes: Router) -> Router {
+    routes
+        .route_layer(from_fn_with_state(state.clone(), session::authorize))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(from_fn_with_state(state, guard))
+}

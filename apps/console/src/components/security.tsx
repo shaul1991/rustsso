@@ -91,7 +91,7 @@ function FailureNotice({ failure }: { failure: Failure | null }) {
   );
 }
 
-function CopyButton({ text, label }: { text: string; label: string }) {
+export function CopyButton({ text, label }: { text: string; label: string }) {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
   const copy = () =>
     Promise.resolve()

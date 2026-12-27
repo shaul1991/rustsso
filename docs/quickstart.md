@@ -168,7 +168,7 @@ curl -s http://localhost:3000/api/admin/session                               # 
 curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/admin/v1/status   # 404: 공개 리스너에는 admin 라우트가 없다
 ```
 
-브라우저에서 `http://localhost:3000/login`을 열면 Passkey 로그인 화면이 나온다. **실제 로그인까지는 이 Quickstart로 되지 않는다.** 로그인하려면 `admin` realm에 활성 운영자 subject, `admin` 네임스페이스 권한을 가진 테넌트 멤버십, 그 subject가 `localhost` RP ID로 등록한 Passkey가 있어야 하는데, 이 커밋에는 첫 운영자를 만드는 부트스트랩 명령이 없다. 운영자와 Passkey를 준비한 환경에서 콘솔이 하는 일은 [`apps/console/README.md`](../apps/console/README.md)와 [`architecture.md`](architecture.md)에 있다.
+브라우저에서 `http://localhost:3000/login`을 열면 Passkey 로그인 화면이 나온다. **실제 로그인까지는 이 Quickstart로 되지 않는다.** 로그인하려면 `admin` realm에 `localhost` RP ID로 Passkey를 등록한 운영자가 있어야 한다. `rustsso bootstrap-admin`이 운영자와 1회용 토큰을 만들고 `/admin/v1/bootstrap/{start,finish}`가 그 토큰으로 Passkey를 등록하지만([`deploy/README.md`](../deploy/README.md#첫-운영자) 참고), 콘솔에는 등록 화면이 없고 BFF도 이 경로를 전달하지 않는다. 등록 요청을 보낼 페이지는 직접 만들어야 한다. 운영자와 Passkey를 준비한 환경에서 콘솔이 하는 일은 [`apps/console/README.md`](../apps/console/README.md)와 [`architecture.md`](architecture.md)에 있다.
 
 ## 정리
 

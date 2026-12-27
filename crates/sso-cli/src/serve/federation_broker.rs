@@ -15,8 +15,9 @@
 //!   TOTP. It carries no passkey verification, so it does not pass a step-up by itself.
 //!
 //! The subject, its identity, the session and the audit event are one transaction of
-//! `rustsso_app` under row-level security. Pending sign-ins live in this process: with
-//! several, an answer that reaches another one is refused. The callback origin must be the
+//! `rustsso_app` under row-level security. Pending sign-ins live in this process unless
+//! [`FederationBrokerRuntime::with_shared_state`] is used: with several instances and without
+//! it, an answer that reaches another one is refused. The callback origin must be the
 //! one the portal pages are served from, because the session cookie belongs to it: `serve`
 //! mounts [`build_federation_broker_router`] together with the portal, and never without it.
 
@@ -46,7 +47,8 @@ use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hyper_util::rt::TokioIo;
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use sso_crypto::SecretBytes;
@@ -57,10 +59,12 @@ use sso_federation::{
     BrokeredIdentity, ClaimMappingRule, Error, ExternalOidcProvider, InMemorySingleUseStore,
     KeyPin, MAX_CLOCK_SKEW_SECS, MAX_UPSTREAM_BODY_BYTES, OidcProviderKind, OutboundPolicy,
     PendingBrokerAuth, PendingSamlRequest, SamlProviderConfig, SingleUseStore, UpstreamAlg,
-    XmlSignatureVerifier, begin_saml_request, check_outbound_url, complete_broker_auth,
-    is_forbidden_ip, start_broker_auth, validate_saml_assertion,
+    XmlDsigVerifier, XmlSignatureVerifier, begin_saml_request, check_outbound_url,
+    complete_broker_auth, is_forbidden_ip, start_broker_auth, validate_saml_assertion,
 };
-use sso_storage::{AuditOutcome, NewAuditEvent, append_audit_event, begin_realm_tx};
+use sso_storage::{
+    AuditOutcome, EphemeralNamespace, NewAuditEvent, append_audit_event, begin_realm_tx,
+};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -77,6 +81,7 @@ use zeroize::Zeroizing;
 
 use super::ServeError;
 use super::keyfile;
+use super::shared_state::SharedState;
 use crate::portal::{
     COOKIE_NAME, ExternalIdp, IdpProtocol, MFA_PENDING_TTL, PortalError, SESSION_TTL,
 };
@@ -165,7 +170,16 @@ struct SamlEntry {
     sp_entity_id: String,
     /// The provider's single sign-on service, HTTP-Redirect binding.
     sso_url: String,
+    /// The provider's signing certificates, one PEM `CERTIFICATE` block each.
+    #[serde(default)]
+    certificates: Vec<String>,
+    /// Its signing keys, one PEM `PUBLIC KEY` block each, where there is no certificate.
+    #[serde(default)]
+    public_keys: Vec<String>,
     /// RFC 7638 thumbprints of the provider's signing keys, 64 lower-case hex digits each.
+    /// They follow from the certificates and keys. Given next to those, they must be exactly
+    /// theirs; alone, they need a verifier of the embedding program.
+    #[serde(default)]
     key_pins: Vec<String>,
     #[serde(default)]
     clock_skew_secs: u32,
@@ -206,6 +220,29 @@ impl OidcEntry {
 }
 
 impl SamlEntry {
+    /// Gives `verifier` the certificates and keys of the entry, and the entry their pins. The
+    /// verifier may hold the keys of every provider: a response passes only if the key it is
+    /// signed with is pinned by the provider it is presented for.
+    fn trust(&mut self, verifier: &mut XmlDsigVerifier) -> Result<(), Error> {
+        let mut pins = BTreeSet::new();
+        for certificate in &self.certificates {
+            pins.insert(verifier.add_certificate(certificate.as_bytes())?.to_hex());
+        }
+        for key in &self.public_keys {
+            pins.insert(verifier.add_public_key(key.as_bytes())?.to_hex());
+        }
+        if pins.is_empty() {
+            return Ok(());
+        }
+        let named: BTreeSet<String> = self.key_pins.iter().cloned().collect();
+        if !named.is_empty() && named != pins {
+            let reason = "key_pins are not those of the certificates and public_keys";
+            return Err(Error::InvalidConfig(reason));
+        }
+        self.key_pins = pins.into_iter().collect();
+        Ok(())
+    }
+
     fn provider(&self, of: &ExternalProvider, origin: &str) -> Result<SamlProviderConfig, Error> {
         let (realm, slug) = (&of.realm, &of.slug);
         let pins = self.key_pins.iter().map(|pin| KeyPin::from_hex(pin));
@@ -244,7 +281,8 @@ impl SamlEntry {
 /// [{"realm": "eco", "slug": "google", "display_name": "Google", "jit": {"home_region": "EU", "declared_country": "DE"},
 ///   "oidc": {"issuer": "https://accounts.google.com", "client_id": "", "client_secret": ""}},
 ///  {"realm": "eco", "slug": "partner", "saml": {
-///   "tenant_id": "0193b6f0-7c1e-7a52-9d3b-2f4c8e6a1b05", "key_pins": ["<64 hex digits>"],
+///   "tenant_id": "0193b6f0-7c1e-7a52-9d3b-2f4c8e6a1b05",
+///   "certificates": ["-----BEGIN CERTIFICATE-----\\n...\\n-----END CERTIFICATE-----"],
 ///   "idp_entity_id": "https://idp.example.com/saml", "sso_url": "https://idp.example.com/sso",
 ///   "sp_entity_id": "https://account.example.com/saml"}}]
 /// ```
@@ -263,11 +301,7 @@ pub fn load_providers(
     policy: OutboundPolicy,
 ) -> Result<BTreeMap<(String, String), ExternalProvider>, ServeError> {
     let unusable = |reason| ServeError::InvalidSetting(ENV_CONFIG_PATH, reason);
-    let path = path.to_str().and_then(|path| path.strip_prefix('/'));
-    let path = path.filter(|path| !path.split('/').any(|part| part == ".."));
-    let path = path.ok_or(unusable("it must be an absolute path without `..`"))?;
-    // From the root on, each component is opened relative to the one before, following none.
-    let raw = keyfile::read_plain(FsPath::new("/"), path).map_err(unusable)?;
+    let raw = keyfile::read_config(path).map_err(unusable)?;
     let entries: Vec<ExternalProvider> = serde_json::from_slice(&raw)
         .map_err(|_| unusable("it is not a JSON list of the documented shape"))?;
     let mut providers = BTreeMap::new();
@@ -542,12 +576,57 @@ impl BrokerHttp for HttpsBrokerHttp {
     }
 }
 
+/// Where the sign-ins that are under way at a provider are remembered.
+enum Pending<V> {
+    /// In this process: the instance that sent the browser away has to see it come back.
+    Here(InMemorySingleUseStore<V>),
+    /// In the database, for every instance: `(store, realm, prefix of the keys)`.
+    Shared(SharedState, String, String),
+}
+
+impl<V> Pending<V> {
+    fn here() -> Self {
+        Self::Here(InMemorySingleUseStore::new(MAX_PENDING))
+    }
+
+    fn shared(store: &SharedState, entry: &ExternalProvider) -> Self {
+        let protocol = if entry.saml.is_some() { "saml" } else { "oidc" };
+        let prefix = format!("{protocol}:{}", entry.slug);
+        Self::Shared(store.clone(), entry.realm.clone(), prefix)
+    }
+}
+
+impl<V: Serialize + DeserializeOwned + Send> SingleUseStore<V> for Pending<V> {
+    async fn put(&self, key: [u8; 32], value: V, expires_at: OffsetDateTime) -> Result<(), Error> {
+        let (store, realm, prefix) = match self {
+            Self::Here(store) => return store.put(key, value, expires_at).await,
+            Self::Shared(store, realm, prefix) => (store, realm, prefix),
+        };
+        let name = (EphemeralNamespace::IdpTx, prefix.as_str(), key);
+        let stored = store.put(realm, name, &json!(value), expires_at).await;
+        let stored = stored.map_err(|_| Error::ReplayStoreSaturated)?;
+        stored.then_some(()).ok_or(Error::ReplayStoreSaturated)
+    }
+
+    async fn take(&self, key: [u8; 32], now: OffsetDateTime) -> Option<V> {
+        let (store, realm, prefix) = match self {
+            Self::Here(store) => return store.take(key, now).await,
+            Self::Shared(store, realm, prefix) => (store, realm, prefix),
+        };
+        let name = (EphemeralNamespace::IdpTx, prefix.as_str(), key);
+        // A database that does not answer is told apart in the log, and refused like a
+        // sign-in nobody started.
+        let taken = store.take(realm, name).await.ok()??;
+        serde_json::from_value(taken).ok()
+    }
+}
+
 /// A provider with its own stores of pending sign-ins, so that a flood at one does not lock
 /// out the users of another. Which store is used follows from `entry`.
 struct Provider {
     entry: ExternalProvider,
-    pending_oidc: InMemorySingleUseStore<PendingBrokerAuth>,
-    pending_saml: InMemorySingleUseStore<PendingSamlRequest>,
+    pending_oidc: Pending<PendingBrokerAuth>,
+    pending_saml: Pending<PendingSamlRequest>,
     /// With the endpoints it published, read once.
     discovered: OnceCell<ExternalOidcProvider>,
 }
@@ -611,14 +690,15 @@ impl FederationBrokerRuntime {
     /// The broker `config` describes, on `pool`, which must be connected as `rustsso_app`.
     ///
     /// `email_hash_key` is the key of `identities.email_hash`, the one the portal is given;
-    /// `http` is [`HttpsBrokerHttp::new`]. `saml_verifier` checks XML signatures; this
-    /// workspace has no implementation of it, so a deployment with a SAML provider brings one.
+    /// `http` is [`HttpsBrokerHttp::new`]. XML signatures are checked by `saml_verifier` or,
+    /// without one, by an [`XmlDsigVerifier`] that trusts the certificates and public keys of
+    /// the SAML providers in `config`.
     ///
     /// # Errors
     ///
     /// [`ServeError`] unless the configuration is disabled or complete: an origin, a key that
     /// is not a placeholder, at least one provider, an e-mail hash key of 32 bytes or more,
-    /// and a verifier if any provider is SAML.
+    /// and, without a verifier, a certificate or public key for every SAML provider.
     pub fn new(
         config: FederationBrokerConfig,
         pool: PgPool,
@@ -628,6 +708,7 @@ impl FederationBrokerRuntime {
     ) -> Result<Self, ServeError> {
         let unusable = |reason| ServeError::InvalidSetting(ENV_CONFIG_PATH, reason);
         let mut providers = BTreeMap::new();
+        let (mut built_in, mut keyed) = (XmlDsigVerifier::default(), false);
         let (mut origin, mut state_key) = (String::new(), [0_u8; 32]);
         if config.enabled {
             let (checked_origin, key) = config.checked()?;
@@ -638,11 +719,21 @@ impl FederationBrokerRuntime {
             if email_hash_key.expose().len() < super::MIN_KEY_BYTES {
                 return Err(ServeError::Component("the e-mail hash key"));
             }
-            for (key, entry) in config.providers {
+            for (key, mut entry) in config.providers {
+                let trusted = entry.saml.as_mut().map(|saml| {
+                    keyed |= !(saml.certificates.is_empty() && saml.public_keys.is_empty());
+                    saml.trust(&mut built_in)
+                });
+                let trusted = trusted.unwrap_or(Ok(()));
+                trusted.map_err(|err| unusable(reason(&err)))?;
+                let unverifiable = |saml: &SamlEntry| {
+                    let keyless = saml.certificates.is_empty() && saml.public_keys.is_empty();
+                    keyless && saml_verifier.is_none()
+                };
                 let checked = match (&entry.oidc, &entry.saml) {
-                    (_, Some(_)) if saml_verifier.is_none() => {
-                        Err(Error::InvalidConfig("SAML needs a signature verifier"))
-                    }
+                    (_, Some(saml)) if unverifiable(saml) => Err(Error::InvalidConfig(
+                        "SAML needs a signature verifier: give the provider's certificates",
+                    )),
                     (_, Some(saml)) => saml.provider(&entry, &origin).map(drop),
                     // Loaded for another policy than that of `http`, it may not pass this one.
                     (oidc, None) => oidc.iter().try_for_each(|oidc| {
@@ -653,8 +744,8 @@ impl FederationBrokerRuntime {
                 checked.map_err(|err| unusable(reason(&err)))?;
                 let provider = Provider {
                     entry,
-                    pending_oidc: InMemorySingleUseStore::new(MAX_PENDING),
-                    pending_saml: InMemorySingleUseStore::new(MAX_PENDING),
+                    pending_oidc: Pending::here(),
+                    pending_saml: Pending::here(),
                     discovered: OnceCell::new(),
                 };
                 providers.insert(key, provider);
@@ -670,10 +761,25 @@ impl FederationBrokerRuntime {
             providers,
             http,
             pool,
-            saml_verifier,
+            saml_verifier: saml_verifier
+                .or_else(|| keyed.then(|| Arc::new(built_in) as Arc<dyn XmlSignatureVerifier>)),
             replay: Arc::default(),
         });
         Ok(Self { inner })
+    }
+
+    /// With the sign-ins under way kept in `store`, which every instance shares. A SAML
+    /// response is accepted once by all of them: it answers one request, which `store` gives
+    /// out once. Call it before the runtime is cloned.
+    #[must_use]
+    pub fn with_shared_state(mut self, store: &SharedState) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            for provider in inner.providers.values_mut() {
+                provider.pending_oidc = Pending::shared(store, &provider.entry);
+                provider.pending_saml = Pending::shared(store, &provider.entry);
+            }
+        }
+        self
     }
 
     /// The providers of `realm` as the sign-in page offers them.

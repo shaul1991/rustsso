@@ -541,6 +541,11 @@ async fn checks_run_as_restricted_roles() {
     expected.push("totp_enrollments");
     // Added by migration 0006; covered by `portal_sessions_and_invites_are_isolated`.
     expected.extend(["user_portal_sessions", "realm_signup_invites"]);
+    // Added by migration 0007; covered by `realms_do_not_reach_each_other` (live_pg_v12_v13).
+    let enterprise = "ephemeral_state_entries realm_signing_keys organizations \
+        organization_domains organization_memberships scim_groups scim_group_members \
+        auth_rate_limit_buckets";
+    expected.extend(enterprise.split(' '));
     expected.sort_unstable();
     assert_eq!(
         protected
@@ -552,7 +557,10 @@ async fn checks_run_as_restricted_roles() {
     for (table, enabled, forced, policies) in protected {
         assert!(enabled && forced, "{table}");
         let expected = match table.as_str() {
-            "impersonation_sessions" | "audit_events" | "refresh_token_families" => 2,
+            "impersonation_sessions"
+            | "audit_events"
+            | "refresh_token_families"
+            | "ephemeral_state_entries" => 2,
             _ => 1,
         };
         assert_eq!(policies, expected, "{table}");

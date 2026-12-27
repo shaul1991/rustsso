@@ -14,12 +14,16 @@
 //! | `POST /admin/v1/session/logout` | revokes the session and clears the cookie |
 //! | `GET /admin/v1/status`, `/realms`, `/realms/{realm}/...` | read-only inventory ([`read`]) |
 //! | `POST /admin/v1/realms/{realm}/nhi/{uuid}/revoke`, `.../policy-requests/{id}/approve` | the two mutations ([`mutate`]) |
+//! | `/admin/v1/realms/{realm}/invites`, `.../organizations` | invitations and organizations of any realm served here ([`access`]) |
 //! | `/admin/v1/me/*` | the operator's own passkeys, recovery codes and TOTP ([`me`]) |
+//! | `POST /admin/v1/bootstrap/start`, `/finish` | the first operator's passkey, for whoever holds the bootstrap token ([`bootstrap`]) |
 //!
 //! Only an operator signs in: an active subject of the one `workforce_admin` realm of the
 //! configuration, holding a permission of the `admin` namespace in a live membership of an
 //! active tenant. Nothing a client says is taken for an authentication: `finish` accepts an
-//! assertion for a challenge this router issued, and nothing else.
+//! assertion for a challenge this router issued, and nothing else. The one exception to a
+//! session is the bootstrap of the first operator, which a single-use token opens and which
+//! signs nobody in.
 //!
 //! Every request to a route behind [`auth::authorize`] is judged again in the database
 //! before its body is read ([`AdminPrincipal`]). Every request that is not a `GET`, `HEAD`
@@ -27,7 +31,9 @@
 //! token. No body is larger than [`super::MAX_BODY_BYTES`], no request outlives
 //! [`observe::REQUEST_TIMEOUT`], and no response may be stored.
 
+mod access;
 mod auth;
+mod bootstrap;
 mod me;
 mod mutate;
 mod read;
@@ -59,6 +65,7 @@ use sso_webauthn::{
 use time::Duration;
 use time::format_description::well_known::Rfc3339;
 
+pub use self::access::{PERMISSION_INVITES_MANAGE, PERMISSION_ORGANIZATIONS_MANAGE};
 pub use self::auth::{AdminError, AdminPrincipal, PERMISSION_NAMESPACE};
 pub use self::mutate::{PERMISSION_NHI_REVOKE, STEP_UP_MAX_AGE};
 use super::ops_runtime::{AuditWebhook, one_event};
@@ -273,6 +280,8 @@ struct Inner {
     listen_addr: SocketAddr,
     origin: String,
     realm: String,
+    /// The realms the configuration declares, the operators' own among them.
+    realms: BTreeSet<String>,
     cookie_name: &'static str,
     secure_cookie: bool,
     csrf_key: hmac::Key,
@@ -371,6 +380,7 @@ impl AdminState {
                 listen_addr: admin.listen_addr,
                 origin: admin.origin,
                 realm: realm.realm_id.clone(),
+                realms: config.realms(),
                 cookie_name: if admin.loopback_dev {
                     DEV_COOKIE_NAME
                 } else {
@@ -479,6 +489,7 @@ pub fn build_admin_router(state: AdminState, resources: Router) -> Router {
         .with_state(state.clone())
         .merge(read::router(state.clone()))
         .merge(mutate::router(state.clone()))
+        .merge(access::router(state.clone()))
         .merge(me::router(state.clone()))
         .merge(resources)
         .route_layer(from_fn_with_state(state.clone(), auth::authorize));
@@ -486,6 +497,7 @@ pub fn build_admin_router(state: AdminState, resources: Router) -> Router {
         .route("/admin/v1/session/start", post(session::start))
         .route("/admin/v1/session/finish", post(session::finish))
         .with_state(state.clone())
+        .merge(bootstrap::router(state.clone()))
         .merge(signed_in)
         .fallback(observe::not_found)
         .layer(DefaultBodyLimit::max(super::MAX_BODY_BYTES))

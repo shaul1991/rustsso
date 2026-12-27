@@ -6,6 +6,8 @@ const INIT: &str = include_str!("../../../migrations/0001_init_schema.sql");
 const RLS: &str = include_str!("../../../migrations/0002_forced_rls_and_audit_worm.sql");
 const TOTP: &str = include_str!("../../../migrations/0005_totp_mfa.sql");
 const PORTAL: &str = include_str!("../../../migrations/0006_user_portal_sessions.sql");
+const ENTERPRISE: &str = include_str!("../../../migrations/0007_v12_v13_enterprise.sql");
+const APPLY: &str = include_str!("../../../deploy/apply-migrations.sh");
 
 const ALL_TABLES: [&str; 25] = [
     "realms",
@@ -88,7 +90,7 @@ fn statement<'a>(sql: &'a str, head: &str) -> &'a str {
 #[test]
 fn migrator_embeds_migrations_in_order() {
     let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
 }
 
 #[test]
@@ -430,4 +432,59 @@ fn portal_sessions_and_invites_are_realm_scoped_hashed_and_least_privilege() {
     assert!(!sql.contains("SECURITY DEFINER") && !sql.contains("ALTER DEFAULT PRIVILEGES"));
     // Additive: nothing that exists is altered or dropped.
     assert!(!sql.contains("DROP ") && sql.matches("ALTER TABLE ").count() == 4);
+}
+
+#[test]
+fn enterprise_tables_are_realm_scoped_least_privilege_and_pinned_by_the_deploy_check() {
+    const TABLES: &str = "ephemeral_state_entries realm_signing_keys organizations \
+    organization_domains organization_memberships scim_groups scim_group_members \
+    auth_rate_limit_buckets";
+    let tables: Vec<&str> = TABLES.split(' ').collect();
+    let sql = code(ENTERPRISE);
+    let pinned = APPLY.replace("'\n         '", "");
+    for table in &tables {
+        let body = statement(&sql, &format!("CREATE TABLE {table} ("));
+        assert!(
+            !body.contains("subject_id")
+                || body.contains("(realm_id, subject_id) REFERENCES subjects (realm_id, sub)"),
+            "{table} can reference a subject of another realm"
+        );
+        // The deployment check names every column of the table, in order.
+        let columns: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with("    ") && !line.starts_with("     "))
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|word| word.starts_with(|c: char| c.is_ascii_lowercase()))
+            .collect();
+        let columns = format!("'{}'", columns.join(" "));
+        assert!(pinned.contains(&columns), "{table}: {columns}");
+
+        assert!(sql.contains(&format!(
+            "ALTER TABLE {table} ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;\n\
+             CREATE POLICY realm_isolation ON {table}\n    \
+             USING (realm_id = app_realm_id()) WITH CHECK (realm_id = app_realm_id());"
+        )));
+    }
+    assert_eq!(sql.matches("CREATE TABLE ").count(), tables.len());
+    // The one other policy only takes away: what has not expired cannot be deleted.
+    assert_eq!(sql.matches("CREATE POLICY ").count(), tables.len() + 1);
+    assert!(sql.contains("AS RESTRICTIVE FOR DELETE\n    USING (expires_at <= now());"));
+
+    let all = tables.join(", ");
+    let words = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let privileges: Vec<&str> = words
+        .split("; ")
+        .map(|s| s.trim_end_matches(';'))
+        .filter(|s| s.starts_with("GRANT") || s.starts_with("REVOKE"))
+        .collect();
+    let expected = [
+        format!(
+            "REVOKE ALL ON {all} FROM PUBLIC, rustsso_app, rustsso_realm_admin, rustsso_legal_hold"
+        ),
+        format!("GRANT SELECT, INSERT, UPDATE ON {all} TO rustsso_app"),
+        "GRANT DELETE ON ephemeral_state_entries, organization_domains TO rustsso_app".to_owned(),
+    ];
+    assert_eq!(privileges, expected);
+    // Additive: nothing that exists is altered or dropped.
+    assert!(!sql.contains("DROP ") && sql.matches("ALTER TABLE ").count() == tables.len());
 }

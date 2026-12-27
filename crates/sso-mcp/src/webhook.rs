@@ -43,7 +43,7 @@ pub const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
 /// Most attempts one delivery makes, whatever the dispatcher was configured with.
 pub const MAX_WEBHOOK_ATTEMPTS: u32 = 5;
-const MIN_SECRET_BYTES: usize = 32;
+pub(crate) const MIN_SECRET_BYTES: usize = 32;
 
 /// Why a delivery was not attempted.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -95,11 +95,7 @@ impl WebhookEndpoint {
     ///
     /// [`WebhookError::EndpointNotAllowed`], [`WebhookError::WeakSecret`].
     pub fn new(url: &str, secret: SecretBytes) -> Result<Self, WebhookError> {
-        let endpoint = Self::parse(url, secret, false)?;
-        if !endpoint.https {
-            return Err(refused("the endpoint must be an https:// URL"));
-        }
-        Ok(endpoint)
+        Self::parse(url, secret, false, MIN_SECRET_BYTES)
     }
 
     /// A test endpoint: plain HTTP allowed, loopback addresses only. Never for production.
@@ -108,17 +104,23 @@ impl WebhookEndpoint {
     ///
     /// As [`Self::new`].
     pub fn loopback_test(url: &str, secret: SecretBytes) -> Result<Self, WebhookError> {
-        Self::parse(url, secret, true)
+        Self::parse(url, secret, true, MIN_SECRET_BYTES)
     }
 
-    fn parse(url: &str, secret: SecretBytes, loopback_test: bool) -> Result<Self, WebhookError> {
-        if secret.expose().len() < MIN_SECRET_BYTES {
+    /// Both constructors, for a secret of at least `min_secret` bytes.
+    pub(crate) fn parse(
+        url: &str,
+        secret: SecretBytes,
+        loopback_test: bool,
+        min_secret: usize,
+    ) -> Result<Self, WebhookError> {
+        if secret.expose().len() < min_secret {
             return Err(WebhookError::WeakSecret);
         }
         let (https, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
             (Some(rest), _) => (true, rest),
-            (None, Some(rest)) => (false, rest),
-            (None, None) => return Err(refused("the endpoint must be an https:// URL")),
+            (None, Some(rest)) if loopback_test => (false, rest),
+            _ => return Err(refused("the endpoint must be an https:// URL")),
         };
         let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority, path) = rest.split_at(split);
@@ -160,6 +162,10 @@ impl WebhookEndpoint {
             secret,
             loopback_test,
         })
+    }
+
+    pub(crate) const fn secret(&self) -> &SecretBytes {
+        &self.secret
     }
 
     /// Resolves the host and returns the one address to connect to, after every resolved
@@ -310,6 +316,18 @@ impl WebhookTransport for LoopbackHttpTransport {
     }
 }
 
+/// How a delivery ended, or what one response status means for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryOutcome {
+    /// The receiver took it.
+    Accepted,
+    /// The receiver refused it. Sending it again is pointless.
+    Rejected,
+    /// No attempt was answered for good; it may be sent again later.
+    Exhausted,
+}
+
 /// What became of one delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeliveryReceipt {
@@ -390,14 +408,31 @@ impl<T: WebhookTransport> WebhookDispatcher<T> {
                 signature(&endpoint.secret, signed_at, &body),
             ),
         ];
-        let mut receipt = DeliveryReceipt {
+        let judge = |status| match status {
+            200..=299 => DeliveryOutcome::Accepted,
+            500..=599 => DeliveryOutcome::Exhausted,
+            _ => DeliveryOutcome::Rejected,
+        };
+        let (outcome, status, attempts) = self.post(endpoint, &headers, &body, judge).await?;
+        Ok(DeliveryReceipt {
             delivery_id,
-            delivered: false,
-            status: None,
-            attempts: 0,
+            delivered: outcome == DeliveryOutcome::Accepted,
+            status,
+            attempts,
             signed_at,
             body_sha256: hex(&sha256(&body)),
-        };
+        })
+    }
+
+    /// Posts `body` until `judge` settles it or the attempts run out. An attempt without a
+    /// status is retried. Returns the outcome, the last status and the attempts made.
+    pub(crate) async fn post(
+        &self,
+        endpoint: &WebhookEndpoint,
+        headers: &[(&'static str, String)],
+        body: &[u8],
+        judge: fn(u16) -> DeliveryOutcome,
+    ) -> Result<(DeliveryOutcome, Option<u16>, u32), WebhookError> {
         // Resolved and checked once: every attempt goes to the address that passed.
         let vetted = tokio::time::timeout(WEBHOOK_TIMEOUT, endpoint.vetted_addr()).await;
         let request = WebhookRequest {
@@ -405,35 +440,29 @@ impl<T: WebhookTransport> WebhookDispatcher<T> {
             https: endpoint.https,
             host: &endpoint.host,
             path: &endpoint.path,
-            headers: &headers,
-            body: &body,
+            headers,
+            body,
         };
         let mut wait = self.backoff;
-        while receipt.attempts < self.max_attempts {
-            if receipt.attempts > 0 {
+        let (mut outcome, mut last_status, mut attempts) = (DeliveryOutcome::Exhausted, None, 0);
+        while outcome == DeliveryOutcome::Exhausted && attempts < self.max_attempts {
+            if attempts > 0 {
                 tokio::time::sleep(wait).await;
                 wait = wait.saturating_mul(2).min(WEBHOOK_TIMEOUT);
             }
-            receipt.attempts += 1;
+            attempts += 1;
             let attempt = tokio::time::timeout(WEBHOOK_TIMEOUT, self.transport.post(&request));
             // No status: the attempt timed out or the connection failed.
             let status = attempt.await.ok().and_then(Result::ok);
-            receipt.status = status.or(receipt.status);
-            match status {
-                Some(200..=299) => {
-                    receipt.delivered = true;
-                    break;
-                }
-                Some(500..=599) | None => {}
-                Some(_) => break,
-            }
+            last_status = status.or(last_status);
+            outcome = status.map_or(DeliveryOutcome::Exhausted, judge);
         }
-        Ok(receipt)
+        Ok((outcome, last_status, attempts))
     }
 }
 
 /// `t=<unix>,v1=<hex HMAC-SHA256(secret, "<unix>.<body>")>`.
-fn signature(secret: &SecretBytes, signed_at: i64, body: &[u8]) -> String {
+pub(crate) fn signature(secret: &SecretBytes, signed_at: i64, body: &[u8]) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.expose());
     let mut context = hmac::Context::with_key(&key);
     context.update(format!("{signed_at}.").as_bytes());
@@ -442,7 +471,7 @@ fn signature(secret: &SecretBytes, signed_at: i64, body: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
 
     use tokio::net::TcpListener;
@@ -487,14 +516,16 @@ mod tests {
         }
     }
 
-    fn header<'a>(head: &'a str, name: &str) -> &'a str {
+    pub(crate) fn header<'a>(head: &'a str, name: &str) -> &'a str {
         let line = head.lines().find(|line| line.starts_with(name));
         line.unwrap_or_else(|| panic!("no {name} in {head}"))[name.len() + 2..].trim()
     }
 
     /// A loopback HTTP server that answers one connection per entry of `statuses`, then
     /// closes. Yields the head and body of every request it received.
-    async fn receiver(statuses: &'static [u16]) -> (String, JoinHandle<Vec<(String, Vec<u8>)>>) {
+    pub(crate) async fn receiver(
+        statuses: &'static [u16],
+    ) -> (String, JoinHandle<Vec<(String, Vec<u8>)>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
             "http://{}/hooks/audit?source=rustsso",

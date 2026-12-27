@@ -2,7 +2,8 @@
 //!
 //! `serve` runs the HTTP server. `check`, `schema`, `plan` and `drift` work on a configuration
 //! directory; `verify --all` proves the twelve requirements end to end against a live
-//! PostgreSQL 16; `break-glass` is the offline emergency recovery.
+//! PostgreSQL 16; `break-glass` is the offline emergency recovery. `bootstrap-admin` creates
+//! the first operator and `invite` manages the invitations of a realm.
 //!
 //! No command takes a database URL as an argument: arguments are visible to every user of
 //! the machine in the process list. It is read from the `DATABASE_URL` environment variable.
@@ -14,6 +15,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use sqlx::postgres::PgPoolOptions;
+use sso_cli::bootstrap::{AdminBootstrap, BootstrapError, BootstrapService, InviteService};
 use sso_cli::break_glass::{
     self, BreakGlassError, Challenge, CustodianKey, CustodianSignature, DeploymentRegistry,
     IncidentRef,
@@ -77,6 +79,61 @@ enum Command {
     /// signatures, an incident reference and an audit record.
     #[command(subcommand)]
     BreakGlass(BreakGlassCommand),
+    /// Create the `workforce_admin` realm if it is missing, its first operator and a single-use
+    /// token, valid for 10 minutes, that enrols the operator's passkey.
+    ///
+    /// The token is printed once, on standard output, and is in no log. Run again before a
+    /// passkey was enrolled, it keeps the operator and replaces the token. Afterwards it is
+    /// refused. `DATABASE_URL` must be the schema owner's.
+    BootstrapAdmin(BootstrapAdminArgs),
+    /// Manage the invitations of a realm whose sign-up is `invite_only`.
+    ///
+    /// `DATABASE_URL` is `rustsso_app`'s or the schema owner's.
+    #[command(subcommand)]
+    Invite(InviteCommand),
+}
+
+#[derive(Args)]
+struct BootstrapAdminArgs {
+    /// Realm of the operators, of kind `workforce_admin` in the configuration.
+    #[arg(long, default_value = "admin")]
+    realm: String,
+    /// Home region of the operator's account: KR, JP, EU or US.
+    #[arg(long)]
+    home_region: String,
+    /// Country of the operator's account, ISO 3166-1 alpha-2.
+    #[arg(long)]
+    country: String,
+}
+
+#[derive(Subcommand)]
+enum InviteCommand {
+    /// Create an invitation. Its code is printed once and cannot be read again.
+    Create {
+        #[arg(long)]
+        realm: String,
+        /// The only address that may use it. Without it, anybody who has the code.
+        #[arg(long)]
+        email: Option<String>,
+        /// Accounts it may create.
+        #[arg(long, default_value_t = 1)]
+        max_uses: u32,
+        /// Seconds until it expires, from 60 to 90 days. Seven days by default.
+        #[arg(long, default_value_t = 604_800, value_name = "SECONDS")]
+        ttl_sec: u32,
+    },
+    /// List the invitations of a realm, ended ones too, without their codes.
+    List {
+        #[arg(long)]
+        realm: String,
+    },
+    /// End an invitation. Accounts it created stay.
+    Revoke {
+        #[arg(long)]
+        realm: String,
+        #[arg(long, value_name = "UUID")]
+        id: Uuid,
+    },
 }
 
 #[derive(Args)]
@@ -231,7 +288,79 @@ fn main() -> ExitCode {
                 ExitCode::from(REFUSED)
             }
         },
+        Command::BootstrapAdmin(args) => reported("bootstrap-admin", run_bootstrap(args)),
+        Command::Invite(command) => reported("invite", run_invite(command)),
     }
+}
+
+/// The exit code of a command that has printed what there is to print, or says why not.
+fn reported(command: &str, outcome: Result<(), String>) -> ExitCode {
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{command} refused: {message}");
+            ExitCode::from(REFUSED)
+        }
+    }
+}
+
+/// Runs `work` on a connection to the database of `DATABASE_URL`.
+fn on_database<T, F: Future<Output = Result<T, BootstrapError>>>(
+    work: impl FnOnce(sqlx::PgPool) -> F,
+) -> Result<T, String> {
+    let url = DatabaseUrl::from_env(serve::ENV_DATABASE_URL).map_err(|err| err.to_string())?;
+    runtime(false)?.block_on(async {
+        let pool = url.connect(1).await.map_err(|err| err.to_string())?;
+        let done = work(pool.clone()).await;
+        pool.close().await;
+        done.map_err(|err| err.to_string())
+    })
+}
+
+fn run_bootstrap(args: BootstrapAdminArgs) -> Result<(), String> {
+    let request = AdminBootstrap {
+        realm: args.realm,
+        home_region: args.home_region,
+        declared_country: args.country,
+    };
+    let receipt = on_database(async |pool| {
+        BootstrapService::new(pool)
+            .create_admin_bootstrap(&request)
+            .await
+    })?;
+    let printed = receipt.print(&mut std::io::stdout().lock());
+    printed.map_err(|err| format!("the token could not be printed, run it again: {err}"))
+}
+
+fn run_invite(command: InviteCommand) -> Result<(), String> {
+    let output = match command {
+        InviteCommand::Create {
+            realm,
+            email,
+            max_uses,
+            ttl_sec,
+        } => {
+            let created = on_database(async |pool| {
+                let ttl = Duration::seconds(i64::from(ttl_sec));
+                InviteService::new(pool, None)
+                    .create_invite(&realm, email.as_deref(), max_uses, ttl)
+                    .await
+            })?;
+            let mut answer = serde_json::json!(created.invite);
+            answer["code"] = serde_json::json!(created.code.expose());
+            to_json(&answer)
+        }
+        InviteCommand::List { realm } => to_json(&on_database(async |pool| {
+            InviteService::new(pool, None).list_invites(&realm).await
+        })?),
+        InviteCommand::Revoke { realm, id } => to_json(&on_database(async |pool| {
+            InviteService::new(pool, None)
+                .revoke_invite(&realm, id)
+                .await
+        })?),
+    };
+    println!("{}", output?);
+    Ok(())
 }
 
 fn run_check(args: &CheckArgs) -> ExitCode {

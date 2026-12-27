@@ -18,7 +18,7 @@ use time::{Duration, OffsetDateTime};
 
 use crate::error::CryptoError;
 use crate::jwks::{JwksKeyRing, KeyState, KeyStatus};
-use crate::jwt::{SigningKey, VerificationPolicy};
+use crate::jwt::{SigningKey, VerificationPolicy, VerifyingKey};
 
 /// The signing key lifecycle of one realm.
 #[derive(Debug)]
@@ -62,6 +62,23 @@ impl KeyRotationManager {
         }
         let kid = key.kid().to_owned();
         self.ring.stage(key)?;
+        self.kids.push(kid);
+        Ok(())
+    }
+
+    /// Adds a key that signed for the realm before this manager existed, as `Retiring` until
+    /// `retire_after`.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::DuplicateKid`] for a `kid` the realm has ever held.
+    pub fn admit_retiring(
+        &mut self,
+        key: VerifyingKey,
+        retire_after: OffsetDateTime,
+    ) -> Result<(), CryptoError> {
+        let kid = key.kid().to_owned();
+        self.ring.admit_retiring(key, retire_after)?;
         self.kids.push(kid);
         Ok(())
     }
@@ -210,6 +227,32 @@ mod tests {
     /// The tokens of these tests do not expire; only the rotation clock moves.
     fn verifies(manager: &KeyRotationManager, token: &str) -> bool {
         manager.verify::<Value>(token, &policy(), now()).is_ok()
+    }
+
+    #[test]
+    fn a_key_of_before_a_restart_verifies_until_its_window_ends() {
+        let mut before = manager();
+        let (old, _) = stage(&mut before, SigningAlgorithm::EdDsa);
+        before.promote_next_key(now()).unwrap();
+        let token = before.sign(&claims()).unwrap();
+        let jwks: Value = serde_json::from_str(&before.jwks_json().unwrap()).unwrap();
+        let public = || VerifyingKey::from_public_jwk(&jwks["keys"][0]).unwrap();
+
+        let mut m = manager();
+        let until = now() + Duration::minutes(5);
+        m.admit_retiring(public(), until).unwrap();
+        assert_eq!(
+            m.admit_retiring(public(), until),
+            Err(CryptoError::DuplicateKid)
+        );
+        let (new, _) = stage(&mut m, SigningAlgorithm::EdDsa);
+        m.promote_next_key(now()).unwrap();
+        assert!(verifies(&m, &token));
+        assert_eq!(published(&m), sorted(vec![old.clone(), new.clone()]));
+        let early = m.retire_expired_keys(until - Duration::seconds(1));
+        assert_eq!(early.unwrap(), Vec::<String>::new());
+        assert_eq!(m.retire_expired_keys(until).unwrap(), [old]);
+        assert_eq!(published(&m), [new]);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sso_crypto::hash::{constant_time_eq, pkce_s256_challenge, sha256};
 use sso_crypto::{CryptoError, SecretBytes, VerificationPolicy, VerifyingKey};
@@ -289,7 +290,8 @@ pub trait BrokerHttp: Send + Sync {
     ) -> impl Future<Output = Result<BrokerHttpResponse, Error>> + Send;
 }
 
-async fn fetch_json<H: BrokerHttp>(
+/// The JSON answer to one request to a `url` that [`check_outbound_url`] admits.
+pub(crate) async fn fetch_json<H: BrokerHttp>(
     http: &H,
     policy: OutboundPolicy,
     url: &str,
@@ -450,14 +452,32 @@ impl ExternalOidcProvider {
     }
 }
 
-/// What a `state` stands for until the callback redeems it.
-#[derive(Debug)]
+/// What a `state` stands for until the callback redeems it. A shared store keeps it as JSON,
+/// in which the PKCE verifier is readable: useless without the code, which only ever travels
+/// with the `state` nobody stores.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct PendingBrokerAuth {
     realm_id: String,
     provider_id: String,
     callback_uri: String,
     nonce: String,
+    #[serde(with = "verifier")]
     code_verifier: SecretBytes,
+}
+
+/// The PKCE verifier, which is base64url text.
+mod verifier {
+    use serde::{Deserialize as _, Deserializer, Serializer};
+    use sso_crypto::SecretBytes;
+
+    pub(super) fn serialize<S: Serializer>(secret: &SecretBytes, to: S) -> Result<S::Ok, S::Error> {
+        let text = std::str::from_utf8(secret.expose()).map_err(serde::ser::Error::custom)?;
+        to.serialize_str(text)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<SecretBytes, D::Error> {
+        String::deserialize(from).map(|text| SecretBytes::new(text.into_bytes()))
+    }
 }
 
 /// The beginning of a brokered sign-in.
