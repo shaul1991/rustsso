@@ -12,10 +12,10 @@ use sqlx::error::DatabaseError;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 use sso_storage::{
-    DbRole, EphemeralNamespace, KeyEncryptionKey, NewScimUser, NewSigningKey, OrganizationRole,
-    OrganizationStatus, PgEphemeralStore, PgOrganizationStore, PgRateLimitStore, PgScimStore,
-    PgSigningKeyStore, RateLimitDecision, RateLimitPolicy, SigningAlgorithm, SigningKeyState,
-    StorageError, begin_realm_tx, provision_login_role, run_migrations,
+    DbRole, EphemeralNamespace, EphemeralStep, KeyEncryptionKey, NewScimUser, NewSigningKey,
+    OrganizationRole, OrganizationStatus, PgEphemeralStore, PgOrganizationStore, PgRateLimitStore,
+    PgScimStore, PgSigningKeyStore, RateLimitDecision, RateLimitPolicy, SigningAlgorithm,
+    SigningKeyState, StorageError, begin_realm_tx, provision_login_role, run_migrations,
 };
 use tokio::sync::{Barrier, OnceCell};
 use tokio::task::JoinSet;
@@ -537,4 +537,70 @@ async fn realms_do_not_reach_each_other() {
     let mut tx = ok!(begin_realm_tx(&app, &here));
     let mut scim = PgScimStore::new(&mut tx, PROVIDER);
     assert_eq!(ok!(scim.get_user(foreign_user)), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn an_entry_that_expires_while_its_lock_is_waited_for_is_gone() {
+    let (app, owner, realm) = (pool(DbRole::App).await, owner().await, realm().await);
+    let (store, ns) = (PgEphemeralStore::new(app), EphemeralNamespace::DeviceCode);
+    let brief = Duration::from_millis(1500);
+    for key in ["taken", "changed"] {
+        assert!(ok!(store.put(&realm, ns, key, &json!(1), brief)));
+    }
+    // Somebody holds both and changes nothing, so that no condition is judged again.
+    let mut holder = ok!(owner.begin());
+    let hold = "SELECT FROM ephemeral_state_entries WHERE realm_id = $1 FOR UPDATE";
+    let locked = ok!(sqlx::query(hold).bind(&realm).execute(&mut *holder));
+    assert_eq!(locked.rows_affected(), 2);
+    let taken = tokio::spawn({
+        let (store, realm) = (store.clone(), realm.clone());
+        async move { ok!(store.consume_once(&realm, ns, "taken")) }
+    });
+    let changed = tokio::spawn({
+        let (store, realm) = (store.clone(), realm.clone());
+        let change = |_| (EphemeralStep::Replace(json!(2)), ());
+        async move { ok!(store.update(&realm, ns, "changed", change)) }
+    });
+    tokio::time::sleep(brief + Duration::from_millis(300)).await;
+    assert!(!taken.is_finished() && !changed.is_finished());
+    ok!(holder.rollback());
+    assert_eq!(ok!(taken), None);
+    assert_eq!(ok!(changed), None);
+    let untouched = "SELECT FROM ephemeral_state_entries \
+         WHERE realm_id = $1 AND consumed_at IS NULL AND payload = '1'";
+    assert_eq!(ok!(as_owner(&realm, untouched)), 2);
+}
+
+#[tokio::test]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn a_rotation_happens_with_the_transaction_it_is_part_of() {
+    let (app, realm) = (pool(DbRole::App).await, realm().await);
+    let store = signing_keys(&app);
+    ok!(rotate(&store, &realm, "k1", None));
+    let public_jwk = jwk("k2");
+    for commit in [false, true] {
+        let mut tx = ok!(begin_realm_tx(&app, &realm));
+        let key = new_key("k2", &public_jwk);
+        ok!(store.rotate_active_key_in(&mut tx, &realm, key, Some("k1"), MINUTE));
+        if commit {
+            ok!(tx.commit());
+        } else {
+            ok!(tx.rollback());
+        }
+        let active = active_kid(&store, &realm).await;
+        assert_eq!(active, if commit { "k2" } else { "k1" });
+    }
+    let end_grace = "UPDATE realm_signing_keys SET rotated_at = now() - interval '2 hours', \
+         grace_until = now() - interval '1 hour' WHERE realm_id = $1 AND kid = 'k1'";
+    assert_eq!(ok!(as_owner(&realm, end_grace)), 1);
+    let mut tx = ok!(begin_realm_tx(&app, &realm));
+    assert_eq!(ok!(store.due_keys_in(&mut tx)), ["k1"]);
+    assert!(ok!(store.retire_key_in(&mut tx, "k1")));
+    assert!(!ok!(store.retire_key_in(&mut tx, "k1")));
+    ok!(tx.rollback());
+    let keys = ok!(store.list_keys(&realm));
+    let keys: Vec<_> = keys.iter().map(|key| (&*key.kid, key.state)).collect();
+    let (verify_only, active) = (SigningKeyState::VerifyOnly, SigningKeyState::Active);
+    assert_eq!(keys, [("k1", verify_only), ("k2", active)]);
 }

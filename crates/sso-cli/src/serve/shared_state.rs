@@ -3,7 +3,8 @@
 //! provider crates.
 //!
 //! An entry is found by a digest and is worth nothing to who reads the table: no code,
-//! device code or `request_uri` is stored. The answer of a store that fails is a refusal.
+//! device code, `user_code` or `request_uri` is stored. The digest of a `user_code`, which is
+//! short enough to be guessed, is keyed. The answer of a store that fails is a refusal.
 //! Expired entries are deleted every [`PRUNE_EVERY`]; what expired is refused before that,
 //! by the clock of the database.
 //!
@@ -31,7 +32,9 @@ use sso_storage::{
 use time::{Duration, OffsetDateTime};
 
 use super::ServeError;
-use super::rate_limit::{HitFuture, RateDecision, RateLimit, RateLimitStore, RateLimitUnavailable};
+use super::rate_limit::{
+    HitFuture, NameDigest, RateDecision, RateLimit, RateLimitStore, RateLimitUnavailable,
+};
 
 /// Set to `true`, keeps in PostgreSQL what is otherwise in the memory of one process.
 pub const ENV_HA_PG_STORE_ENABLED: &str = "RUSTSSO_HA_PG_STORE_ENABLED";
@@ -74,20 +77,22 @@ type Held = HashMap<(String, String), Vec<OffsetDateTime>>;
 pub struct SharedState {
     store: PgEphemeralStore,
     held: Arc<Mutex<Held>>,
+    digest: NameDigest,
 }
 
 impl SharedState {
     /// `pool` must be connected as `rustsso_app`. The entries get a small pool of their own
     /// with its options: requests that hold a connection of `pool` ask for them, and must
-    /// not wait for each other.
+    /// not wait for each other. `digest` must be the same on every instance.
     #[must_use]
-    pub fn new(pool: &PgPool) -> Self {
+    pub fn new(pool: &PgPool, digest: NameDigest) -> Self {
         let options = pool.options().clone().min_connections(0);
         let options = options.max_connections(CONNECTIONS);
         let own = options.connect_lazy_with(pool.connect_options().as_ref().clone());
         Self {
             store: PgEphemeralStore::new(own),
             held: Arc::default(),
+            digest,
         }
     }
 
@@ -290,6 +295,7 @@ enum Answer {
 /// A device authorization.
 #[derive(Serialize, Deserialize)]
 struct Device {
+    /// Without its user code.
     request: DeviceRequest,
     answer: Option<Answer>,
     interval_secs: i64,
@@ -341,19 +347,19 @@ const fn device_name(device_code_sha256: [u8; 32]) -> Name<'static> {
     (namespace, "device", device_code_sha256)
 }
 
-/// Where the digest of the device code is found by what the user types.
-fn user_name(user_code: &str) -> Name<'static> {
-    let digest = sha256(user_code.as_bytes());
-    (EphemeralNamespace::DeviceCode, "user", digest)
-}
-
 impl SharedState {
+    /// Where the digest of the device code is found by what the user types.
+    fn user_name(&self, user_code: &str) -> Name<'static> {
+        let digest = self.digest.of("user-code", user_code);
+        (EphemeralNamespace::DeviceCode, "user", digest)
+    }
+
     async fn by_user_code(
         &self,
         realm: &str,
         user_code: &str,
     ) -> Result<Option<Name<'static>>, Unavailable> {
-        let digest = self.look(realm, user_name(user_code)).await?;
+        let digest = self.look(realm, self.user_name(user_code)).await?;
         let digest = digest.and_then(|digest| serde_json::from_value(digest).ok());
         Ok(digest.map(device_name))
     }
@@ -363,12 +369,13 @@ impl DeviceAuthStore for SharedState {
     fn open(
         &self,
         device_code_sha256: [u8; 32],
-        request: DeviceRequest,
+        mut request: DeviceRequest,
         _: OffsetDateTime,
     ) -> StoreFuture<'_, ()> {
         Box::pin(async move {
             let (realm, until) = (request.realm.clone(), request.expires_at);
-            let by_user = user_name(&request.user_code);
+            // Who asks for the request by its user code knows it; nobody else is told.
+            let by_user = self.user_name(&std::mem::take(&mut request.user_code));
             // The user code first: whoever gets it makes the entry it leads to.
             let digest = json!(device_code_sha256);
             if !self.put(&realm, by_user, &digest, until).await? {
@@ -401,7 +408,10 @@ impl DeviceAuthStore for SharedState {
             let device = self.look(&realm, name).await?;
             let device: Option<Device> = device.and_then(|d| serde_json::from_value(d).ok());
             let device = device.filter(|device| device.waits(now));
-            Ok(device.map(|device| device.request))
+            Ok(device.map(|device| DeviceRequest {
+                user_code,
+                ..device.request
+            }))
         })
     }
 

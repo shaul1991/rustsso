@@ -14,10 +14,11 @@ use std::time::Duration;
 use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use serde_json::Value;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
-use crate::begin_realm_tx;
 use crate::error::{Result, StorageError, Write};
+use crate::{RealmTx, begin_realm_tx};
 
 const AAD_DOMAIN: &[u8] = b"rustsso/realm-signing-key/v1";
 
@@ -157,6 +158,19 @@ pub struct PublishedKey {
     pub state: SigningKeyState,
     /// The public key, as a member of the `keys` of a JWK set.
     pub public_jwk: Value,
+    /// When a key that no longer signs may be retired.
+    pub grace_until: Option<OffsetDateTime>,
+}
+
+/// The life of a key, whatever its state.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct SigningKeyRecord {
+    pub kid: String,
+    pub algorithm: SigningAlgorithm,
+    pub state: SigningKeyState,
+    pub created_at: OffsetDateTime,
+    /// When it stopped signing.
+    pub rotated_at: Option<OffsetDateTime>,
 }
 
 /// `kid`, `algorithm`, `nonce`, `encrypted_pkcs8`, `key_version`.
@@ -215,10 +229,21 @@ impl PgSigningKeyStore {
     pub async fn list_published_jwks(&self, realm_id: &str) -> Result<Vec<PublishedKey>> {
         let mut tx = begin_realm_tx(&self.pool, realm_id).await?;
         Ok(sqlx::query_as(
-            "SELECT kid, algorithm, state, public_jwk FROM realm_signing_keys \
+            "SELECT kid, algorithm, state, public_jwk, grace_until FROM realm_signing_keys \
              WHERE realm_id = app_realm_id() \
                AND (state = 'active' OR (state = 'verify_only' AND grace_until > now())) \
              ORDER BY kid",
+        )
+        .fetch_all(&mut *tx)
+        .await?)
+    }
+
+    /// Every key the realm has had, retired ones included, oldest first.
+    pub async fn list_keys(&self, realm_id: &str) -> Result<Vec<SigningKeyRecord>> {
+        let mut tx = begin_realm_tx(&self.pool, realm_id).await?;
+        Ok(sqlx::query_as(
+            "SELECT kid, algorithm, state, created_at, rotated_at FROM realm_signing_keys \
+             WHERE realm_id = app_realm_id() ORDER BY created_at, rotated_at NULLS LAST, kid",
         )
         .fetch_all(&mut *tx)
         .await?)
@@ -244,6 +269,27 @@ impl PgSigningKeyStore {
         replaces: Option<&str>,
         grace: Duration,
     ) -> Result<()> {
+        let mut tx = begin_realm_tx(&self.pool, realm_id).await?;
+        self.rotate_active_key_in(&mut tx, realm_id, key, replaces, grace)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// [`Self::rotate_active_key`] in the transaction `tx` of `realm_id`, with what else the
+    /// caller does in it: all of it happens at its commit, or none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rotate_active_key`]. `tx` must not be committed then.
+    pub async fn rotate_active_key_in(
+        &self,
+        tx: &mut RealmTx,
+        realm_id: &str,
+        key: NewSigningKey<'_>,
+        replaces: Option<&str>,
+        grace: Duration,
+    ) -> Result<()> {
         // Checked before anything is sent: a private JWK must not reach the database at all.
         if key.public_jwk.get("d").is_some() || key.public_jwk["kid"] != key.kid {
             return Err(StorageError::InvalidInput("public_jwk"));
@@ -254,7 +300,6 @@ impl PgSigningKeyStore {
         let kek = &self.keks[0];
         let (nonce, ciphertext) = kek.seal(realm_id, key.kid, key.pkcs8)?;
 
-        let mut tx = begin_realm_tx(&self.pool, realm_id).await?;
         if let Some(replaced) = replaces {
             sqlx::query(
                 "UPDATE realm_signing_keys \
@@ -265,7 +310,7 @@ impl PgSigningKeyStore {
             )
             .bind(replaced)
             .bind(grace.as_secs_f64())
-            .run_one(&mut tx, StorageError::Conflict)
+            .run_one(tx, StorageError::Conflict)
             .await?;
         }
         // A second active key, like a second use of the kid, violates a unique index.
@@ -281,9 +326,8 @@ impl PgSigningKeyStore {
         .bind(ciphertext)
         .bind(nonce.as_slice())
         .bind(kek.version)
-        .run(&mut tx)
+        .run(tx)
         .await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -296,18 +340,30 @@ impl PgSigningKeyStore {
     /// [`StorageError::NotFound`] for an unknown `kid`.
     pub async fn retire_key(&self, realm_id: &str, kid: &str) -> Result<()> {
         let mut tx = begin_realm_tx(&self.pool, realm_id).await?;
+        self.retire_key_in(&mut tx, kid).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// [`Self::retire_key`] in the transaction `tx`, with what else the caller does in it.
+    /// Returns whether the key was not retired before.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::retire_key`].
+    pub async fn retire_key_in(&self, tx: &mut RealmTx, kid: &str) -> Result<bool> {
         let (state, in_grace): (SigningKeyState, bool) = sqlx::query_as(
             "SELECT state, COALESCE(grace_until > now(), FALSE) FROM realm_signing_keys \
              WHERE realm_id = app_realm_id() AND kid = $1 FOR UPDATE",
         )
         .bind(kid)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(StorageError::NotFound)?;
         match state {
             SigningKeyState::Active => return Err(StorageError::SigningKeyActive),
             SigningKeyState::VerifyOnly if in_grace => return Err(StorageError::SigningKeyInGrace),
-            SigningKeyState::Retired => return Ok(()),
+            SigningKeyState::Retired => return Ok(false),
             SigningKeyState::VerifyOnly => {}
         }
         sqlx::query(
@@ -315,10 +371,20 @@ impl PgSigningKeyStore {
              WHERE realm_id = app_realm_id() AND kid = $1",
         )
         .bind(kid)
-        .run(&mut tx)
+        .run(tx)
         .await?;
-        tx.commit().await?;
-        Ok(())
+        Ok(true)
+    }
+
+    /// The keys whose grace window is over and that are not retired yet, oldest first.
+    pub async fn due_keys_in(&self, tx: &mut RealmTx) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT kid FROM realm_signing_keys \
+             WHERE realm_id = app_realm_id() AND state = 'verify_only' AND grace_until <= now() \
+             ORDER BY rotated_at, kid",
+        )
+        .fetch_all(&mut **tx)
+        .await?)
     }
 }
 

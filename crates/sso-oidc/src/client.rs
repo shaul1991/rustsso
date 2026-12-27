@@ -32,15 +32,21 @@ pub(crate) struct RegisteredClient {
 
 /// The `amr` value of a session that rests on what an external identity provider said.
 pub(crate) const FEDERATED: &str = "fed";
+/// The `amr` value of a session that rests on a password (RFC 8176).
+const PASSWORD: &str = "pwd";
 /// The sign-in methods of this server itself; every other one is an external provider.
 const LOCAL_METHODS: [&str; 3] = ["passkey", "password", "sms_otp"];
 
 impl RegisteredClient {
     /// Whether a session authenticated as `amr` may sign in to this client: a federated one
-    /// only if the client lists an external provider among its methods.
+    /// only if the client lists an external provider among its methods, one with a password
+    /// only if it lists `password`.
     pub(crate) fn accepts(&self, amr: &[String]) -> bool {
         let external = |method: &String| !LOCAL_METHODS.contains(&method.as_str());
-        !amr.iter().any(|method| method == FEDERATED) || self.auth_methods.iter().any(external)
+        let used = |name: &str| amr.iter().any(|method| method == name);
+        let listed = |name: &str| self.auth_methods.iter().any(|method| method == name);
+        (!used(FEDERATED) || self.auth_methods.iter().any(external))
+            && (!used(PASSWORD) || listed("password"))
     }
 
     /// Whether the client may be given a token for `audience`: its own API, or one it may

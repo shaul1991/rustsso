@@ -79,6 +79,10 @@ const USABLE_TOKEN: &str = "SELECT s.sub, s.session_version \
        AND r.kind = 'workforce_admin' AND s.status = 'active' \
        AND NOT EXISTS (SELECT 1 FROM webauthn_credentials c WHERE c.sub = s.sub) \
      FOR UPDATE OF i";
+/// Whether the locked token of `$1` still counts. [`USABLE_TOKEN`] asks that before it waits
+/// for the lock, and not again if whoever held it changed nothing.
+const STILL_LIVE: &str = "SELECT expires_at > clock_timestamp() FROM realm_signup_invites \
+     WHERE realm_id = app_realm_id() AND id = $1";
 const SPEND_TOKEN: &str = "UPDATE realm_signup_invites SET use_count = use_count + 1 \
      WHERE realm_id = app_realm_id() AND id = $1";
 
@@ -286,6 +290,10 @@ impl BootstrapService {
         let found = sqlx::query_as(USABLE_TOKEN).bind(digest.as_slice());
         let found = found.bind(BOOTSTRAP_MARK).fetch_optional(&mut **tx).await?;
         let (sub, session_version) = found.ok_or(BootstrapError::InvalidToken)?;
+        let live = sqlx::query_scalar(STILL_LIVE).bind(sub);
+        if !live.fetch_one(&mut **tx).await? {
+            return Err(BootstrapError::InvalidToken);
+        }
         Ok((sub, EnrollmentAuthority::Session { session_version }))
     }
 

@@ -42,7 +42,7 @@ pub use roles::{DbRole, provision_login_role};
 pub use scim::{NewScimUser, PgScimStore, ScimGroup, ScimUser};
 pub use signing_keys::{
     ActiveSigningKey, KeyEncryptionKey, NewSigningKey, PgSigningKeyStore, PublishedKey,
-    SigningAlgorithm, SigningKeyState,
+    SigningAlgorithm, SigningKeyRecord, SigningKeyState,
 };
 
 /// The workspace SQL migrations (`migrations/*.sql`), embedded at compile time.

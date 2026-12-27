@@ -16,15 +16,18 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::hmac;
 use axum::Json;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{CACHE_CONTROL, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde_json::json;
-use sso_crypto::hash::sha256;
+use sso_crypto::SecretBytes;
 
 const FORWARDED_FOR: &str = "x-forwarded-for";
 
@@ -39,6 +42,13 @@ pub enum RouteClass {
     AdminApi,
 }
 
+/// The realm in `path` and what is below it.
+fn action_of(path: &str) -> Option<(&str, &str)> {
+    let realm = path.strip_prefix("/auth/v1/realms/");
+    let realm = realm.or_else(|| path.strip_prefix("/realms/"))?;
+    realm.split_once('/')
+}
+
 impl RouteClass {
     /// The class of a request, or `None` for one that is not limited: it checks no credential.
     #[must_use]
@@ -49,9 +59,7 @@ impl RouteClass {
         if path == "/auth/v1/mfa/verify" {
             return (method == Method::POST).then_some(Self::AuthMfa);
         }
-        let realm = path.strip_prefix("/auth/v1/realms/");
-        let realm = realm.or_else(|| path.strip_prefix("/realms/"))?;
-        let (_, action) = realm.split_once('/')?;
+        let (_, action) = action_of(path)?;
         let below = |prefixes: &[&str]| prefixes.iter().any(|p| action.starts_with(p));
         let class = match action {
             // A callback of an external provider is a `GET` that checks a credential.
@@ -181,11 +189,44 @@ pub struct RateLimitUnavailable;
 pub type HitFuture<'a> =
     Pin<Box<dyn Future<Output = Result<RateDecision, RateLimitUnavailable>> + Send + 'a>>;
 
+/// Names what others must not read by its keyed digest (HMAC-SHA-256). A plain one hides
+/// nothing here: there are few enough addresses and codes to try them all. Cheap to clone.
+#[derive(Clone)]
+pub struct NameDigest(hmac::Key);
+
+/// No key.
+impl std::fmt::Debug for NameDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NameDigest").finish_non_exhaustive()
+    }
+}
+
+impl NameDigest {
+    /// Instances that share a store need the same `key`.
+    #[must_use]
+    pub fn new(key: &SecretBytes) -> Self {
+        Self(hmac::Key::new(hmac::HMAC_SHA256, key.expose()))
+    }
+
+    /// The digest of `name` among those of its `kind`.
+    #[must_use]
+    pub fn of(&self, kind: &'static str, name: &str) -> [u8; 32] {
+        let mut mac = hmac::Context::with_key(&self.0);
+        for part in ["rustsso/name-digest/v1", kind, name] {
+            mac.update(&(part.len() as u64).to_be_bytes());
+            mac.update(part.as_bytes());
+        }
+        let mut digest = [0; 32];
+        digest.copy_from_slice(mac.sign().as_ref());
+        digest
+    }
+}
+
 /// Where requests are counted. `hit` decides and counts in one step, so that of two
 /// requests for the last place one gets it.
 pub trait RateLimitStore: Send + Sync {
     /// Counts a request under `key` if `limit` allows one more. `key` is printable ASCII of
-    /// at most 128 bytes and names no person: an account in it is a digest.
+    /// at most 128 bytes and names nobody: an address or an account in it is a keyed digest.
     fn hit<'a>(&'a self, key: &'a str, limit: RateLimit) -> HitFuture<'a>;
 }
 
@@ -275,6 +316,9 @@ impl IntoResponse for RateLimitRefusal {
 pub struct RateLimiter {
     config: Arc<RateLimitConfig>,
     store: Arc<dyn RateLimitStore>,
+    digest: NameDigest,
+    /// Actions below a realm that this server has no route for.
+    absent: &'static [&'static str],
 }
 
 impl std::fmt::Debug for RateLimiter {
@@ -287,11 +331,14 @@ impl std::fmt::Debug for RateLimiter {
 }
 
 impl RateLimiter {
+    /// `digest` names clients and accounts in `store`.
+    ///
     /// # Errors
     /// A limit of no requests or no time.
     pub fn new(
         config: RateLimitConfig,
         store: Arc<dyn RateLimitStore>,
+        digest: NameDigest,
     ) -> Result<Self, &'static str> {
         let limits = config.limits.values();
         let mut limits = limits.flat_map(|class| [class.per_ip, class.per_account]);
@@ -301,7 +348,25 @@ impl RateLimiter {
         Ok(Self {
             config: Arc::new(config),
             store,
+            digest,
+            absent: &[],
         })
+    }
+
+    /// Counts no request for `absent`, the end of paths below `/realms/{realm}/` or
+    /// `/auth/v1/realms/{realm}/` that this server does not serve: their `404` must not use
+    /// up what the routes of their class are allowed.
+    #[must_use]
+    pub const fn without(mut self, absent: &'static [&'static str]) -> Self {
+        self.absent = absent;
+        self
+    }
+
+    fn class_of(&self, method: &Method, path: &str) -> Option<RouteClass> {
+        let class = RouteClass::of(method, path)?;
+        let below = action_of(path).map(|(_, action)| action);
+        let absent = below.is_some_and(|action| self.absent.contains(&action));
+        (!absent).then_some(class)
     }
 
     /// The address a request of `peer` with `headers` comes from.
@@ -343,12 +408,13 @@ impl RateLimiter {
             IpAddr::V4(v4) => IpAddr::V4(v4),
             IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64))),
         };
-        let mut keys = vec![(format!("{class:?}:ip:{network}"), limits.per_ip)];
+        let key = |kind, name: &str| {
+            let digest = URL_SAFE_NO_PAD.encode(self.digest.of(kind, name));
+            format!("{class:?}:{kind}:{digest}")
+        };
+        let mut keys = vec![(key("ip", &network.to_string()), limits.per_ip)];
         if let Some(account) = account {
-            let digest = sha256(account.as_bytes());
-            let digest = u128::from_be_bytes(*digest.first_chunk().unwrap_or(&[0; 16]));
-            let key = format!("{class:?}:account:{digest:032x}");
-            keys.push((key, limits.per_account));
+            keys.push((key("account", account), limits.per_account));
         }
         for (key, limit) in keys {
             match self.store.hit(&key, limit).await {
@@ -378,7 +444,7 @@ pub async fn enforce(
     request: Request,
     next: Next,
 ) -> Result<Response, RateLimitRefusal> {
-    if let Some(class) = RouteClass::of(request.method(), request.uri().path()) {
+    if let Some(class) = limiter.class_of(request.method(), request.uri().path()) {
         let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
         let Some(ConnectInfo(peer)) = peer else {
             tracing::error!("the server does not record the address of its peers");
@@ -395,6 +461,57 @@ pub async fn enforce(
 #[cfg(test)]
 mod tests {
     use super::{RateDecision::Allowed, *};
+
+    fn digest(key: u8) -> NameDigest {
+        NameDigest::new(&SecretBytes::new(vec![key; 32]))
+    }
+
+    /// Remembers every key it is asked for.
+    #[derive(Default)]
+    struct Seen(Mutex<Vec<String>>);
+
+    impl RateLimitStore for Seen {
+        fn hit<'a>(&'a self, key: &'a str, _: RateLimit) -> HitFuture<'a> {
+            self.0.lock().unwrap().push(key.to_owned());
+            Box::pin(std::future::ready(Ok(Allowed)))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_learns_neither_the_address_nor_the_account() {
+        let seen = Arc::new(Seen::default());
+        for key in [1, 1, 2] {
+            let config = RateLimitConfig::default();
+            let limiter = RateLimiter::new(config, seen.clone(), digest(key)).unwrap();
+            let ip = "203.0.113.9".parse().unwrap();
+            let checked = limiter.check(RouteClass::OauthIntrospect, ip, Some("agent-1"));
+            checked.await.unwrap();
+        }
+        let seen = seen.0.lock().unwrap().clone();
+        assert_eq!(seen[..2], seen[2..4], "the same on every instance");
+        assert_ne!(seen[0], seen[4], "nothing without the key");
+        assert_ne!(seen[1], seen[5]);
+        for key in &seen {
+            assert!(key.len() <= 128 && key.is_ascii(), "{key}");
+            assert!(
+                !key.contains("203.0.113") && !key.contains("agent"),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_that_is_not_there_uses_nothing_up() {
+        let config = RateLimitConfig::default();
+        let limiter = RateLimiter::new(config, Arc::<Seen>::default(), digest(1)).unwrap();
+        let of = |limiter: &RateLimiter, action: &str| {
+            limiter.class_of(&Method::POST, &format!("/realms/eco/oauth2/{action}"))
+        };
+        assert_eq!(of(&limiter, "par"), Some(RouteClass::OauthToken));
+        let limiter = limiter.without(&["oauth2/par"]);
+        assert_eq!(of(&limiter, "par"), None);
+        assert_eq!(of(&limiter, "token"), Some(RouteClass::OauthToken));
+    }
 
     #[test]
     fn the_window_slides_and_a_refusal_is_not_counted() {
@@ -425,7 +542,8 @@ mod tests {
     fn forwarded_for_is_believed_only_from_a_trusted_proxy() {
         let config = json!({ "trusted_proxies": ["10.0.0.0/8", "fd00::/8", "192.0.2.7"] });
         let config = serde_json::from_value(config).unwrap();
-        let limiter = RateLimiter::new(config, Arc::<MemoryRateLimitStore>::default()).unwrap();
+        let limiter =
+            RateLimiter::new(config, Arc::<MemoryRateLimitStore>::default(), digest(1)).unwrap();
         // The peer, what each header says, and the client.
         for case in [
             "203.0.113.9 | 1.1.1.1 | 203.0.113.9",

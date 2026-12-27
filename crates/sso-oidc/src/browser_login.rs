@@ -149,9 +149,9 @@ pub struct LoginPrompt {
     pub reauthenticate: bool,
     /// The classes the client asked for; empty if it asked for none.
     pub acr_values: Vec<String>,
-    /// The session came from an external identity provider, and the client takes none: only a
-    /// sign-in with this server's own methods helps.
-    pub federated_refused: bool,
+    /// The client does not take the way this session signed in: at an external identity
+    /// provider, or with a password. Only a sign-in with one of the client's own methods helps.
+    pub method_refused: bool,
     /// Pass it when running the same request again after the login: a random id and a MAC
     /// over it, the request and the time of this prompt. Good once, for ten minutes.
     pub binding: String,

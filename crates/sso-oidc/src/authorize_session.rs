@@ -104,6 +104,7 @@ impl BoundRequest<'_> {
             &opt(self.prompt),
             &opt(self.max_age),
             &opt(request.resource.as_ref().map(Audience::as_str)),
+            &opt(request.dpop_jkt.as_deref()),
         ];
         let mut mac = hmac::Context::with_key(self.key);
         mac.update(domain);
@@ -288,7 +289,7 @@ impl OidcState {
                 return Ok(AuthorizeStep::RequireLogin(LoginPrompt {
                     reauthenticate: session.is_some() && subject.is_some(),
                     acr_values: request.acr_values.clone(),
-                    federated_refused: session.is_some_and(|session| !client.accepts(&session.amr)),
+                    method_refused: session.is_some_and(|session| !client.accepts(&session.amr)),
                     binding: format!("{id}.{}", bound.seal(LOGIN_DOMAIN, &id, nanos(now))),
                 }));
             }
@@ -370,6 +371,7 @@ impl OidcState {
             sid: Some(session.session_id.clone()),
             locale: request.locale.clone().unwrap_or(subject.locale),
             resource: request.resource.clone(),
+            dpop_jkt: request.dpop_jkt.clone(),
         };
         issue(self, realm, &code, grant, now).await?;
         let event = record("oauth.authorize", AuditOutcome::Allow, "code_issued");

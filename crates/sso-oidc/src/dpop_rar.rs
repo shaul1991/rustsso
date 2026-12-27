@@ -8,12 +8,15 @@
 //! [`AuthorizationDetails`] turns the JSON a client sends into typed values a policy engine
 //! can be asked about. It grants nothing: no endpoint of this crate issues them.
 
+use std::fmt;
+
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, ED25519, UnparsedPublicKey};
 use axum::http::HeaderMap;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::de::{DeserializeOwned, IgnoredAny};
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sso_crypto::hash::{constant_time_eq, sha256};
 use sso_crypto::{SigningAlgorithm, VerifyingKey};
@@ -230,10 +233,9 @@ const MAX_VALUES: usize = 32;
 const MAX_VALUE_LEN: usize = 255;
 
 /// One object of `authorization_details`, with the common members of RFC 9396 §2.2. Any
-/// other member, a repeated one, and one of another JSON type are refused; nothing in it
-/// nests, so its depth is fixed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// other member, a repeated one, one of another JSON type, `null` included, and an array in
+/// place of the object are refused; nothing in it nests, so its depth is fixed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthorizationDetail {
     #[serde(rename = "type")]
     pub kind: String,
@@ -245,6 +247,50 @@ pub struct AuthorizationDetail {
     pub datatypes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier: Option<String>,
+}
+
+/// The members of an [`AuthorizationDetail`]. What `derive` makes of them would also take
+/// their values by position, from an array.
+#[derive(Deserialize)]
+#[serde(remote = "AuthorizationDetail", deny_unknown_fields)]
+struct Members {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default, deserialize_with = "not_null")]
+    locations: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "not_null")]
+    actions: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "not_null")]
+    datatypes: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "not_null")]
+    identifier: Option<String>,
+}
+
+/// A member that is there has a value: `null` is not one.
+fn not_null<'de, D, T>(member: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(member).map(Some)
+}
+
+impl<'de> Deserialize<'de> for AuthorizationDetail {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> Visitor<'de> for Object {
+            type Value = AuthorizationDetail;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an authorization detail object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, members: A) -> Result<Self::Value, A::Error> {
+                Members::deserialize(MapAccessDeserializer::new(members))
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
 }
 
 impl AuthorizationDetail {
@@ -510,11 +556,13 @@ pub(crate) mod tests {
         let many = |n: usize| vec![r#"{"type":"mcp_tool"}"#; n].join(",");
         assert!(details(&format!("[{}]", many(16))).is_ok());
         assert!(details(&one(r#""actions":["read"]"#)).is_ok());
-        let whole = r#"|null|[]|{"type":"mcp_tool"}|[{"actions":["read"]}]|[{"type":"other"}]"#;
+        let whole = r#"|null|[]|{"type":"mcp_tool"}|[{"actions":["read"]}]|[{"type":"other"}]|
+            [["mcp_tool"]]|[["mcp_tool",null,["read"],null,null]]|[{"type":"mcp_tool"},["mcp_tool"]]"#;
         // Among them a repeated member, spelled plainly or escaped.
         let members = r#""type":"payment_initiation"|"actions":["read"],"actions":["write"]|
             "actions":["read"],"\u0061ctions":["write"]|"amount":"5000"|"actions":[]|"actions":"read"|
-            "actions":[["read"]]|"actions":[""]|"datatypes":["a\u0000b"]|"identifier":{"a":{"b":1}}|
+            "actions":[["read"]]|"actions":[""]|"actions":null|"locations":null|
+            "datatypes":null|"identifier":null|"actions":[null]|"datatypes":["a\u0000b"]|"identifier":{"a":{"b":1}}|
             "locations":["http://mcp.example.com/"]|"locations":["not a uri"]"#;
         let limits = [
             format!("[{}]", many(17)),

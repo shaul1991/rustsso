@@ -234,6 +234,18 @@ impl<'t> PgScimStore<'t> {
         .await?)
     }
 
+    /// [`Self::get_group`], locked until the transaction ends: whoever else is about to change
+    /// the group waits, and then reads what this transaction made of it.
+    pub async fn lock_group_row(&mut self, id: Uuid) -> Result<Option<ScimGroup>> {
+        Ok(sqlx::query_as(
+            "SELECT id, external_id, display_name, active, created_at, updated_at \
+             FROM scim_groups WHERE realm_id = app_realm_id() AND id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *self.conn)
+        .await?)
+    }
+
     /// A page of the live groups, ordered by name. `offset` is `startIndex - 1`.
     pub async fn list_groups(&mut self, offset: u32, limit: u32) -> Result<Vec<ScimGroup>> {
         Ok(self.find_groups(None, None, offset, limit).await?.0)

@@ -118,7 +118,7 @@ impl Harness {
                  backchannel_logout_uri, allowed_scopes, region_policy_json, auth_methods, \
                  config_sha256) \
              VALUES ($1, $2, 'first_party', 'api:' || $1, $3, $4, \
-                 '{openid,orders:read,orders:write}', $5, '{passkey}', repeat('0', 64))",
+                 '{openid,orders:read,orders:write}', $5, '{password,passkey}', repeat('0', 64))",
         )
         .bind(&id)
         .bind(REALM)

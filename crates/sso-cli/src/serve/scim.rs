@@ -697,6 +697,13 @@ async fn live_group(call: &mut Call<'_>, id: &str) -> Result<ScimGroup, Refusal>
     group.filter(|group| group.active).ok_or(NOT_FOUND)
 }
 
+/// [`live_group`], for a change: nobody else changes it until this request is through, so
+/// what is written back is made of what is true now.
+async fn locked_group(call: &mut Call<'_>, id: &str) -> Result<ScimGroup, Refusal> {
+    let group = call.store().lock_group_row(resource_id(id)?).await?;
+    group.filter(|group| group.active).ok_or(NOT_FOUND)
+}
+
 /// `displayName` and `externalId` of a group.
 fn group_names(body: &Map<String, Value>) -> Result<(String, Option<String>), Refusal> {
     let needed = "displayName is required";
@@ -749,7 +756,10 @@ async fn replace_group(
     body: Bytes,
 ) -> Reply {
     let mut call = state.allow(&realm, &headers, ScimScope::Write).await?;
-    let (body, id) = (message(&body, GROUP)?, live_group(&mut call, &id).await?.id);
+    let (body, id) = (
+        message(&body, GROUP)?,
+        locked_group(&mut call, &id).await?.id,
+    );
     let (name, external) = group_names(&body)?;
     let ids = members(&mut call, body.get("members").unwrap_or(&json!([]))).await?;
     call.store()
@@ -774,7 +784,7 @@ async fn patch_group(
 ) -> Reply {
     let mut call = state.allow(&realm, &headers, ScimScope::Write).await?;
     let operations = operations(&body)?;
-    let group = live_group(&mut call, &id).await?;
+    let group = locked_group(&mut call, &id).await?;
     let id = group.id;
     let (mut name, mut external) = (group.display_name, group.external_id);
     for operation in operations {
@@ -825,7 +835,7 @@ async fn patch_group(
 
 async fn delete_group(State(state): St, Path((realm, id)): Resource, headers: HeaderMap) -> Reply {
     let mut call = state.allow(&realm, &headers, ScimScope::Write).await?;
-    let id = live_group(&mut call, &id).await?.id;
+    let id = locked_group(&mut call, &id).await?.id;
     call.store().deactivate_group(id).await?;
     let event = ("scim.group_deleted", None, json!({ "group_id": id }));
     call.done(Some(event), StatusCode::NO_CONTENT, None).await

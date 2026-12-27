@@ -105,7 +105,7 @@ dc up -d rustsso-postgres
 deploy/apply-migrations.sh
 ```
 
-`apply-migrations.sh`는 다시 실행해도 안전하다. `migrations/*.sql`을 `rustsso_owner`로, 파일마다 한 트랜잭션(`ON_ERROR_STOP`, `lock_timeout=5s`)으로 적용하고, `sso_storage::run_migrations`(sqlx)와 같은 `_sqlx_migrations` 기록(SHA-384 체크섬)을 남긴다. 이어서 `jti` 저장소를 만들고, 두 런타임 롤의 로그인 비밀번호를 `.env.auth` 값으로 맞춘 뒤, 결과를 검사한다. `assert_legal_hold_vault_isolated()`를 실행하고, 세 그룹 롤의 테이블 단위 권한과 컬럼 단위 권한(`audit_events`의 `INSERT` 9개 컬럼 포함)이 마이그레이션 `0001`~`0007`이 준 것과 정확히 같은지, RLS 대상 테이블이 모두 활성(`relrowsecurity`)이면서 강제(`relforcerowsecurity`)인지, 롤 속성·멤버십·소유자가 맞는지 본다. 권한이 하나 많아도 하나 적어도 어긋난 항목을 출력하고 0이 아닌 값으로 끝난다. 테이블이나 권한을 더하는 마이그레이션을 추가할 때는 이 검사도 함께 고친다.
+`apply-migrations.sh`는 다시 실행해도 안전하다. `migrations/*.sql`을 `rustsso_owner`로, 파일마다 한 트랜잭션(`ON_ERROR_STOP`, `lock_timeout=5s`)으로 적용하고, `sso_storage::run_migrations`(sqlx)와 같은 `_sqlx_migrations` 기록(SHA-384 체크섬)을 남긴다. 이어서 `jti` 저장소를 만들고, 두 런타임 롤의 로그인 비밀번호를 `.env.auth` 값으로 맞춘 뒤, 결과를 검사한다. `assert_legal_hold_vault_isolated()`를 실행하고, 세 그룹 롤의 테이블 단위 권한과 컬럼 단위 권한(`audit_events`의 `INSERT` 9개 컬럼 포함)이 마이그레이션 `0001`~`0007`이 준 것과 정확히 같은지, RLS 대상 테이블이 모두 활성(`relrowsecurity`)이면서 강제(`relforcerowsecurity`)인지, 롤 속성·멤버십·소유자가 맞는지 본다. 권한이 하나 많아도 하나 적어도 어긋난 항목을 출력하고 0이 아닌 값으로 끝난다. 소유자가 아닌 롤이 `WITH GRANT OPTION`으로 받은 테이블·컬럼 권한이 있어도 마찬가지다. 테이블이나 권한을 더하는 마이그레이션을 추가할 때는 이 검사도 함께 고친다.
 
 `0005_totp_mfa.sql`은 TOTP 2단계 인증 등록 테이블(`totp_enrollments`)을, `0006_user_portal_sessions.sql`은 최종 사용자 포털 세션과 가입 초대 테이블(`user_portal_sessions`, `realm_signup_invites`)을 더한다. 셋 다 강제 RLS이고 `rustsso_app`만 `SELECT`·`INSERT`·`UPDATE`할 수 있다. 테이블이 있다고 기능이 켜지는 것은 아니다. 운영자 TOTP에는 admin 리스너와 `RUSTSSO_TOTP_ENCRYPTION_KEY`가 필요하고, 포털에는 `RUSTSSO_PORTAL_ENABLED`가 필요하다. 이 디렉터리의 compose는 둘 다 설정하지 않는다.
 

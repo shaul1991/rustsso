@@ -78,8 +78,16 @@ fn verify(token: &str, keys: &[VerifyingKey]) -> Result<ReceivedSet, SsfError> {
 }
 
 fn sign(subject: Subject, event: SsfEvent) -> Result<SignedSet, SsfError> {
+    sign_for(&stream(), subject, event)
+}
+
+fn sign_for(
+    stream: &SsfStreamConfig,
+    subject: Subject,
+    event: SsfEvent,
+) -> Result<SignedSet, SsfError> {
     let (signer, _) = signer(SigningAlgorithm::EdDsa);
-    SetBuilder::new(subject, event).sign(&signer, &stream(), at(T))
+    SetBuilder::new(subject, event).sign(&signer, stream, at(T))
 }
 
 #[test]
@@ -451,6 +459,8 @@ async fn push(
 ) -> (SsfDeliveryReceipt, Vec<(String, Vec<u8>)>) {
     let (url, received) = receiver(statuses).await;
     let mut stream = stream();
+    // The stream the SET was signed for, with an endpoint of the test.
+    stream.generation = set.generation;
     stream.endpoint = SsfPushEndpoint::loopback_test(&url, auth).unwrap();
     let dispatcher = WebhookDispatcher::new(LoopbackHttpTransport);
     let dispatcher = dispatcher.with_retry(3, Duration::from_millis(1));
@@ -528,7 +538,9 @@ impl WebhookTransport for &Recording {
 
 #[tokio::test]
 async fn a_push_goes_nowhere_but_to_the_enabled_stream_it_was_signed_for() {
-    let (set, posted) = (sign(user(SUB), REVOKED).unwrap(), Recording::default());
+    let mut target = stream();
+    let set = sign_for(&target, user(SUB), REVOKED).unwrap();
+    let posted = Recording::default();
     let transmitter = SsfPushTransmitter::new(WebhookDispatcher::new(&posted));
     for url in "http://receiver.example.com/|https://user:pw@receiver.example.com/|\
         https://127.0.0.1/|https://10.0.0.5/|https://169.254.169.254/latest/meta-data/|\
@@ -536,12 +548,14 @@ async fn a_push_goes_nowhere_but_to_the_enabled_stream_it_was_signed_for() {
         .split('|')
     {
         let refused = match stream_of("main", "stream-1", url, ALL) {
-            Ok(stream) => transmitter.push(&stream, &set, at(T)).await.unwrap_err(),
+            Ok(mut stream) => {
+                stream.generation = set.generation;
+                transmitter.push(&stream, &set, at(T)).await.unwrap_err()
+            }
             Err(refused) => refused,
         };
         assert!(matches!(refused, SsfError::Endpoint(_)), "{url}");
     }
-    let mut target = stream();
     for status in [StreamStatus::Paused, StreamStatus::Disabled] {
         target.status = status;
         let refused = transmitter.push(&target, &set, at(T)).await;
@@ -552,15 +566,56 @@ async fn a_push_goes_nowhere_but_to_the_enabled_stream_it_was_signed_for() {
         let refused = transmitter.push(&other, &set, at(T)).await;
         assert_eq!(refused, Err(SsfError::StreamMismatch));
     }
-    let other = stream_of("main", "stream-1", URL, "credential-change").unwrap();
+    let mut other = stream_of("main", "stream-1", URL, "credential-change").unwrap();
+    other.generation = set.generation;
     let refused = transmitter.push(&other, &set, at(T)).await;
     assert_eq!(refused, Err(SsfError::NotSubscribed));
     assert!(posted.0.lock().unwrap().is_empty());
 
-    let receipt = transmitter.push(&stream(), &set, at(T)).await.unwrap();
+    target.status = StreamStatus::Enabled;
+    let receipt = transmitter.push(&target, &set, at(T)).await.unwrap();
     assert_eq!(receipt.outcome, DeliveryOutcome::Accepted);
     let seen = posted.0.lock().unwrap().clone();
     assert_eq!(seen, ["93.184.216.34:8443 true 93.184.216.34"]);
+}
+
+#[tokio::test]
+async fn a_set_that_waited_for_one_stream_does_not_go_to_the_next_of_that_id() {
+    let posted = Recording::default();
+    let transmitter = SsfPushTransmitter::new(WebhookDispatcher::new(&posted));
+    let mut manager = SsfStreamManager::new(realm("main"));
+    manager.add(stream()).unwrap();
+    let queued = sign_for(manager.get("stream-1").unwrap(), user(SUB), REVOKED).unwrap();
+
+    // Another receiver under the same realm and id, and then one that is the same in every
+    // word: what was queued before it was set up is not for it either.
+    let elsewhere = "https://93.184.216.35/events";
+    let endpoint = SsfPushEndpoint::new(elsewhere, PushAuth::None).unwrap();
+    let kinds = [EventType::SessionRevoked];
+    let other = "https://other.example.com";
+    let other = SsfStreamConfig::new(realm("main"), "stream-1", endpoint, other, kinds).unwrap();
+    let mut last = 0;
+    for next in [other, stream()] {
+        assert!(next.generation > last);
+        last = next.generation;
+        manager.remove("stream-1").unwrap();
+        manager.add(next).unwrap();
+        let current = manager.get("stream-1").unwrap();
+        let refused = transmitter.push(current, &queued, at(T)).await;
+        assert_eq!(refused, Err(SsfError::StreamMismatch));
+    }
+    // Nor to another audience, whatever its number is.
+    let mut current = stream();
+    current.generation = queued.generation;
+    current.audience = "https://other.example.com".to_owned();
+    let refused = transmitter.push(&current, &queued, at(T)).await;
+    assert_eq!(refused, Err(SsfError::StreamMismatch));
+    assert!(posted.0.lock().unwrap().is_empty());
+
+    let current = manager.get("stream-1").unwrap();
+    let fresh = sign_for(current, user(SUB), REVOKED).unwrap();
+    let receipt = transmitter.push(current, &fresh, at(T)).await.unwrap();
+    assert_eq!(receipt.outcome, DeliveryOutcome::Accepted);
 }
 
 #[test]

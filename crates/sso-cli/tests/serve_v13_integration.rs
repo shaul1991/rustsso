@@ -392,6 +392,40 @@ impl Site {
         count.fetch_one(&mut *tx).await.unwrap()
     }
 
+    /// Lets no `event` of the operators' realm into the audit log until
+    /// [`Self::accept_events`].
+    async fn refuse_event(&self, event: &str) {
+        let name = self.trigger();
+        let realm = &self.admin;
+        let sql = format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'the test refuses this event'; END $$; \
+             CREATE TRIGGER {name} BEFORE INSERT ON audit_events FOR EACH ROW \
+                 WHEN (NEW.realm_id = '{realm}' AND NEW.event_type = '{event}') \
+                 EXECUTE FUNCTION {name}();"
+        );
+        let sql = sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
+        sql.execute(&self.owner).await.unwrap();
+    }
+
+    async fn accept_events(&self) {
+        let name = self.trigger();
+        let sql = format!("DROP TRIGGER {name} ON audit_events; DROP FUNCTION {name}();");
+        let sql = sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
+        sql.execute(&self.owner).await.unwrap();
+    }
+
+    fn trigger(&self) -> String {
+        format!("refuse_{}", self.admin.replace('-', "_"))
+    }
+
+    /// `kid` and state of the keys of the operators' realm in the database.
+    async fn keys(&self) -> Vec<(String, String)> {
+        let keys = "SELECT kid, state FROM realm_signing_keys WHERE realm_id = $1 ORDER BY kid";
+        let keys = sqlx::query_as(keys).bind(&self.admin);
+        keys.fetch_all(&self.owner).await.unwrap()
+    }
+
     /// The first operator: enrolled with a bootstrap token, and signed in.
     async fn operator(&self, server: &Server) -> Session {
         let (page, passkey) = ((server.admin, ADMIN_ORIGIN), SoftPasskey::new(ADMIN_ORIGIN));
@@ -1079,7 +1113,8 @@ async fn an_mcp_client_is_authorized_across_two_instances() {
     let device = &discovery["device_authorization_endpoint"];
     assert_eq!(device, &endpoint("device_authorization"));
 
-    // Pushed to one instance, authorized at the other, redeemed at the first.
+    // Pushed to one instance with a proof of a key, authorized at the other, redeemed at the
+    // first, and with that key only.
     let wanted = site.wanted();
     let pairs: Vec<_> = wanted.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let foreign: Vec<_> = pairs
@@ -1097,8 +1132,15 @@ async fn an_mcp_client_is_authorized_across_two_instances() {
         .collect();
     let refused = site.send(&one, "par", &foreign).await;
     refused.refused(400, "invalid_target");
-    let pushed = site.send(&one, "par", &pairs).await;
+    let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let (proof, _) = prove(&key, &endpoint("par"));
+    let pushed = site.send_with(&one, "par", &pairs, Some(&proof)).await;
     assert_eq!(pushed.status, 201, "{}", pushed.body);
+    let stored = "SELECT payload::text FROM ephemeral_state_entries \
+                  WHERE realm_id = $1 AND payload::text LIKE '%dpop_jkt%'";
+    let stored = sqlx::query_scalar::<_, String>(stored).bind(&site.eco);
+    let stored = stored.fetch_all(&site.owner).await.unwrap();
+    assert_eq!(stored.len(), 1);
     let request_uri = pushed.body["request_uri"].as_str().unwrap();
     let ask = [
         ("client_id", site.client.as_str()),
@@ -1131,8 +1173,8 @@ async fn an_mcp_client_is_authorized_across_two_instances() {
         ("code_verifier", VERIFIER),
         ("resource", &site.api),
     ];
-    let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
     let (proof, thumbprint) = prove(&key, &endpoint("token"));
+    assert!(stored[0].contains(&thumbprint), "{stored:?}");
     let tokens = site.send_with(&two, "token", &redeem, Some(&proof)).await;
     assert_eq!(tokens.status, 200, "{}", tokens.body);
     assert_eq!(tokens.body["token_type"], "DPoP");
@@ -1167,12 +1209,22 @@ async fn an_mcp_client_is_authorized_across_two_instances() {
     waiting.refused(400, "authorization_pending");
     let path = format!("/auth/v1/realms/{}/device", site.eco);
     let user_code = opened.body["user_code"].as_str().unwrap();
+    let stored = "SELECT concat_ws(' ', state_key, payload) FROM ephemeral_state_entries \
+                  WHERE realm_id = $1 AND namespace = 'device_code'";
+    let stored = sqlx::query_scalar::<_, String>(stored).bind(&site.eco);
+    let stored = stored.fetch_all(&site.owner).await.unwrap();
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    let plain = URL_SAFE_NO_PAD.encode(sha256(user_code.as_bytes()));
+    for entry in stored {
+        assert!(!entry.contains(user_code) && !entry.contains(&plain));
+    }
     let shown = format!("{path}?user_code={user_code}");
     get(two.public, &shown, None)
         .await
         .refused(401, "unauthenticated");
     let shown = get(two.public, &shown, Some(&who)).await;
     assert_eq!(shown.body["client_id"], site.client, "{}", shown.body);
+    assert_eq!(shown.body["user_code"], user_code, "{}", shown.body);
     let answer = json!({ "user_code": user_code, "approve": true });
     let stranger = post((two.public, ADMIN_ORIGIN), &path, Some(&who), &answer).await;
     assert_eq!(stranger.status, 403, "{}", stranger.body);
@@ -1205,6 +1257,7 @@ async fn an_mcp_client_is_authorized_across_two_instances() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "one life of the keys, over restarts")]
 async fn two_instances_have_one_count_and_one_set_of_keys() {
     let site = Site::full().await;
     let (one, two) = (site.start_after_bootstrap(), site.start());
@@ -1222,6 +1275,16 @@ async fn two_instances_have_one_count_and_one_set_of_keys() {
         assert_eq!(answer.status, status, "{}", answer.body);
         assert_eq!(answer.headers.contains_key("retry-after"), status == 429);
     }
+    // The table does not say who asked.
+    let counted = "SELECT bucket_key FROM auth_rate_limit_buckets WHERE realm_id = ANY ($1)";
+    let counted =
+        sqlx::query_scalar::<_, String>(counted).bind([&site.admin, &site.eco].map(String::clone));
+    let counted = counted.fetch_all(&site.owner).await.unwrap();
+    assert_ne!(counted, Vec::<String>::new());
+    for key in counted {
+        let digest = key.split(':').nth(2).unwrap();
+        assert!(digest.len() == 43 && !key.contains("127.0.0.1"), "{key}");
+    }
     // What is not of the class goes on.
     let machine = [("grant_type", "client_credentials"), ("audience", "api:x")];
     let machine = site.send(&two, "token", &machine).await;
@@ -1230,8 +1293,20 @@ async fn two_instances_have_one_count_and_one_set_of_keys() {
     let before = kids(&one, &site.admin).await;
     assert_eq!((before.len(), &before), (1, &kids(&two, &site.admin).await));
     let page = (one.admin, ADMIN_ORIGIN);
-    let rotated = post(page, "/admin/v1/keys/rotate", Some(&operator), &json!({})).await;
+    let rotate = "/admin/v1/keys/rotate";
+    // A rotation that cannot be recorded does not happen, here or in the database.
+    site.refuse_event("admin.keys.rotated").await;
+    let failed = post(page, rotate, Some(&operator), &json!({})).await;
+    assert!(failed.status >= 500, "{} {}", failed.status, failed.body);
+    assert_eq!(
+        site.keys().await,
+        [(before[0].clone(), "active".to_owned())]
+    );
+    assert_eq!(kids(&one, &site.admin).await, before);
+    site.accept_events().await;
+    let rotated = post(page, rotate, Some(&operator), &json!({})).await;
     assert_eq!(rotated.status, 200, "{}", rotated.body);
+    assert_eq!(site.events(&site.admin, "admin.keys.rotated").await, 1);
     let new = rotated.body["new_active_kid"].as_str().unwrap().to_owned();
     let deadline = Instant::now() + Duration::from_secs(20);
     while !kids(&two, &site.admin).await.contains(&new) {
@@ -1241,21 +1316,134 @@ async fn two_instances_have_one_count_and_one_set_of_keys() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    // And they outlive both.
+    // And they outlive both: all of them are published, listed and can be retired.
     drop((one, two));
-    let after = kids(&site.start(), &site.admin).await;
+    let old = &before[0];
+    let server = site.start();
+    let after = kids(&server, &site.admin).await;
     assert!(
-        after.contains(&new) && after.contains(&before[0]),
+        after.len() == 2 && after.contains(&new) && after.contains(old),
         "{after:?}"
     );
-    let raw = "SELECT count(*) FROM realm_signing_keys WHERE realm_id = $1";
-    let mut tx = begin_realm_tx(&site.app, &site.admin).await.unwrap();
-    let rows: i64 = sqlx::query_scalar(raw)
-        .bind(&site.admin)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-    assert_eq!(rows, 2);
+    let listed = async |server: &Server| {
+        let answer = get(server.admin, "/admin/v1/keys/jwks-status", Some(&operator)).await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let keys = answer.body["keys"].as_array().unwrap().iter();
+        let row = |key: &Value| {
+            assert!(key["created_at"].is_string(), "{key}");
+            assert_eq!(key["rotated_at"].is_null(), key["state"] == "active");
+            ["kid", "state"].map(|name| key[name].as_str().unwrap().to_owned())
+        };
+        keys.map(row).collect::<Vec<_>>()
+    };
+    let state = |kid: &str, state: &str| [kid.to_owned(), state.to_owned()];
+    let both = [state(old, "verify_only"), state(&new, "active")];
+    assert_eq!(listed(&server).await, both);
+    let page = (server.admin, ADMIN_ORIGIN);
+    let retire = |kid: &str| format!("/admin/v1/keys/{kid}/retire");
+    for (kid, error) in [
+        (&**old, "grace_window_open"),
+        (&new, "cannot_retire_active_key"),
+    ] {
+        let refused = post(page, &retire(kid), Some(&operator), &json!({})).await;
+        refused.refused(409, error);
+    }
+    drop(server);
+
+    let end_grace = "UPDATE realm_signing_keys SET rotated_at = now() - interval '2 hours', \
+                     grace_until = now() - interval '1 hour' WHERE realm_id = $1 AND kid = $2";
+    let end_grace = sqlx::query(end_grace).bind(&site.admin).bind(old);
+    end_grace.execute(&site.owner).await.unwrap();
+    let server = site.start();
+    let page = (server.admin, ADMIN_ORIGIN);
+    assert_eq!(kids(&server, &site.admin).await, std::slice::from_ref(&new));
+    site.refuse_event("admin.keys.retired").await;
+    let failed = post(page, &retire(old), Some(&operator), &json!({})).await;
+    assert!(failed.status >= 500, "{} {}", failed.status, failed.body);
+    assert_eq!(listed(&server).await, both);
+    site.accept_events().await;
+    let retired = post(page, &retire(old), Some(&operator), &json!({})).await;
+    assert_eq!(retired.status, 200, "{}", retired.body);
+    assert_eq!(retired.body["published_jwks_count"], 1);
+    assert_eq!(site.events(&site.admin, "admin.keys.retired").await, 1);
+    let again = post(page, &retire(old), Some(&operator), &json!({})).await;
+    again.refused(409, "already_retired");
+    let ended = [state(old, "retired"), state(&new, "active")];
+    assert_eq!(listed(&server).await, ended);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_that_is_off_uses_up_no_limit() {
+    let site = Site::full().await;
+    site.bootstrap();
+    let one = json!({ "max_requests": 1, "window_secs": 3600 });
+    let one = json!({ "per_ip": one, "per_account": one });
+    let limits = json!({ "limits": { "oauth_token": one, "auth_mfa": one } }).to_string();
+    let changes = [(MCP, None), (LIMITS_CONFIG, Some(&*limits))];
+    let server = site
+        .try_start(&changes)
+        .unwrap_or_else(|said| panic!("{said:?}"));
+    for _ in 0..3 {
+        for endpoint in ["par", "device_authorization"] {
+            let absent = site.send(&server, endpoint, &[("client_id", "x")]).await;
+            assert_eq!(absent.status, 404, "{}", absent.body);
+        }
+        let page = format!("/auth/v1/realms/{}/device", site.eco);
+        assert_eq!(get(server.public, &page, None).await.status, 404);
+    }
+    let machine = [("grant_type", "client_credentials"), ("audience", "api:x")];
+    for status in [401, 429] {
+        let answer = site.send(&server, "token", &machine).await;
+        assert_eq!(answer.status, status, "{}", answer.body);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_changes_of_one_group_at_once_are_both_kept() {
+    const GROUP: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
+    const PATCH: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
+    let site = Site::full().await;
+    let server = site.start_after_bootstrap();
+    let writer = &site.scim[0];
+    let group = json!({ "schemas": [GROUP], "displayName": "Staff", "externalId": "g-1" });
+    let made = site
+        .scim(&server, (Method::POST, "Groups"), writer, Some(group))
+        .await;
+    assert_eq!(made.status, 201, "{}", made.body);
+    let id = made.body["id"].as_str().unwrap();
+    let team = format!("Groups/{id}");
+
+    // Both are under way before either can write: the row is held until both wait for it.
+    let mut holder = site.owner.begin().await.unwrap();
+    let hold = "SELECT FROM scim_groups WHERE id = $1::uuid FOR UPDATE";
+    let hold = sqlx::query(hold).bind(id).execute(&mut *holder);
+    assert_eq!(hold.await.unwrap().rows_affected(), 1);
+    let patch = |path: &str, value: &str| {
+        let change = json!({ "schemas": [PATCH], "Operations": [
+            { "op": "replace", "path": path, "value": value } ] });
+        site.scim(&server, (Method::PATCH, &team), writer, Some(change))
+    };
+    let release = async {
+        let waiting = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                       AND datname = current_database() AND query LIKE '%scim_groups%'";
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while sqlx::query_scalar::<_, i64>(waiting)
+            .fetch_one(&site.owner)
+            .await
+            .unwrap()
+            < 2
+        {
+            assert!(Instant::now() < deadline, "the two did not wait");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        holder.rollback().await.unwrap();
+    };
+    let (named, numbered) = (patch("displayName", "Crew"), patch("externalId", "g-2"));
+    let (named, numbered, ()) = tokio::join!(named, numbered, release);
+    assert_eq!((named.status, numbered.status), (200, 200));
+    let read = site.scim(&server, (Method::GET, &team), writer, None).await;
+    let kept = (&read.body["displayName"], &read.body["externalId"]);
+    assert_eq!(kept, (&json!("Crew"), &json!("g-2")), "{}", read.body);
 }
 
 #[tokio::test(flavor = "multi_thread")]

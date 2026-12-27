@@ -375,6 +375,9 @@ fn read_secret(dir: &Path, file: &str) -> Result<Zeroizing<Vec<u8>>, ServeError>
     })
 }
 
+/// Keys the digests that name a subject, a client address or a user code.
+const SUBJECT_DIGEST_KEY_FILE: &str = "subject-digest.key";
+
 /// A key of at least [`MIN_KEY_BYTES`] bytes that is not a placeholder, taken as it is in
 /// the file.
 fn read_hmac_key(dir: &Path, file: &str) -> Result<SecretBytes, ServeError> {
@@ -484,7 +487,7 @@ impl ServeKeys {
         Ok(Self {
             realms: loaded,
             re_enrollment: read_hmac_key(secrets_dir, "re-enrollment.key")?,
-            subject_digest: read_hmac_key(secrets_dir, "subject-digest.key")?,
+            subject_digest: read_hmac_key(secrets_dir, SUBJECT_DIGEST_KEY_FILE)?,
         })
     }
 }

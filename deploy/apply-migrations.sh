@@ -237,6 +237,25 @@ FROM (SELECT g.*, a.attname,
         AND g.held IS NOT DISTINCT FROM g.wanted) AS columns
 WHERE column_held IS DISTINCT FROM column_wanted
 UNION ALL
+-- No migration gives anybody a privilege to pass on, and none of the comparisons above sees
+-- it: to the holder itself such a grant looks like any other. Whoever holds it, on a table,
+-- view or sequence as a whole or on one column.
+SELECT format('%s must not have %s on %s.%s WITH GRANT OPTION',
+              CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(g.grantee) END,
+              g.privilege, n.nspname, g.name)
+FROM (SELECT c.relnamespace, c.relowner, c.relname::text AS name, acl.grantee,
+             acl.privilege_type AS privilege
+      FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) AS acl
+      WHERE acl.is_grantable
+      UNION ALL
+      SELECT c.relnamespace, c.relowner, format('%s.%s', c.relname, a.attname), acl.grantee,
+             acl.privilege_type
+      FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND NOT a.attisdropped
+      CROSS JOIN LATERAL aclexplode(a.attacl) AS acl
+      WHERE acl.is_grantable) AS g
+JOIN pg_namespace n ON n.oid = g.relnamespace
+WHERE n.nspname IN ('public', 'rustsso_oidc') AND g.grantee <> g.relowner
+UNION ALL
 SELECT format('%s.%s must have row-level security both enabled and forced', schema, name)
 FROM tables
 WHERE schema = 'public' AND NOT protected

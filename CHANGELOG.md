@@ -8,10 +8,10 @@ v1.2(AI 네이티브 OAuth, 여러 인스턴스, 엣지, 첫 운영자)와 v1.3(
 
 ### 추가 — v1.2
 
-- **MCP용 OAuth 2.1** (`RUSTSSO_MCP_OAUTH_ENABLED`): PAR(RFC 9126), Resource Indicators(RFC 8707), DPoP(RFC 9449), Device Authorization Grant(RFC 8628, `RUSTSSO_DEVICE_VERIFICATION_URI`), Protected Resource Metadata(RFC 9728, `RUSTSSO_PROTECTED_RESOURCES`). 기기 승인 API는 `/auth/v1/realms/{realm}/device`다.
-- **여러 인스턴스** (`RUSTSSO_HA_PG_STORE_ENABLED`): 인가 코드, 동의, PAR, 기기 코드, DPoP `jti`, 외부 로그인 상태, 속도 카운터를 PostgreSQL에 둔다. `RUSTSSO_SIGNING_KEY_ENCRYPTION_KEY`를 더하면 서명 키를 AES-256-GCM으로 암호화해 DB에 두고, 회전이 재시작과 다른 인스턴스에 이어진다.
+- **MCP용 OAuth 2.1** (`RUSTSSO_MCP_OAUTH_ENABLED`): PAR(RFC 9126), Resource Indicators(RFC 8707), DPoP(RFC 9449), Device Authorization Grant(RFC 8628, `RUSTSSO_DEVICE_VERIFICATION_URI`), Protected Resource Metadata(RFC 9728, `RUSTSSO_PROTECTED_RESOURCES`). 기기 승인 API는 `/auth/v1/realms/{realm}/device`다. PAR의 `DPoP` 헤더나 `dpop_jkt`로 정한 키는 인가 코드까지 이어져, 같은 키의 증명 없이는 코드를 토큰으로 바꿀 수 없다. `RUSTSSO_DEVICE_VERIFICATION_URI`가 없으면 `device_authorization` 경로는 404다.
+- **여러 인스턴스** (`RUSTSSO_HA_PG_STORE_ENABLED`): 인가 코드, 동의, PAR, 기기 코드, DPoP `jti`, 외부 로그인 상태, 속도 카운터를 PostgreSQL에 둔다. `RUSTSSO_SIGNING_KEY_ENCRYPTION_KEY`를 더하면 서명 키를 AES-256-GCM으로 암호화해 DB에 두고, 회전이 재시작과 다른 인스턴스에 이어진다. 이때 키 변경과 감사 이벤트는 한 트랜잭션이라, 감사를 남기지 못하면 키도 바뀌지 않는다.
 - **Forward-Auth** (`RUSTSSO_FORWARD_AUTH_ENABLED`): Caddy·Traefik·nginx용 `GET /api/authz/forward-auth`. 규칙에 맞지 않으면 거부한다.
-- **요청 속도 제한** (`RUSTSSO_RATE_LIMIT_ENABLED`): 경로 분류와 클라이언트 주소별 제한. `X-Forwarded-For`는 `trusted_proxies`에 적은 프록시의 것만 믿는다.
+- **요청 속도 제한** (`RUSTSSO_RATE_LIMIT_ENABLED`): 경로 분류와 클라이언트 주소별 제한. `X-Forwarded-For`는 `trusted_proxies`에 적은 프록시의 것만 믿는다. DB에는 주소 대신 `subject-digest.key`로 만든 HMAC만 남는다.
 - **첫 운영자**: `rustsso bootstrap-admin`과 `/admin/v1/bootstrap/{start,finish}`. 토큰은 10분, 1회용이고 DB에는 SHA-256만 있다.
 - **가입 초대**: `rustsso invite create|list|revoke`, `GET`·`POST /admin/v1/realms/{realm}/invites`, `DELETE .../invites/{id}`, 콘솔 화면. 권한 `admin:invites:manage`.
 
@@ -26,6 +26,9 @@ v1.2(AI 네이티브 OAuth, 여러 인스턴스, 엣지, 첫 운영자)와 v1.3(
 ### 변경
 
 - refresh token을 쓸 때마다 그 시점의 클라이언트가 세션의 인증 방식을 받는지 다시 확인한다. 인증 문맥이 없는 이전 refresh token은 그대로 쓸 수 있다. **스위치와 무관하게 적용된다.**
+- 비밀번호로 로그인한 세션(`amr`에 `pwd`)은 `auth_methods`에 `password`가 있는 클라이언트만 받는다. 코드 발급, 코드 교환, refresh 모두에 적용된다. **스위치와 무관하게 적용된다.**
+- 코드를 토큰으로 바꿀 때 승인된 스코프가 그 시점의 `allowed_scopes`를 벗어나면 `invalid_scope`로 거부한다. **스위치와 무관하게 적용된다.**
+- `deploy/apply-migrations.sh`는 테이블이나 열에 `WITH GRANT OPTION`으로 준 권한이 있으면 종료 코드 1로 끝난다.
 - admin 리스너를 켠 배포에는 초대·조직·부트스트랩 경로가 함께 열린다.
 - `HostPorts`와 `AppParts`에 `platform`이 생겼고, SAML 제공자의 `key_pins`는 키를 등록하면 생략할 수 있다(라이브러리 사용자에게만 해당).
 - `apps/console`의 보안 설정 테스트에서 시간에 의존하던 대기를 상태 대기로 바꿨다.

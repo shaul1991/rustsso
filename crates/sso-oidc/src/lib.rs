@@ -114,16 +114,17 @@ pub fn router(state: OidcState) -> Router {
 /// The provider's routes except `GET /realms/{realm}/oauth2/authorize`: for a host that
 /// answers that one itself, through [`OidcState::authorize_step`].
 pub fn router_without_authorize(state: OidcState) -> Router {
-    let extensions = if state.inner().extensions {
-        Router::new()
-            .route("/realms/{realm}/oauth2/par", post(par_device::push))
-            .route(
+    let mut extensions = Router::new();
+    if state.inner().extensions {
+        extensions = extensions.route("/realms/{realm}/oauth2/par", post(par_device::push));
+        // Without a page to send the user to there is no device flow: no such route either.
+        if state.inner().device_verification_uri.is_some() {
+            extensions = extensions.route(
                 "/realms/{realm}/oauth2/device_authorization",
                 post(par_device::device_authorization),
-            )
-    } else {
-        Router::new()
-    };
+            );
+        }
+    }
     extensions
         .route(
             "/realms/{realm}/.well-known/openid-configuration",

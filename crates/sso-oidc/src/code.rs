@@ -100,6 +100,9 @@ pub(crate) struct CodeGrant {
     pub locale: String,
     /// RFC 8707: the API the tokens are for, if the request named one.
     pub resource: Option<Audience>,
+    /// RFC 9449 §10: the thumbprint of the only key that may redeem the code, if the
+    /// request named or proved one.
+    pub dpop_jkt: Option<String>,
 }
 
 impl CodeGrant {
@@ -123,6 +126,7 @@ impl CodeGrant {
                 .sum::<usize>()
             + self.sid.as_ref().map_or(0, String::len)
             + self.locale.len()
+            + self.dpop_jkt.as_ref().map_or(0, String::len)
             + self.resource.as_ref().map_or(0, |uri| uri.as_str().len())
     }
 }
@@ -414,6 +418,8 @@ struct StoredGrant {
     sid: Option<String>,
     locale: String,
     resource: Option<String>,
+    #[serde(default)]
+    dpop_jkt: Option<String>,
 }
 
 const GRANT: &str = "grant";
@@ -438,6 +444,7 @@ fn stored(name: String, realm: &str, grant: CodeGrant, now: OffsetDateTime) -> P
         sid: grant.sid,
         locale: grant.locale,
         resource: grant.resource.map(|uri| uri.as_str().to_owned()),
+        dpop_jkt: grant.dpop_jkt,
     };
     PushedRequest {
         request_uri: name,
@@ -469,6 +476,7 @@ fn restored(request: PushedRequest) -> Option<CodeGrant> {
         sid: grant.sid,
         locale: grant.locale,
         resource: grant.resource.map(Audience::new).transpose().ok()?,
+        dpop_jkt: grant.dpop_jkt,
     })
 }
 

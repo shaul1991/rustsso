@@ -80,7 +80,7 @@ rustsso serve      ─▶ SSF 수신자 (서명된 SET을 HTTPS로 push)
 
 | 모듈 | `serve`에서 하는 일 | 제한 |
 | --- | --- | --- |
-| `sso-oidc`의 확장 | `POST /oauth2/par`(RFC 9126), `resource` 매개변수(RFC 8707), DPoP로 묶인 토큰(RFC 9449), `POST /oauth2/device_authorization`(RFC 8628), `GET /.well-known/oauth-protected-resource`(RFC 9728). discovery 문서에 광고된다. RFC 8693 교환과 응답의 `iss`(RFC 9207)는 1.1부터 있던 것이고 스위치와 무관하다 | 꺼져 있으면 1.1과 같이 동작하고 새 매개변수는 무시한다. DPoP proof를 자원 서버 쪽에서 확인하는 일은 자원 서버의 몫이다. `authorization_details`(RFC 9396)는 타입만 있고 받지 않는다 |
+| `sso-oidc`의 확장 | `POST /oauth2/par`(RFC 9126), `resource` 매개변수(RFC 8707), DPoP로 묶인 토큰(RFC 9449, PAR에서 정한 키는 코드 교환까지 이어진다), `POST /oauth2/device_authorization`(RFC 8628, `RUSTSSO_DEVICE_VERIFICATION_URI`가 없으면 404), `GET /.well-known/oauth-protected-resource`(RFC 9728). discovery 문서에 광고된다. RFC 8693 교환과 응답의 `iss`(RFC 9207)는 1.1부터 있던 것이고 스위치와 무관하다 | 꺼져 있으면 1.1과 같이 동작하고 새 매개변수는 무시한다. DPoP proof를 자원 서버 쪽에서 확인하는 일은 자원 서버의 몫이다. `authorization_details`(RFC 9396)는 타입만 있고 받지 않는다 |
 | `serve::portal_oidc`의 기기 승인 | `GET`·`POST /auth/v1/realms/{realm}/device`: 로그인한 사용자가 기기 코드를 확인하고 승인하거나 거부한다. 포털의 세션·`Origin`·CSRF 검사를 그대로 받고, 세션마다 5분에 20번까지만 시도할 수 있다 | 화면은 없다. `RUSTSSO_DEVICE_VERIFICATION_URI`가 가리키는 페이지를 운영자가 만든다 |
 | `serve::forward_auth` | `GET /api/authz/forward-auth`: 규칙 파일에서 처음 맞는 규칙으로 판정한다. 200(`Remote-User` 등), 302(로그인으로), 401, 403. 맞는 규칙이 없으면 거부 | 프록시가 `X-Forwarded-*`를 덮어쓰고 클라이언트가 보낸 `Remote-*`를 지워야 한다. 세션 쿠키가 호스트 전용이라 포털 호스트의 경로만 보호된다 |
 | `serve::rate_limit` | 로그인, 가입, MFA·기기 코드, 토큰, 조회, `/admin/v1`의 요청 수를 클라이언트 주소별로 센다. 넘으면 429와 `Retry-After`, 저장소가 답하지 않으면 503 | 계정별 제한은 라이브러리에 있지만 `serve`는 계정을 알려 주지 않는다. `trusted_proxies`를 적지 않으면 프록시 뒤의 모두가 한 클라이언트다. PostgreSQL에 셀 때는 고정 창이다 |
@@ -103,7 +103,7 @@ rustsso serve      ─▶ SSF 수신자 (서명된 SET을 HTTPS로 push)
 | 요청 속도 카운터 | 기기 코드 입력의 세션별 시도 횟수 |
 | `RUSTSSO_SIGNING_KEY_ENCRYPTION_KEY`까지 있으면 서명 키(AES-256-GCM) | 그 키가 없을 때 회전된 서명 키 |
 
-DB 서명 키를 켜면 키가 없는 realm은 처음 한 번 `signing.pk8`을 가져오고, 그 뒤로는 DB가 기준이다. 파일을 바꿔도 서명 키는 바뀌지 않는다. 다른 인스턴스는 3초마다 확인하므로, 회전 직후 그동안은 새 `kid`로 서명된 토큰을 거부할 수 있다. 만료된 항목은 60초마다 지운다. `auth_rate_limit_buckets`의 행은 `rustsso_app`에 `DELETE` 권한이 없어 서버가 지우지 않는다. 운영자가 주기적으로 지운다.
+DB 서명 키를 켜면 키가 없는 realm은 처음 한 번 `signing.pk8`을 가져오고, 그 뒤로는 DB가 기준이다. 파일을 바꿔도 서명 키는 바뀌지 않는다. 다른 인스턴스는 3초마다 확인하므로, 회전 직후 그동안은 새 `kid`로 서명된 토큰을 거부할 수 있다. 회전·폐기와 그 감사 이벤트는 한 트랜잭션이라 감사를 남기지 못하면 키도 바뀌지 않는다. 만료된 항목은 60초마다 지운다. 속도 카운터의 클라이언트 주소와 기기 흐름의 `user_code`는 원문 대신 `subject-digest.key`로 만든 HMAC으로 저장하므로, 모든 인스턴스가 같은 파일을 써야 한다. `auth_rate_limit_buckets`의 행은 `rustsso_app`에 `DELETE` 권한이 없어 서버가 지우지 않는다. 운영자가 주기적으로 지운다.
 
 이 스위치는 연결 8개짜리 풀을 하나 더 쓴다. 인스턴스마다 최대 29개를 기준으로 `max_connections`를 정한다.
 
@@ -227,7 +227,7 @@ GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 - **`0007`의 테이블 8개도 같은 규칙.** `ephemeral_state_entries`, `realm_signing_keys`, `organizations`, `organization_domains`, `organization_memberships`, `scim_groups`, `scim_group_members`, `auth_rate_limit_buckets`는 `realm_isolation` 정책의 강제 RLS이고 `rustsso_app`만 쓴다. 행을 지울 수 있는 것은 `ephemeral_state_entries`와 `organization_domains`뿐이다. 서명 키는 AES-256-GCM 암호문만 저장한다. `0001`~`0007`을 적용한 데이터베이스의 테이블은 `_sqlx_migrations`와 `rustsso_oidc.nhi_jti_claims`를 포함해 40개다.
 - **전 테넌트 범위**(`app.tenant_scope = 'all'`)는 `rustsso_realm_admin` 멤버에게만 유효하다. `rustsso_app`은 그 값을 설정할 수는 있어도 멤버가 아니므로 효과가 없다.
 - **realm을 넘는 참조 차단.** 자식 행은 `realm_id`를 포함한 복합 키로 부모를 참조한다. 외래 키 검사 자체는 RLS를 받지 않기 때문이다.
-- **기동 시와 `/readyz`에서 확인.** 두 풀이 각자의 롤이며 그 이상이 아닌지, `legal_hold_vault`에 닿지 못하는지 본다. `deploy/apply-migrations.sh`는 테이블·컬럼 권한이 마이그레이션이 준 것과 정확히 같은지까지 대조한다.
+- **기동 시와 `/readyz`에서 확인.** 두 풀이 각자의 롤이며 그 이상이 아닌지, `legal_hold_vault`에 닿지 못하는지 본다. `deploy/apply-migrations.sh`는 테이블·컬럼 권한이 마이그레이션이 준 것과 정확히 같은지까지 대조하고, 소유자가 아닌 롤에 `WITH GRANT OPTION`으로 준 권한이 있으면 실패한다.
 
 근거: `migrations/0002_forced_rls_and_audit_worm.sql`, `migrations/0005_totp_mfa.sql`, `migrations/0006_user_portal_sessions.sql`, `migrations/0007_v12_v13_enterprise.sql`, `crates/sso-storage/src/lib.rs`, `crates/sso-cli/src/serve/observe.rs`.
 

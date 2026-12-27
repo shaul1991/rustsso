@@ -656,6 +656,7 @@ async fn code_stores_are_separate_per_realm() {
         sid: None,
         locale: "ko-KR".to_owned(),
         resource: None,
+        dpop_jkt: None,
     };
     let admin = &state.realm("admin").unwrap().codes;
     let ecosystem = &state.realm("ecosystem").unwrap().codes;

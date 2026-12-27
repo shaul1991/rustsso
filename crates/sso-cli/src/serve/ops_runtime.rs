@@ -52,7 +52,7 @@ use sqlx::PgPool;
 use sso_crypto::hash::constant_time_eq;
 use sso_crypto::{
     CryptoError, JwksKeyRing, KeyRotationManager, KeyState, SecretBytes, SigningAlgorithm,
-    SigningKey,
+    SigningKey, VerifyingKey,
 };
 use sso_domain::{Audience, AuthMethod, Permission, Principal, RealmId};
 use sso_mcp::{
@@ -64,7 +64,7 @@ use sso_mcp::{
 use sso_oidc::OidcState;
 use sso_policy::PolicyEvaluator;
 use sso_storage::{
-    AuditOutcome, NewAuditEvent, RealmTx, StorageError, append_audit_event,
+    AuditOutcome, NewAuditEvent, RealmTx, SigningKeyRecord, StorageError, append_audit_event,
     begin_realm_all_tenants_tx,
 };
 use time::OffsetDateTime;
@@ -440,24 +440,53 @@ fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The keys `ring` publishes that sign no longer, and until when it does.
+fn retiring_keys(ring: &JwksKeyRing) -> Result<Vec<(VerifyingKey, OffsetDateTime)>, CryptoError> {
+    let mut retiring = Vec::new();
+    for jwk in ring.jwks()?.keys {
+        let status = jwk
+            .common
+            .key_id
+            .as_deref()
+            .and_then(|kid| ring.status(kid));
+        let status = status.filter(|status| status.state == KeyState::Retiring);
+        if let Some(until) = status.and_then(|status| status.retire_after) {
+            let jwk = serde_json::to_value(&jwk).map_err(|_| CryptoError::OperationFailed)?;
+            retiring.push((VerifyingKey::from_public_jwk(&jwk)?, until));
+        }
+    }
+    Ok(retiring)
+}
+
 impl RotatingKeys {
     /// `key`, which must be the one `provider` signs with for `realm`: a copy of
-    /// [`sso_oidc::RealmKeys::logout_signing`], taken before the provider was given it.
+    /// [`sso_oidc::RealmKeys::logout_signing`], taken before the provider was given it. The
+    /// keys that `provider` publishes besides it, of before a restart, are taken over.
     ///
     /// # Errors
     /// [`ServeError::InvalidSetting`] if it is another key.
     pub fn new(realm: &str, key: SigningKey, provider: OidcState) -> Result<Self, ServeError> {
         let kid = key.kid().to_owned();
-        let served = provider.key_ring(realm);
-        let same = served.is_some_and(|ring| read(ring).active_kid() == Some(&*kid));
-        let mut manager = KeyRotationManager::new(realm, MAX_ACCESS_TTL);
+        let foreign = || {
+            let (name, reason) = (ENV_JWKS_ROTATION_ENABLED, "it is not the key of the realm");
+            ServeError::InvalidSetting(name, reason)
+        };
+        let (mut manager, mut kids) = (KeyRotationManager::new(realm, MAX_ACCESS_TTL), vec![]);
+        {
+            let ring = read(provider.key_ring(realm).ok_or_else(foreign)?);
+            if ring.active_kid() != Some(&*kid) {
+                return Err(foreign());
+            }
+            for (key, until) in retiring_keys(&ring).map_err(|_| foreign())? {
+                kids.push(key.kid().to_owned());
+                let admitted = manager.admit_retiring(key, until);
+                admitted.map_err(|_| foreign())?;
+            }
+        }
         let started = manager.stage_next_key(key);
         let started = started.and_then(|()| manager.promote_next_key(OffsetDateTime::now_utc()));
-        if !same || started.is_err() {
-            let (name, reason) = (ENV_JWKS_ROTATION_ENABLED, "it is not the key of the realm");
-            return Err(ServeError::InvalidSetting(name, reason));
-        }
-        let kids = vec![kid];
+        started.map_err(|_| foreign())?;
+        kids.push(kid);
         Ok(Self {
             keys: Arc::new(RwLock::new(Keys { manager, kids })),
             provider,
@@ -503,6 +532,21 @@ impl RotatingKeys {
         Ok(())
     }
 
+    /// Takes over a key of another instance that signs no longer, as the provider does.
+    pub(super) fn admit_retiring(
+        &self,
+        key: VerifyingKey,
+        until: OffsetDateTime,
+    ) -> Result<(), CryptoError> {
+        let mut keys = write(&self.keys);
+        let kid = key.kid().to_owned();
+        keys.manager.admit_retiring(key, until)?;
+        // Before the last one, which signs.
+        let last = keys.kids.len().saturating_sub(1);
+        keys.kids.insert(last, kid);
+        Ok(())
+    }
+
     /// The keys that go if `kid` is retired at `now`: `kid`, and every other one whose grace
     /// window is over as well, because the manager retires those together.
     fn due_with(&self, kid: &str, now: OffsetDateTime) -> Result<Vec<String>, Refusal> {
@@ -543,7 +587,14 @@ impl RotatingKeys {
     /// `kid`, `algorithm`, `state` and two times of every key, oldest first. A key is made
     /// when it is activated (for the first one: when the server loaded it), and stops signing
     /// when the one after it starts.
-    fn status(&self) -> Result<Vec<Value>, AdminError> {
+    ///
+    /// Shared keys are those of the database, whatever this instance has seen of them.
+    async fn status(&self) -> Result<Vec<Value>, AdminError> {
+        if let Some(shared) = &self.shared {
+            let realm = self.with(|keys| keys.realm().to_owned());
+            let keys = shared.list(&realm).await?;
+            return keys.iter().map(record).collect();
+        }
         let keys = read(&self.keys);
         let started = |index: usize| {
             let kid = keys.kids.get(index);
@@ -565,6 +616,25 @@ impl RotatingKeys {
         };
         keys.kids.iter().enumerate().map(row).collect()
     }
+}
+
+/// A key of the database, as [`RotatingKeys::status`] shows it.
+fn record(key: &SigningKeyRecord) -> Result<Value, AdminError> {
+    use sso_storage::{SigningAlgorithm as Algorithm, SigningKeyState as State};
+    Ok(json!({
+        "kid": key.kid,
+        "algorithm": match key.algorithm {
+            Algorithm::EdDsa => "EdDSA",
+            Algorithm::Es256 => "ES256",
+        },
+        "state": match key.state {
+            State::Active => "active",
+            State::VerifyOnly => "verify_only",
+            State::Retired => "retired",
+        },
+        "created_at": rfc3339(key.created_at)?,
+        "rotated_at": key.rotated_at.map(rfc3339).transpose()?,
+    }))
 }
 
 /// What the operations run on. A part that its switch does not turn on is ignored.
@@ -999,14 +1069,14 @@ async fn apply_policy_request(
 /// `GET /admin/v1/keys/jwks-status`: which keys there are. No key material, public or not.
 async fn jwks_status(State(state): State<OpsAdminRuntime>, principal: AdminPrincipal) -> Answer {
     principal.require(PERMISSION_KEYS_READ)?;
-    let (realm, keys) = (&principal.realm, state.rotatable()?.status()?);
+    let (realm, keys) = (&principal.realm, state.rotatable()?.status().await?);
     let answer = json!({ "realm_id": realm, "rotation_enabled": true, "keys": keys });
     Ok(Json(answer))
 }
 
 /// `POST /admin/v1/keys/rotate`: a new key signs from now on, and the previous one verifies
-/// until the last token it signed has expired. The audit event is committed first: a
-/// rotation that cannot be recorded is not made.
+/// until the last token it signed has expired. The audit event is committed first, and with
+/// the key if that is in the database: a rotation that cannot be recorded is not made.
 async fn rotate_keys(
     State(state): State<OpsAdminRuntime>,
     principal: AdminPrincipal,
@@ -1024,13 +1094,20 @@ async fn rotate_keys(
     let kid = key.kid().to_owned();
     let action = "admin.keys.rotated";
     let metadata = json!({ "new_active_kid": kid, "previous_kid": previous });
-    let event = audit(&mut tx, &principal, action, metadata).await?;
-    if let Some(shared) = &keys.shared {
-        // Before the event is committed: if another instance was first, nothing happened.
-        let rotated = shared.rotate(&principal.realm, &key, Some(&previous)).await;
-        rotated.map_err(|err| shared_refusal(&err))?;
-    }
-    tx.commit().await?;
+    let event = if let Some(shared) = &keys.shared {
+        // One transaction for the key and its event. `tx` only holds the session until then:
+        // its role has no access to the keys.
+        let mut change = change_tx(shared, &principal.realm).await?;
+        let rotated = shared.rotate_in(&mut change, &principal.realm, &key, Some(&previous));
+        rotated.await.map_err(|err| shared_refusal(&err))?;
+        let event = audit(&mut change, &principal, action, metadata).await?;
+        change.commit().await?;
+        event
+    } else {
+        let event = audit(&mut tx, &principal, action, metadata).await?;
+        tx.commit().await?;
+        event
+    };
     keys.promote(key, OffsetDateTime::now_utc())
         .map_err(|err| unavailable(&err))?;
     state.notify(&principal.realm, action, event);
@@ -1058,15 +1135,24 @@ async fn retire_key(
     let now = OffsetDateTime::now_utc();
     let action = "admin.keys.retired";
     let mut events = Vec::new();
-    for due in keys.due_with(&kid, now)? {
-        if let Some(shared) = &keys.shared {
-            let retired = shared.retire(&principal.realm, &due).await;
-            retired.map_err(|err| shared_refusal(&err))?;
+    // As in [`rotate_keys`]: `tx` holds the session, and is not what changes shared keys.
+    let (mut change, due) = if let Some(shared) = &keys.shared {
+        let mut change = change_tx(shared, &principal.realm).await?;
+        let retired = shared.retire_in(&mut change, &kid).await;
+        let retired = retired.map_err(|err| shared_refusal(&err))?;
+        if retired.is_empty() {
+            return Err(conflict("already_retired"));
         }
+        (Some(change), retired)
+    } else {
+        (None, keys.due_with(&kid, now)?)
+    };
+    for due in due {
         let metadata = json!({ "kid": due, "requested_kid": kid });
-        events.push(audit(&mut tx, &principal, action, metadata).await?);
+        let recorded = change.as_mut().unwrap_or(&mut tx);
+        events.push(audit(recorded, &principal, action, metadata).await?);
     }
-    tx.commit().await?;
+    change.unwrap_or(tx).commit().await?;
     keys.retire_due(now).map_err(|err| unavailable(&err))?;
     for event in events {
         state.notify(&principal.realm, action, event);
@@ -1076,11 +1162,20 @@ async fn retire_key(
     Ok(Json(answer))
 }
 
+/// A transaction that changes the keys in the database, bounded like every other change.
+async fn change_tx(shared: &DbKeys, realm: &str) -> Result<RealmTx, AdminError> {
+    let mut tx = shared.begin(realm).await?;
+    sqlx::raw_sql(MUTATION_TIMEOUTS).execute(&mut *tx).await?;
+    Ok(tx)
+}
+
 /// Why the keys in the database stay as they are.
 fn shared_refusal(err: &StorageError) -> Refusal {
     match err {
         StorageError::Conflict => conflict("rotated_elsewhere"),
         StorageError::SigningKeyInGrace => conflict("grace_window_open"),
+        StorageError::SigningKeyActive => conflict("cannot_retire_active_key"),
+        StorageError::NotFound => not_found(),
         err => {
             tracing::error!(error = %err, "a signing key in the database could not be changed");
             AdminError::Unavailable.into()

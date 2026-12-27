@@ -45,6 +45,8 @@ pub(crate) struct AuthorizeRequest {
     pub(crate) acr_values: Vec<String>,
     /// RFC 8707: the API the tokens are for; without one, the client's own.
     pub(crate) resource: Option<Audience>,
+    /// RFC 9449 §10: the thumbprint of the key the code is to be redeemed with.
+    pub(crate) dpop_jkt: Option<String>,
     /// First well-formed tag of `ui_locales`.
     pub(crate) locale: Option<String>,
     /// `prompt=login`, or `max_age=0`, which asks for the same (OIDC Core §3.1.2.1).
@@ -204,6 +206,7 @@ async fn run(
             sid: None,
             locale: request.locale.clone().unwrap_or(subject.locale),
             resource: request.resource.clone(),
+            dpop_jkt: request.dpop_jkt.clone(),
         },
         now,
     )
@@ -261,6 +264,10 @@ pub(crate) fn validate(
         .ok_or_else(|| reject(ErrorCode::InvalidScope))?;
     let resource = authorized_resource(client, params, allow_loopback_resources)
         .map_err(|error| reject(error.code))?;
+    let dpop_jkt = params.get("dpop_jkt").map(str::to_owned);
+    if !dpop_jkt.as_deref().is_none_or(is_sha256_base64url) {
+        return Err(reject(ErrorCode::InvalidRequest));
+    }
     let max_age = match params.get("max_age") {
         None => None,
         Some(seconds) => Some(Duration::seconds(i64::from(
@@ -287,6 +294,7 @@ pub(crate) fn validate(
         max_age,
         acr_values: words(params.get("acr_values")).map(str::to_owned).collect(),
         resource,
+        dpop_jkt,
         locale: words(params.get("ui_locales"))
             .find(|tag| is_language_tag(tag))
             .map(str::to_owned),

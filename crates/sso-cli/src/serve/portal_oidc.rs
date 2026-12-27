@@ -790,10 +790,10 @@ async fn authorize(State(rt): Rt, (Path(realm), headers, uri): Asked) -> Reply {
     let step = oidc.authorize_step(realm, pairs.clone(), session.as_mut(), binding, now);
     let mut step = step.await.map_err(refused)?;
     if let (AuthorizeStep::RequireLogin(prompt), Some(_), Some(_)) = (&step, &session, binding)
-        && (prompt.federated_refused || !prompt.acr_values.is_empty())
+        && (prompt.method_refused || !prompt.acr_values.is_empty())
     {
-        // The login just made did not reach the class the client insists on, or was made at
-        // an external provider the client does not take. Asking again would go in circles:
+        // The login just made did not reach the class the client insists on, or was made in
+        // a way the client does not take. Asking again would go in circles:
         // the client is told instead.
         let mut silent = pairs.clone();
         silent.retain(|(name, _)| name != "prompt");

@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -447,6 +448,8 @@ impl SetBuilder {
         Ok(SignedSet {
             realm: stream.realm.clone(),
             stream_id: stream.stream_id.clone(),
+            generation: stream.generation,
+            audience: stream.audience.clone(),
             jti,
             event_type,
             token,
@@ -454,11 +457,14 @@ impl SetBuilder {
     }
 }
 
-/// A signed SET for one stream. Keep it to send the same SET again later.
+/// A signed SET for one configuration of one stream. Keep it to send the same SET again
+/// later: it is refused by a stream that has taken the place of the one it was signed for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedSet {
     realm: RealmId,
     stream_id: String,
+    generation: u64,
+    audience: String,
     jti: Uuid,
     event_type: EventType,
     token: String,
@@ -609,11 +615,16 @@ pub enum StreamStatus {
     Disabled,
 }
 
+/// Numbers the stream configurations this process has made, in order.
+static GENERATIONS: AtomicU64 = AtomicU64::new(0);
+
 /// One receiver's push stream in one realm.
 #[derive(Debug)]
 pub struct SsfStreamConfig {
     realm: RealmId,
     stream_id: String,
+    /// No other configuration has it, not even one of the same realm and id.
+    generation: u64,
     endpoint: SsfPushEndpoint,
     audience: String,
     events: BTreeSet<EventType>,
@@ -647,6 +658,7 @@ impl SsfStreamConfig {
         Ok(Self {
             realm,
             stream_id: stream_id.to_owned(),
+            generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
             endpoint,
             audience: audience.to_owned(),
             events,
@@ -775,7 +787,16 @@ impl<T: WebhookTransport> SsfPushTransmitter<T> {
         set: &SignedSet,
         now: OffsetDateTime,
     ) -> Result<SsfDeliveryReceipt, SsfError> {
-        if set.realm != stream.realm || set.stream_id != stream.stream_id {
+        // The same id may name another receiver by now: what waited for the last one is not
+        // for this one.
+        let signed_for = (&set.realm, &set.stream_id, set.generation, &set.audience);
+        let current = (
+            &stream.realm,
+            &stream.stream_id,
+            stream.generation,
+            &stream.audience,
+        );
+        if signed_for != current {
             return Err(SsfError::StreamMismatch);
         }
         if !stream.carries(set.event_type) {

@@ -259,6 +259,24 @@ fn malformed_authorization_details_are_refused() {
     let mut unknown_field = valid;
     unknown_field[0]["privileges"] = json!(["admin"]);
     assert!(parse_authorization_details(&unknown_field.to_string()).is_err());
+    // The values without their names, and `null` for a list.
+    for refused in [
+        r#"[["agent_tool", "crm", ["read"], ["api/x"], null]]"#,
+        r#"[["agent_tool"]]"#,
+        r#"[{"type": "agent_tool", "tool": "crm", "actions": null, "locations": []}]"#,
+        r#"[{"type": "agent_tool", "tool": "crm", "actions": [], "locations": null}]"#,
+        r#"[{"type": "agent_tool", "tool": "crm", "tool": "x", "actions": [], "locations": []}]"#,
+        r#"[{"type": "t", "tool": "c", "actions": [], "locations": [], "amount": ["KRW", 1]}]"#,
+        "[null]",
+        r#"["agent_tool"]"#,
+    ] {
+        assert!(parse_authorization_details(refused).is_err(), "{refused}");
+    }
+    let amount = r#"[{"type": "t", "tool": "c", "actions": ["a"], "locations": ["l"],
+        "amount": {"currency": "KRW", "minor_units": 1}}]"#;
+    let parsed = parse_authorization_details(amount).unwrap();
+    let again = serde_json::to_string(&parsed).unwrap();
+    assert_eq!(parse_authorization_details(&again).unwrap(), parsed);
 }
 
 #[test]

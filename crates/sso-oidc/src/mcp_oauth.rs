@@ -38,12 +38,29 @@ pub(crate) fn invalid_target() -> OAuthError {
 /// `allow_loopback` also takes `http` to this machine
 /// ([`OidcConfig::allow_loopback_resources`](crate::OidcConfig::allow_loopback_resources)).
 pub(crate) fn parse_resource(uri: &str, allow_loopback: bool) -> Result<Audience, OAuthError> {
-    let (https, host, ..) = parse_logout_uri(uri).map_err(|_| invalid_target())?;
+    let (https, host, _, path) = parse_logout_uri(uri).map_err(|_| invalid_target())?;
+    if !is_path_and_query(&path) {
+        return Err(invalid_target());
+    }
     let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
     if !(https || (allow_loopback && loopback)) {
         return Err(invalid_target());
     }
     Audience::new(uri).map_err(|_| invalid_target())
+}
+
+/// Whether `text` is made of what RFC 3986 allows in a path and query: `pchar`, `/` and `?`,
+/// with every `%` followed by two hexadecimal digits.
+fn is_path_and_query(text: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(&b);
+    let mut rest = text.bytes();
+    while let Some(byte) = rest.next() {
+        let mut hex = || rest.next().is_some_and(|b| b.is_ascii_hexdigit());
+        if !(plain(byte) || (byte == b'%' && hex() && hex())) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The `resource` of an authorization request, if `client` may ask for it.
@@ -307,13 +324,21 @@ mod tests {
 
     #[test]
     fn a_resource_is_an_absolute_https_uri_without_fragment() {
-        let good = "https://mcp.example.com https://mcp.example.com:8443/a?tenant=1";
+        let good = "https://mcp.example.com https://mcp.example.com:8443/a?tenant=1 \
+            https://[2001:db8::1]:8443/v1 https://mcp.example.com/%7Ea/b%2Fc?d=%ED%95%9C";
         for good in good.split(' ') {
             assert_eq!(parse_resource(good, false).unwrap().as_str(), good);
         }
         let bad = "mcp.example.com /mcp api:orders http://mcp.example.com \
             http://127.0.0.1:9000/mcp https://mcp.example.com/mcp#part \
-            https://user:pw@mcp.example.com/ https:///mcp https://*.example.com";
+            https://user:pw@mcp.example.com/ https:///mcp https://*.example.com \
+            https://[invalid]/v1 https://[]/v1 https://[::1/v1 https://::1]/v1 \
+            https://[2001:db8::1%25en0]/v1 https://[127.0.0.1]/v1 https://a[::1]/v1 \
+            https://mcp.example.com/%GG https://mcp.example.com/% \
+            https://mcp.example.com/%2 https://mcp.example.com/a?b=%zz \
+            https://mcp.example.com/%%41 https://mcp.example.com/[a] \
+            https://mcp.example.com/{a} https://mcp.example.com/a|b \
+            https://mcp.example.com:+443/ https://mcp.example.com:/";
         let long = format!("https://mcp.example.com/{}", "a".repeat(300));
         for bad in (bad.split(' ')).chain(["", "https://mcp.example.com/a b", &long]) {
             let error = parse_resource(bad, false).unwrap_err();

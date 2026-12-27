@@ -37,7 +37,7 @@ use super::forward_auth::{
 use super::ops_runtime::{HttpsWebhookTransport, RotatingKeys};
 use super::portal_oidc::{ENV_PORTAL_ENABLED, PortalOidcRuntime, build_device_router, key32};
 use super::rate_limit::{
-    MemoryRateLimitStore, RateLimitConfig, RateLimitStore, RateLimiter, enforce,
+    MemoryRateLimitStore, NameDigest, RateLimitConfig, RateLimitStore, RateLimiter, enforce,
 };
 use super::scim::{
     ENV_SCIM_CONFIG_PATH, ENV_SCIM_ENABLED, ScimClient, build_scim_router, load_clients,
@@ -45,8 +45,8 @@ use super::scim::{
 use super::shared_state::{ENV_HA_PG_STORE_ENABLED, SharedRateLimits, SharedState};
 use super::ssf::{ENV_SSF_CONFIG_PATH, ENV_SSF_ENABLED, SsfRuntime, Stream, load_streams};
 use super::{
-    MAX_ACCESS_TTL, Pools, ServeError, ServeSettings, VerifiedConfig, keyfile, observe,
-    read_hmac_key, wiring,
+    MAX_ACCESS_TTL, Pools, SUBJECT_DIGEST_KEY_FILE, ServeError, ServeSettings, VerifiedConfig,
+    keyfile, observe, read_hmac_key, wiring,
 };
 
 /// Set to `true`, turns on what an MCP client needs of its authorization server.
@@ -103,6 +103,7 @@ struct Mcp {
 }
 
 struct Ha {
+    digest: NameDigest,
     signing_key_encryption_key: Option<[u8; 32]>,
 }
 
@@ -112,7 +113,7 @@ pub struct PlatformSettings {
     mcp: Option<Mcp>,
     /// With the key of the vault if the rules ask for an address.
     forward_auth: Option<(ForwardAuthFile, Option<MasterKek>)>,
-    rate_limit: Option<RateLimitConfig>,
+    rate_limit: Option<(RateLimitConfig, NameDigest)>,
     ha: Option<Ha>,
     ssf: Option<Vec<Stream>>,
     scim: Option<Vec<ScimClient>>,
@@ -161,6 +162,11 @@ impl PlatformSettings {
         };
         let needed = |name| var(name).ok_or(ServeError::MissingSetting(name));
         let invalid = ServeError::InvalidSetting;
+        // A key every instance has.
+        let digest = || {
+            let key = read_hmac_key(secrets_dir, SUBJECT_DIGEST_KEY_FILE)?;
+            Ok::<_, ServeError>(NameDigest::new(&key))
+        };
         let mut settings = Self::default();
         if on(ENV_MCP_OAUTH_ENABLED)? {
             let device_verification_uri = var(ENV_DEVICE_VERIFICATION_URI);
@@ -208,7 +214,7 @@ impl PlatformSettings {
                     "it must be a JSON object of limits and trusted_proxies",
                 )
             })?;
-            settings.rate_limit = Some(config);
+            settings.rate_limit = Some((config, digest()?));
         }
         let key = var(ENV_SIGNING_KEY_ENCRYPTION_KEY);
         if on(ENV_HA_PG_STORE_ENABLED)? {
@@ -218,6 +224,7 @@ impl PlatformSettings {
             });
             let key = key.transpose();
             settings.ha = Some(Ha {
+                digest: digest()?,
                 signing_key_encryption_key: key
                     .map_err(|reason| invalid(ENV_SIGNING_KEY_ENCRYPTION_KEY, reason))?,
             });
@@ -259,7 +266,7 @@ impl PlatformSettings {
             return Ok(Shared::default());
         };
         SharedState::check(&pools.app, &config.realms()).await?;
-        let state = SharedState::new(&pools.app);
+        let state = SharedState::new(&pools.app, ha.digest.clone());
         let store = Arc::new(state.clone());
         oidc.pushed_request_store = Some(store.clone());
         oidc.code_store = Some(store.clone());
@@ -309,6 +316,16 @@ pub(super) struct Host<'a> {
     pub rotating: Option<RotatingKeys>,
 }
 
+/// The limited routes that are not there: `mcp` is whether the device flow is on, `None` if
+/// all of the extensions are off.
+const fn absent_routes(mcp: Option<bool>) -> &'static [&'static str] {
+    match mcp {
+        None => &["oauth2/par", "oauth2/device_authorization", "device"],
+        Some(false) => &["oauth2/device_authorization", "device"],
+        Some(true) => &[],
+    }
+}
+
 impl Host<'_> {
     pub(super) fn build(
         self,
@@ -317,6 +334,7 @@ impl Host<'_> {
     ) -> Result<Platform, ServeError> {
         let (mut routes, mut tasks) = (Router::new(), JoinSet::new());
         let app = &self.pools.app;
+        let wanted_mcp = (wanted.mcp.as_ref()).map(|mcp| mcp.device_verification_uri.is_some());
         if let Some(mcp) = wanted.mcp {
             routes = routes.merge(self.mcp(mcp)?);
         }
@@ -335,7 +353,8 @@ impl Host<'_> {
             routes = routes.merge(build_scim_router(clients, base_url, app.clone()));
         }
         let realms = self.config.realms();
-        let limiter = wanted.rate_limit.map(|limits| {
+        let absent = absent_routes(wanted_mcp);
+        let limiter = wanted.rate_limit.map(|(limits, digest)| {
             if limits.trusted_proxies.is_empty() {
                 tracing::warn!(
                     "no trusted_proxies: behind a proxy, all clients share one rate limit"
@@ -346,7 +365,8 @@ impl Host<'_> {
                 Some(realm) => Arc::new(SharedRateLimits::new(app.clone(), realm.clone())),
                 None => Arc::new(MemoryRateLimitStore::default()),
             };
-            let limiter = RateLimiter::new(limits, store);
+            let limiter = RateLimiter::new(limits, store, digest);
+            let limiter = limiter.map(|limiter| limiter.without(absent));
             limiter.map_err(|reason| ServeError::InvalidSetting(ENV_RATE_LIMIT_CONFIG, reason))
         });
         if let Some(state) = shared.state {

@@ -304,7 +304,12 @@ async fn the_rate_limiter_answers_429_and_ignores_a_forged_forwarded_for() {
         let limits = json!({ "per_ip": limit(2), "per_account": limit(3) });
         let config =
             json!({ "trusted_proxies": ["10.0.0.0/8"], "limits": { "oauth_token": limits } });
-        let limiter = RateLimiter::new(serde_json::from_value(config).unwrap(), store).unwrap();
+        let limiter = RateLimiter::new(
+            serde_json::from_value(config).unwrap(),
+            store,
+            NameDigest::new(&SecretBytes::new(vec![7; 32])),
+        )
+        .unwrap();
         let layer = from_fn_with_state(limiter, enforce);
         Router::new().fallback(any(|| async { "ok" })).layer(layer)
     };
@@ -434,6 +439,41 @@ async fn a_bootstrap_token_enrols_the_first_operator_once() {
     let page = invites.list_invites(realm).await.unwrap();
     let refused = invites.create_invite(realm, None, 1, Duration::DAY).await;
     assert!(page.is_empty() && matches!(refused, Err(BootstrapError::RealmNotInvitable)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bootstrap_token_that_expires_while_its_lock_is_waited_for_is_refused() {
+    let [owner, app] = pools().await;
+    let request = AdminBootstrap {
+        realm: format!("ops-{}", Uuid::new_v4().simple()),
+        home_region: "KR".to_owned(),
+        declared_country: "KR".to_owned(),
+    };
+    let (realm, server) = (request.realm.clone(), BootstrapService::new(app));
+    let installer = BootstrapService::new(owner.clone());
+    let issued = installer.create_admin_bootstrap(&request).await.unwrap();
+    let (operator, token) = (issued.operator, issued.token.expose().to_owned());
+    let soon = "UPDATE realm_signup_invites SET expires_at = clock_timestamp() + interval '1.5 s'";
+    run(&owner, &realm, format!("{soon} WHERE id = '{operator}'")).await;
+
+    // Somebody holds the row past that and changes nothing.
+    let mut holder = begin_realm_tx(&owner, &realm).await.unwrap();
+    let hold = "SELECT FROM realm_signup_invites WHERE id = $1 FOR UPDATE";
+    let hold = sqlx::query(hold).bind(operator).execute(&mut *holder);
+    assert_eq!(hold.await.unwrap().rows_affected(), 1);
+    let redeemed = tokio::spawn({
+        let realm = realm.clone();
+        async move { server.redeem(&realm, &token).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+    assert!(!redeemed.is_finished());
+    holder.rollback().await.unwrap();
+    let refused = redeemed.await.unwrap();
+    assert!(matches!(refused, Err(BootstrapError::InvalidToken)));
+    let spent = format!("SELECT use_count::text FROM realm_signup_invites WHERE id = '{operator}'");
+    assert_eq!(text(&owner, &realm, spent).await, "0");
+    let log = text(&owner, &realm, format!("{LOG} '{realm}'")).await;
+    assert!(!log.contains("admin.bootstrap.redeem"));
 }
 
 #[tokio::test]

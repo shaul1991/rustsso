@@ -31,12 +31,13 @@ impl Params {
         Self::from_pairs(pairs)
     }
 
-    /// Forgets what a provider without the extensions does not know: `resource` and
-    /// `request_uri` ([`OidcConfig::extensions`](crate::OidcConfig::extensions)).
+    /// Forgets what a provider without the extensions does not know: `resource`,
+    /// `request_uri` and `dpop_jkt` ([`OidcConfig::extensions`](crate::OidcConfig::extensions)).
     pub(crate) fn known_to(mut self, extensions: bool) -> Self {
         if !extensions {
             self.0.remove("resource");
             self.0.remove("request_uri");
+            self.0.remove("dpop_jkt");
         }
         self
     }

@@ -4,7 +4,7 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { api, formatTime } from "@/lib/api";
 import type { Invite, InviteCreated, Organization } from "@/lib/types";
 import { useAction, usePage } from "@/lib/use-api";
-import { RealmHeader } from "./realm";
+import { OtherRealm, RealmHeader } from "./realm";
 import { CopyButton } from "./security";
 import { useSession } from "./session";
 import { Badge, ConfirmDialog, Mono, Notice, Pager, Panel, ResourceView, Table, type Tone } from "./ui";
@@ -45,7 +45,29 @@ function CreateForm(props: { noun: string; create: (field: (name: string) => str
   );
 }
 
+/** The page of a realm's invites. Only an `ecosystem` realm takes any, and operators never sign in to one. */
 export function Invites({ realm }: { realm: string }) {
+  const own = useSession().realm === realm;
+  return (
+    <>
+      <RealmHeader realm={realm} current="Invites" />
+      {own ? (
+        <Panel title="Invite codes">
+          <div className="space-y-3 px-4 py-3">
+            <Notice tone="neutral">
+              This is the operators’ realm. Nobody signs up to it, so it takes no invites. Invites belong to ecosystem realms.
+            </Notice>
+            <OtherRealm />
+          </div>
+        </Panel>
+      ) : (
+        <InviteCodes realm={realm} />
+      )}
+    </>
+  );
+}
+
+function InviteCodes({ realm }: { realm: string }) {
   const csrf = useSession().csrf_token;
   const path = `/realms/${realm}/invites`;
   const invites = usePage<Invite>(path);
@@ -62,7 +84,6 @@ export function Invites({ realm }: { realm: string }) {
   };
   return (
     <>
-      <RealmHeader realm={realm} current="Invites" />
       <Panel title="Invite codes">
         <CreateForm noun="invite" create={create} onDone={invites.reload}>
           <Field label="Email (optional)">
@@ -140,6 +161,11 @@ export function Invites({ realm }: { realm: string }) {
   );
 }
 
+// The CHECK constraints of `organizations`, in characters as the database counts them. The
+// server trims the name first, and so does the pattern.
+const SLUG = String.raw`[a-z0-9][a-z0-9\-]{0,62}`;
+const DISPLAY_NAME = String.raw`\s*\S(.{0,198}\S)?\s*`;
+
 export function Organizations({ realm }: { realm: string }) {
   const csrf = useSession().csrf_token;
   const path = `/realms/${realm}/organizations`;
@@ -153,10 +179,10 @@ export function Organizations({ realm }: { realm: string }) {
       <Panel title="Organizations">
         <CreateForm noun="organization" create={create} onDone={organizations.reload}>
           <Field label="Slug">
-            <input className="input" name="slug" pattern="[a-z][a-z0-9_\-]{0,62}" title="A lowercase letter, then letters, digits, _ or -" required />
+            <input className="input" name="slug" pattern={SLUG} title="1 to 63 lowercase letters, digits or -, not starting with -" required />
           </Field>
           <Field label="Name">
-            <input className="input" name="name" maxLength={128} required />
+            <input className="input" name="name" pattern={DISPLAY_NAME} title="1 to 200 characters" required />
           </Field>
         </CreateForm>
         <ResourceView resource={organizations} empty={{ when: (d) => d.items.length === 0, message: "No organizations exist in this realm." }}>

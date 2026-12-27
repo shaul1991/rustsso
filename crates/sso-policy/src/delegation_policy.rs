@@ -6,8 +6,11 @@
 //! step-up or a human approval. Extension Rego policies can only add denials.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::Error;
 use crate::engine::{
@@ -77,9 +80,9 @@ pub enum Oversight {
     HumanApproval,
 }
 
-/// One RFC 9396 authorization detail. Unknown fields are rejected, as the RFC requires.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One RFC 9396 authorization detail. Unknown fields are rejected, as the RFC requires,
+/// and so is anything but a JSON object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthorizationDetail {
     #[serde(rename = "type")]
     pub kind: String,
@@ -90,12 +93,58 @@ pub struct AuthorizationDetail {
     pub amount: Option<Amount>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Amount {
     pub currency: String,
     pub minor_units: u64,
 }
+
+/// The members of an [`AuthorizationDetail`]. What `derive` makes of them would also take
+/// their values by position, from an array.
+#[derive(Deserialize)]
+#[serde(remote = "AuthorizationDetail", deny_unknown_fields)]
+struct DetailMembers {
+    #[serde(rename = "type")]
+    kind: String,
+    tool: String,
+    actions: BTreeSet<String>,
+    locations: BTreeSet<String>,
+    amount: Option<Amount>,
+}
+
+/// As [`DetailMembers`], of an [`Amount`].
+#[derive(Deserialize)]
+#[serde(remote = "Amount", deny_unknown_fields)]
+struct AmountMembers {
+    currency: String,
+    minor_units: u64,
+}
+
+/// `Deserialize` for a type from a JSON object of its members and from nothing else.
+macro_rules! from_object_only {
+    ($name:ident, $members:ident) => {
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct Object;
+                impl<'de> Visitor<'de> for Object {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str(concat!("an object: ", stringify!($name)))
+                    }
+
+                    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<$name, A::Error> {
+                        $members::deserialize(MapAccessDeserializer::new(map))
+                    }
+                }
+                deserializer.deserialize_map(Object)
+            }
+        }
+    };
+}
+
+from_object_only!(AuthorizationDetail, DetailMembers);
+from_object_only!(Amount, AmountMembers);
 
 /// Parses the `authorization_details` request parameter.
 ///

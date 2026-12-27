@@ -10,8 +10,8 @@ use std::time::Duration;
 use serde_json::Value;
 use sqlx::PgPool;
 
-use crate::begin_realm_tx;
 use crate::error::{Result, Write};
+use crate::{RealmTx, begin_realm_tx};
 
 /// What an entry is for. The same key in two namespaces is two entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type)]
@@ -52,6 +52,33 @@ pub enum EphemeralStep {
 #[derive(Debug, Clone)]
 pub struct PgEphemeralStore {
     pool: PgPool,
+}
+
+/// Locks an entry and returns its payload if it is live once the lock is held. The two are
+/// separate statements: what a statement asks before it waits for a lock, `now()` included,
+/// is not asked again when it gets it, and the entry may expire meanwhile.
+async fn lock_live(
+    tx: &mut RealmTx,
+    namespace: EphemeralNamespace,
+    key: &str,
+) -> Result<Option<Value>> {
+    sqlx::query(
+        "SELECT 1 FROM ephemeral_state_entries \
+         WHERE realm_id = app_realm_id() AND namespace = $1 AND state_key = $2 FOR UPDATE",
+    )
+    .bind(namespace)
+    .bind(key)
+    .execute(&mut **tx)
+    .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT payload FROM ephemeral_state_entries \
+         WHERE realm_id = app_realm_id() AND namespace = $1 AND state_key = $2 \
+           AND consumed_at IS NULL AND expires_at > clock_timestamp()",
+    )
+    .bind(namespace)
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await?)
 }
 
 impl PgEphemeralStore {
@@ -111,17 +138,18 @@ impl PgEphemeralStore {
         key: &str,
     ) -> Result<Option<Value>> {
         let mut tx = begin_realm_tx(&self.pool, realm_id).await?;
-        let payload = sqlx::query_scalar(
-            "UPDATE ephemeral_state_entries SET consumed_at = now() \
-             WHERE realm_id = app_realm_id() AND namespace = $1 AND state_key = $2 \
-               AND consumed_at IS NULL AND expires_at > now() \
-             RETURNING payload",
-        )
-        .bind(namespace)
-        .bind(key)
-        .fetch_optional(&mut *tx)
-        .await?;
-        tx.commit().await?;
+        let payload = lock_live(&mut tx, namespace, key).await?;
+        if payload.is_some() {
+            sqlx::query(
+                "UPDATE ephemeral_state_entries SET consumed_at = now() \
+                 WHERE realm_id = app_realm_id() AND namespace = $1 AND state_key = $2",
+            )
+            .bind(namespace)
+            .bind(key)
+            .run(&mut tx)
+            .await?;
+            tx.commit().await?;
+        }
         Ok(payload)
     }
 
@@ -135,16 +163,7 @@ impl PgEphemeralStore {
         change: impl FnOnce(Value) -> (EphemeralStep, T) + Send,
     ) -> Result<Option<T>> {
         let mut tx = begin_realm_tx(&self.pool, realm_id).await?;
-        let payload: Option<Value> = sqlx::query_scalar(
-            "SELECT payload FROM ephemeral_state_entries \
-             WHERE realm_id = app_realm_id() AND namespace = $1 AND state_key = $2 \
-               AND consumed_at IS NULL AND expires_at > now() FOR UPDATE",
-        )
-        .bind(namespace)
-        .bind(key)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(payload) = payload else {
+        let Some(payload) = lock_live(&mut tx, namespace, key).await? else {
             return Ok(None);
         };
         let (step, outcome) = change(payload);

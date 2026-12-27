@@ -29,10 +29,10 @@ use sso_domain::{Audience, Permission, RealmId, Scope};
 use sso_oidc::{
     AccessClaims, ActClaim, ActKind, AuthenticatedSession, AuthorizeStep, BACKCHANNEL_LOGOUT_EVENT,
     BrowserSsoSession, ConsentDecision, DelegationLimits, ErrorCode, ForcedLogout, GrantKind,
-    ImpersonationCaller, ImpersonationIntent, IncidentRef, IntrospectCaller, IntrospectCallerKind,
-    InvalidConfig, LogoutDelivery, LogoutDispatch, LogoutDispatchError, LogoutDispatcher,
-    NhiKeyResolver, NhiKindClaim, OidcConfig, OidcState, PgJtiReplayStore, RealmKeys, TokenUse,
-    router,
+    ImpersonationCaller, ImpersonationIntent, InMemoryRequestStore, IncidentRef, IntrospectCaller,
+    IntrospectCallerKind, InvalidConfig, LogoutDelivery, LogoutDispatch, LogoutDispatchError,
+    LogoutDispatcher, NhiKeyResolver, NhiKindClaim, OidcConfig, OidcState, PgJtiReplayStore,
+    RealmKeys, TokenUse, router,
 };
 use sso_storage::{DbRole, begin_realm_tx, provision_login_role, run_migrations};
 use time::{Duration, OffsetDateTime};
@@ -4169,4 +4169,157 @@ async fn a_device_is_let_in_once_and_only_while_the_sign_in_is_good_enough() {
         .await;
     assert_eq!(denied, Ok(()));
     assert_refused(&poll(&device).await, bad, "access_denied");
+}
+
+#[tokio::test]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn a_code_asked_for_with_a_key_is_redeemed_with_that_key_only() {
+    let n = Native::new().await;
+    let issuer = format!("{BASE_URL}/realms/{ECOSYSTEM}/oauth2");
+    let [key, thief] = [(); 2].map(|()| SigningKey::generate(SigningAlgorithm::EdDsa).unwrap());
+    let at_par = |key| proof(key, &format!("{issuer}/par"));
+    let at_token = |key| proof(key, &format!("{issuer}/token"));
+    let (bad, refused) = (StatusCode::BAD_REQUEST, "invalid_dpop_proof");
+    let challenge = pkce_s256_challenge(VERIFIER);
+    let request = Native::request(&challenge);
+    let named = [&request[..], &[("dpop_jkt", key.kid())]].concat();
+    let malformed = [&request[..], &[("dpop_jkt", "not-a-thumbprint")]].concat();
+
+    // A proof of another key than the one named, one made for another endpoint, and no
+    // thumbprint at all.
+    let two_keys = n.post("par", &named, Some(&at_par(&thief))).await;
+    assert_refused(&two_keys, bad, refused);
+    let elsewhere = n.post("par", &request, Some(&at_token(&key))).await;
+    assert_refused(&elsewhere, bad, refused);
+    let malformed_push = n.post("par", &malformed, None).await;
+    assert_refused(&malformed_push, bad, "invalid_request");
+    assert_eq!(n.authorize(&malformed).await["error"], "invalid_request");
+
+    // Bound by the proof, by the parameter, and by both.
+    for (form, proven) in [(&request, true), (&named, false), (&named, true)] {
+        let push = async || {
+            let proof = proven.then(|| at_par(&key));
+            let (status, pushed) = n.post("par", form, proof.as_deref()).await;
+            assert_eq!(status, StatusCode::CREATED, "{pushed}");
+            let uri = text(&pushed, "request_uri").to_owned();
+            n.authorize(&[("request_uri", &uri)]).await["code"].clone()
+        };
+        let plain = n.redeem(&push().await, &[], None).await;
+        assert_refused(&plain, bad, refused);
+        let stolen = n.redeem(&push().await, &[], Some(&at_token(&thief))).await;
+        assert_refused(&stolen, bad, refused);
+        let own = n.redeem(&push().await, &[], Some(&at_token(&key))).await;
+        let tokens = granted(own);
+        assert_eq!(tokens["token_type"], "DPoP");
+        let access = claims(text(&tokens, "access_token"));
+        assert_eq!(access["cnf"]["jkt"], key.kid());
+    }
+    // Without a pushed request too.
+    let code = n.code(&[("dpop_jkt", key.kid())]).await;
+    assert_refused(&n.redeem(&code, &[], None).await, bad, refused);
+}
+
+/// Opens a device request for `scope`, has the user of `session` approve it, and polls once
+/// after `between`.
+async fn device_tokens(
+    n: &Native,
+    scope: &str,
+    session: &mut BrowserSsoSession,
+    between: impl AsyncFnOnce(),
+) -> (StatusCode, Value) {
+    let device = granted(
+        n.post("device_authorization", &[("scope", scope)], None)
+            .await,
+    );
+    let (user_code, now) = (text(&device, "user_code"), OffsetDateTime::now_utc());
+    let approved = (n.h.state).decide_device(ECOSYSTEM, user_code, session, true, now);
+    approved.await.unwrap();
+    between().await;
+    let form = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("device_code", text(&device, "device_code")),
+    ];
+    n.post("token", &form, None).await
+}
+
+#[tokio::test]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn a_client_that_no_longer_takes_passwords_ends_their_refresh_tokens() {
+    let n = Native::new().await;
+    let bad = StatusCode::BAD_REQUEST;
+    n.set_client("auth_methods", &["password", "passkey"]).await;
+    let mut session = browser_session(n.sub, "pwd");
+    let tokens = granted(device_tokens(&n, "openid", &mut session, async || {}).await);
+    let tokens = granted(n.refresh(&tokens, &[], None).await);
+    n.set_client("auth_methods", &["passkey"]).await;
+    assert_refused(&n.refresh(&tokens, &[], None).await, bad, "invalid_grant");
+    // Nor does such a session sign in any more, or an approval of before count.
+    n.set_client("auth_methods", &["password", "passkey"]).await;
+    let tighten = async || n.set_client("auth_methods", &["passkey"]).await;
+    let late = device_tokens(&n, "openid", &mut session, tighten).await;
+    assert_refused(&late, bad, "invalid_grant");
+    // A passkey still does, and the refusals did not spend the refresh token.
+    let mut session = browser_session(n.sub, "hwk");
+    granted(device_tokens(&n, "openid", &mut session, async || {}).await);
+    n.set_client("auth_methods", &["password", "passkey"]).await;
+    granted(n.refresh(&tokens, &[], None).await);
+}
+
+#[tokio::test]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn a_scope_the_client_lost_after_the_approval_is_not_issued() {
+    let n = Native::new().await;
+    let mut session = browser_session(n.sub, "hwk");
+    let (scope, bad) = ("openid orders:read", StatusCode::BAD_REQUEST);
+    let shrink = async || n.set_client("allowed_scopes", &["openid"]).await;
+    let late = device_tokens(&n, scope, &mut session, shrink).await;
+    assert_refused(&late, bad, "invalid_scope");
+    assert_eq!(families(&n.h, n.sub).await, (0, 0));
+    let kept = device_tokens(&n, "openid", &mut session, async || {}).await;
+    assert_eq!(granted(kept)["scope"], "openid");
+
+    // The client's row is what decides, and is held: a change under way is waited for.
+    let back = ["openid", "orders:read", "orders:write"];
+    n.set_client("allowed_scopes", &back).await;
+    let mut change = n.h.admin.begin().await.unwrap();
+    let query = "UPDATE clients SET allowed_scopes = '{openid}' WHERE client_id = $1";
+    let query = sqlx::query(query).bind(&n.app.id);
+    query.execute(&mut *change).await.unwrap();
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        change.commit().await.unwrap();
+    };
+    let polled = device_tokens(&n, scope, &mut session, async || {});
+    let (late, ()) = tokio::join!(polled, commit);
+    assert_refused(&late, bad, "invalid_scope");
+}
+
+#[tokio::test]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn a_device_code_that_was_not_stored_is_not_handed_out() {
+    let mut n = Native::new().await;
+    let provider = |config: &OidcConfig| {
+        let realm = RealmId::new(ECOSYSTEM).unwrap();
+        let realms = [(realm, n.h.secrets[1].keys())];
+        router(OidcState::new(config, n.h.pool.clone(), realms).unwrap())
+    };
+    let full = provider(&OidcConfig {
+        device_verification_uri: Some(format!("{BASE_URL}/device")),
+        device_store: Some(Arc::new(InMemoryRequestStore::new(1))),
+        ..OidcConfig::new(BASE_URL)
+    });
+    let without_page = provider(&OidcConfig::new(BASE_URL));
+    n.h.app = full;
+    let open = async |n: &Native| {
+        n.post("device_authorization", &[("scope", "openid")], None)
+            .await
+    };
+    granted(open(&n).await);
+    let refused = open(&n).await;
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    assert_refused(&refused, unavailable, "temporarily_unavailable");
+    assert!(refused.1.get("device_code").is_none());
+    // Nowhere to send the user: there is no such endpoint.
+    n.h.app = without_page;
+    assert_eq!(open(&n).await.0, StatusCode::NOT_FOUND);
 }

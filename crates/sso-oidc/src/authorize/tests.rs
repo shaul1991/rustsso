@@ -351,6 +351,25 @@ fn redirect_percent_encodes_values_and_extends_an_existing_query() {
 }
 
 #[test]
+fn a_password_session_needs_a_client_that_takes_passwords() {
+    let amr = |methods: &[&str]| methods.iter().map(|&m| m.to_owned()).collect::<Vec<_>>();
+    let mut client = client(ClientTier::FirstParty);
+    for (methods, password) in [
+        (vec!["passkey", "password"], true),
+        (vec!["passkey"], false),
+        (vec!["passkey", "google"], false),
+        (vec![], false),
+    ] {
+        client.auth_methods = amr(&methods);
+        // A second factor does not make a passkey of it either.
+        for session in [amr(&["pwd"]), amr(&["pwd", "otp", "mfa"])] {
+            assert_eq!(client.accepts(&session), password, "{methods:?}");
+        }
+        assert!(client.accepts(&amr(&["hwk", "user"])), "{methods:?}");
+    }
+}
+
+#[test]
 fn a_federated_session_needs_a_client_that_takes_external_sign_ins() {
     let amr = |methods: &[&str]| methods.iter().map(|&m| m.to_owned()).collect::<Vec<_>>();
     let mut client = client(ClientTier::FirstParty);

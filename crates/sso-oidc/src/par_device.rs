@@ -24,7 +24,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use aws_lc_rs::rand;
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -348,10 +348,11 @@ fn random_handle() -> Result<String, OAuthError> {
 pub(crate) async fn push(
     State(state): State<OidcState>,
     Path(realm): Path<String>,
+    headers: HeaderMap,
     form: FormPairs,
 ) -> Response {
     let now = OffsetDateTime::now_utc();
-    match push_request(&state, &realm, form, now).await {
+    match push_request(&state, &realm, &headers, form, now).await {
         Ok(answer) => no_store((StatusCode::CREATED, Json(answer))),
         Err(error) => error.into_response(),
     }
@@ -360,6 +361,7 @@ pub(crate) async fn push(
 async fn push_request(
     state: &OidcState,
     realm: &str,
+    headers: &HeaderMap,
     form: FormPairs,
     now: OffsetDateTime,
 ) -> Result<Value, OAuthError> {
@@ -380,7 +382,19 @@ async fn push_request(
         Rejection::Direct(error) => error,
         Rejection::Redirect { error, .. } => OAuthError::new(error, "the request is refused"),
     })?;
-    let pairs = params.into_pairs();
+    // RFC 9449 §10.1: a proof made here binds the code as `dpop_jkt` does.
+    let endpoint = format!("{}/oauth2/par", state.issuer(realm));
+    let proven = state.proven_key(realm, headers, &endpoint, now).await?;
+    let named = params.get("dpop_jkt").map(str::to_owned);
+    if proven.is_some() && named.is_some() && proven != named {
+        return Err(OAuthError::new(
+            ErrorCode::InvalidDpopProof,
+            "dpop_jkt names another key than the DPoP proof",
+        ));
+    }
+    let mut pairs = params.into_pairs();
+    pairs.retain(|(name, _)| name != "dpop_jkt");
+    pairs.extend(proven.or(named).map(|jkt| ("dpop_jkt".to_owned(), jkt)));
     let size: usize = pairs.iter().map(|(k, v)| k.len() + v.len()).sum();
     if size > MAX_PUSHED_BYTES {
         return Err(OAuthError::invalid_request("the request is too large"));
@@ -518,9 +532,13 @@ async fn open_device(
         sha256(device_code.as_bytes()),
     );
     // One in 25 billion codes per code outstanding is taken: once more is enough.
-    if store.open(key, request.clone(), now).await == Err(RequestStoreError::Conflict) {
-        request.user_code = new_user_code()?;
-        store.open(key, request.clone(), now).await?;
+    match store.open(key, request.clone(), now).await {
+        Err(RequestStoreError::Conflict) => {
+            request.user_code = new_user_code()?;
+            store.open(key, request.clone(), now).await?;
+        }
+        // A code that was not stored is not handed out.
+        opened => opened?,
     }
     let user_code = request.user_code;
     let separator = if page.contains('?') { '&' } else { '?' };
@@ -581,6 +599,7 @@ pub(crate) async fn redeem_device_code(
         sid: Some(session.session_id),
         locale: subject.ok_or(OAuthError::invalid_grant())?.locale,
         resource: granted_resource(&client, params, bound.as_ref(), loopback)?,
+        dpop_jkt: None,
     };
     issue_for_code(state, realm, tx, "device_code", &grant, proven, now).await
 }

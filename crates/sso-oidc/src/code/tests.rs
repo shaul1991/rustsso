@@ -27,6 +27,7 @@ fn grant(sub: Uuid) -> CodeGrant {
         sid: None,
         locale: "ko-KR".to_owned(),
         resource: None,
+        dpop_jkt: None,
     }
 }
 

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { api, ApiError } from "@/lib/api";
 import type { Page, PolicyRequest, Realm, ResourceServers, ServiceStatus } from "@/lib/types";
 import { useApi, useLoader } from "@/lib/use-api";
+import { OtherRealm } from "./realm";
 import { Badge, Notice, Panel, ResourceView, Table, type Tone } from "./ui";
 
 export interface RealmRow {
@@ -158,6 +159,12 @@ export function Dashboard() {
             </Table>
           )}
         </ResourceView>
+      </Panel>
+      <Panel title="Ecosystem realms">
+        <div className="space-y-3 px-4 py-3">
+          <p className="muted">The list above has your own realm only. Enter the ID of an ecosystem realm to manage its invites and organizations.</p>
+          <OtherRealm />
+        </div>
       </Panel>
     </>
   );

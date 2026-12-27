@@ -202,6 +202,10 @@ async fn redeem_code(
     {
         let loopback = state.inner().allow_loopback_resources;
         granted_resource(&client, params, grant.resource.as_ref(), loopback)?;
+        // RFC 9449 §10: a code asked for with a key is worth nothing without it.
+        if grant.dpop_jkt.is_some() && grant.dpop_jkt.as_deref() != proven {
+            return Err(unproven_key());
+        }
         issue_for_code(state, realm, tx, "authorization_code", &grant, proven, now).await
     } else {
         Err(OAuthError::invalid_grant())
@@ -226,6 +230,11 @@ pub(crate) async fn issue_for_code(
         .await?
         .filter(|client| client.accepts(&grant.amr))
         .ok_or(OAuthError::invalid_grant())?;
+    // So must the scope the user approved: nothing the client has lost since is issued.
+    if !grant.scope.is_subset(&client.allowed_scopes) {
+        let why = "the client is no longer allowed the approved scope";
+        return Err(OAuthError::new(ErrorCode::InvalidScope, why));
+    }
     // The subject must still be active and on the session version the code was issued under.
     // `FOR SHARE`, held until the commit: a logout of this subject (`FOR UPDATE`) either
     // went first, and the version no longer matches, or waits and then revokes the family

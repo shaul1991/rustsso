@@ -15,8 +15,9 @@ use sso_crypto::{CryptoError, JwksKeyRing, SigningAlgorithm, SigningKey, Verifyi
 use sso_domain::RealmId;
 use sso_oidc::{OidcState, RealmKeys};
 use sso_storage::{
-    KeyEncryptionKey, NewSigningKey, PgSigningKeyStore, SigningAlgorithm as StoredAlgorithm,
-    SigningKeyState, StorageError,
+    KeyEncryptionKey, NewSigningKey, PgSigningKeyStore, PublishedKey, RealmTx,
+    SigningAlgorithm as StoredAlgorithm, SigningKeyRecord, SigningKeyState, StorageError,
+    begin_realm_tx,
 };
 use time::OffsetDateTime;
 
@@ -73,6 +74,13 @@ fn unusable(realm: &str, error: &dyn std::fmt::Display) -> ServeError {
     ServeError::InvalidSetting(ENV_SIGNING_KEY_ENCRYPTION_KEY, reason)
 }
 
+/// The public key of a row that signs no longer, and the end of its grace window.
+fn retiring(key: &PublishedKey) -> Result<(VerifyingKey, OffsetDateTime), StorageError> {
+    let public = VerifyingKey::from_public_jwk(&key.public_jwk).ok();
+    let found = public.zip(key.grace_until);
+    found.ok_or(StorageError::SigningKeyCrypto)
+}
+
 impl DbKeys {
     /// `pool` must be connected as `rustsso_app`; `key` encrypts and decrypts the rows.
     #[must_use]
@@ -90,8 +98,27 @@ impl DbKeys {
     /// # Errors
     /// [`StorageError::Conflict`] if `replaces` is not what signs any more: another instance
     /// was first.
-    pub(super) async fn rotate(
+    async fn rotate(
         &self,
+        realm: &str,
+        key: &SigningKey,
+        replaces: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let mut tx = begin_realm_tx(&self.pool, realm).await?;
+        self.rotate_in(&mut tx, realm, key, replaces).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// A transaction of `realm` to change its keys in, and to record that in.
+    pub(super) async fn begin(&self, realm: &str) -> Result<RealmTx, StorageError> {
+        begin_realm_tx(&self.pool, realm).await
+    }
+
+    /// [`Self::rotate`] in `tx`, which must not be committed after an error.
+    pub(super) async fn rotate_in(
+        &self,
+        tx: &mut RealmTx,
         realm: &str,
         key: &SigningKey,
         replaces: Option<&str>,
@@ -106,12 +133,33 @@ impl DbKeys {
             pkcs8: key.expose_pkcs8_der(),
         };
         let store = self.store();
-        store.rotate_active_key(realm, new, replaces, GRACE).await
+        store
+            .rotate_active_key_in(tx, realm, new, replaces, GRACE)
+            .await
     }
 
-    /// Ends `kid`, whose grace window must be over.
-    pub(super) async fn retire(&self, realm: &str, kid: &str) -> Result<(), StorageError> {
-        self.store().retire_key(realm, kid).await
+    /// Ends `kid`, whose grace window must be over, and every other key whose window is over
+    /// as well, in `tx`. Returns them all: none if `kid` was retired before.
+    pub(super) async fn retire_in(
+        &self,
+        tx: &mut RealmTx,
+        kid: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        let store = self.store();
+        if !store.retire_key_in(tx, kid).await? {
+            return Ok(Vec::new());
+        }
+        let mut retired = vec![kid.to_owned()];
+        for due in store.due_keys_in(tx).await? {
+            store.retire_key_in(tx, &due).await?;
+            retired.push(due);
+        }
+        Ok(retired)
+    }
+
+    /// Every key `realm` has had, oldest first.
+    pub(super) async fn list(&self, realm: &str) -> Result<Vec<SigningKeyRecord>, StorageError> {
+        self.store().list_keys(realm).await
     }
 
     async fn active(&self, realm: &str) -> Result<Option<SigningKey>, StorageError> {
@@ -161,23 +209,24 @@ impl DbKeys {
             let activated = activated.and_then(|()| ring.activate(&kid, now, MAX_ACCESS_TTL));
             activated.map_err(failed)?;
             let others = self.verify_only(realm).await;
-            for key in others.map_err(|err| unusable(realm, &err))? {
-                ring.admit_retiring(key, now + GRACE).map_err(failed)?;
+            for (key, until) in others.map_err(|err| unusable(realm, &err))? {
+                ring.admit_retiring(key, until).map_err(failed)?;
             }
             keys.signing = ring;
         }
         Ok(())
     }
 
-    /// The published keys of `realm` that sign no longer.
-    async fn verify_only(&self, realm: &str) -> Result<Vec<VerifyingKey>, StorageError> {
+    /// The published keys of `realm` that sign no longer, and until when they count.
+    async fn verify_only(
+        &self,
+        realm: &str,
+    ) -> Result<Vec<(VerifyingKey, OffsetDateTime)>, StorageError> {
         let published = self.store().list_published_jwks(realm).await?;
         let others = published
             .iter()
             .filter(|key| key.state == SigningKeyState::VerifyOnly);
-        let keys = others.map(|key| VerifyingKey::from_public_jwk(&key.public_jwk));
-        let keys: Result<Vec<_>, _> = keys.collect();
-        keys.map_err(|_| StorageError::SigningKeyCrypto)
+        others.map(retiring).collect()
     }
 
     /// Brings the keys `provider` has for `realm` to what the database says.
@@ -218,9 +267,12 @@ impl DbKeys {
                 }
                 tracing::info!(realm, kid, "a signing key of another instance is active");
             } else if key.state == SigningKeyState::VerifyOnly && !held {
-                let key = VerifyingKey::from_public_jwk(&key.public_jwk).map_err(failed)?;
+                let (key, until) = retiring(key)?;
+                if let Some(keys) = rotating {
+                    keys.admit_retiring(key.clone(), until).map_err(failed)?;
+                }
                 let mut ring = ring.write().unwrap_or_else(PoisonError::into_inner);
-                ring.admit_retiring(key, now + GRACE).map_err(failed)?;
+                ring.admit_retiring(key, until).map_err(failed)?;
             }
         }
         if let Some(keys) = rotating {
