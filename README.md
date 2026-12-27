@@ -4,7 +4,7 @@
 
 사람(Passkey)과 사람 아닌 주체(서비스·워크로드·AI 에이전트)를 같은 서버가 발급·조회·회수하는 OAuth 2.1 / OpenID Connect 프로바이더다. 설정은 YAML과 OPA 정책으로 선언하고, 테넌트 격리는 PostgreSQL 16의 강제 RLS가, 변경 승인은 사람만 통과하는 게이트가 맡는다.
 
-> 상태: `v1.3.0` 준비 단계(미배포). [`CHANGELOG.md`](CHANGELOG.md)에 들어 있는 것과 [아직 없는 것](#아직-없는-것)을 먼저 읽기 바란다.
+> 상태: 최신 릴리스는 `v1.3.0`이고 `main`은 `v1.3.1`을 준비한다. [`CHANGELOG.md`](CHANGELOG.md)에 들어 있는 것과 [아직 없는 것](#아직-없는-것)을 먼저 읽기 바란다.
 
 ## 무엇을 하는가
 
@@ -32,7 +32,7 @@
 | `PgChangeApplier`: 승인된 realm·클라이언트 변경을 DB에 반영 | `sso-mcp`, `serve::ops_runtime` | admin 리스너의 `.../policy-requests/{id}/apply`. `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`와 별도 DB 롤(`RUSTSSO_APPLY_DATABASE_URL`) |
 | `KeyRotationManager`: 무중단 JWKS 회전 | `sso-crypto`, `serve::ops_runtime` | admin 리스너의 `/admin/v1/keys/*`. `RUSTSSO_JWKS_ROTATION_ENABLED`. **운영자 realm의 키만** 회전한다. 새 키는 메모리에만 있고, `RUSTSSO_SIGNING_KEY_ENCRYPTION_KEY`를 함께 켜면 암호화해 DB에 둔다 |
 | `WebhookDispatcher`: 서명된 admin 감사 이벤트를 SIEM으로 HTTPS 전송(SSRF 방어) | `sso-mcp`, `serve::ops_runtime` | `RUSTSSO_AUDIT_WEBHOOK_URL`과 `RUSTSSO_AUDIT_WEBHOOK_SECRET`. 최선 노력 전송 |
-| 첫 운영자: `rustsso bootstrap-admin`, `/admin/v1/bootstrap/{start,finish}` | `sso-cli` | CLI가 10분짜리 1회용 토큰을 한 번 출력하고, 그 토큰으로 첫 Passkey를 등록한다. 경로는 admin 리스너에만 있고 유효한 토큰이 없으면 401이다. 콘솔에 등록 화면은 없다 |
+| 첫 운영자: `rustsso bootstrap-admin`, `/admin/v1/bootstrap/{start,finish}` | `sso-cli` | CLI가 10분짜리 1회용 토큰을 한 번 출력하고, 그 토큰으로 첫 Passkey를 등록한다. 경로는 admin 리스너에만 있고 유효한 토큰이 없으면 401이다. 콘솔의 `/bootstrap` 화면이 BFF(`/api/admin/bootstrap/{start,finish}`)를 거쳐 호출한다 |
 | 초대와 조직: `rustsso invite`, `/admin/v1/realms/{realm}/{invites,organizations}` | `sso-cli`, `sso-storage` | admin 리스너. 권한 `admin:invites:manage`·`admin:organizations:manage`. 조직은 만들고 조회하는 데까지만 연결되어 있다 |
 | MCP용 OAuth 2.1: PAR(RFC 9126), Resource Indicators(RFC 8707), DPoP(RFC 9449), Device Flow(RFC 8628), Protected Resource Metadata(RFC 9728) | `sso-oidc`, `serve::platform` | `RUSTSSO_MCP_OAUTH_ENABLED`. Device Flow는 포털과 `RUSTSSO_DEVICE_VERIFICATION_URI`도 필요하고, 코드 입력 화면은 운영자가 만들어야 한다(`apps/account`에는 없다) |
 | Forward-Auth(`GET /api/authz/forward-auth`): Caddy·Traefik·nginx용 인가 판정 | `serve::forward_auth` | `RUSTSSO_FORWARD_AUTH_ENABLED`. 포털이 필요하다. 세션 쿠키가 호스트 전용이라 포털과 같은 호스트의 경로만 보호할 수 있다 |
@@ -56,7 +56,7 @@ rustsso 열은 이 저장소의 코드와 2026-12-27 로컬 실행에서 확인�
 | AI 에이전트 제어면 | `sso-mcp`(라이브러리 크레이트): 읽기 전용 도구 + 사람 전용 승인 게이트 | 해당 기능을 확인하지 않았다 |
 | 멀티테넌트 격리 | DB 강제 RLS(소유자 롤에도 적용) + realm별 키 | realm 단위 격리(애플리케이션 계층) |
 | 사람 인증 | Passkey/WebAuthn(사용자 검증 필수)이 1차 수단. TOTP(RFC 6238)는 2단계용이며, 로그인 단계로 요구하는 것은 포털 라우터뿐이다 | Passkey, OTP 등 다수 |
-| 관리 콘솔 | Next.js standalone, 허용 목록 27개 경로만 전달하는 BFF. 조회, 변경(NHI 회수, 정책 요청 승인, 초대 생성·회수, 조직 생성), 운영자 본인의 Passkey·TOTP 관리. 정책 적용·키 회전·첫 운영자 등록은 admin API에만 있고 콘솔 화면은 없다 | 전체 기능 Admin Console |
+| 관리 콘솔 | Next.js standalone, 허용 목록 29개 경로만 전달하는 BFF. 첫 운영자의 Passkey 등록, 조회, 변경(NHI 회수, 정책 요청 승인, 초대 생성·회수, 조직 생성), 운영자 본인의 Passkey·TOTP 관리. 정책 적용·키 회전은 admin API에만 있고 콘솔 화면은 없다 | 전체 기능 Admin Console |
 | 성숙도 | 릴리스 후보. 외부 감사와 운영 사례가 없다 | 오랜 운영 사례와 넓은 생태계 |
 
 Keycloak에서 옮기는 방법은 [`docs/migration-from-keycloak.md`](docs/migration-from-keycloak.md)에 있다.
@@ -90,7 +90,7 @@ curl -s http://localhost:8080/readyz                                       # {"s
 | [`docs/architecture.md`](docs/architecture.md) | 크레이트 구성, 강제 RLS·WORM 감사 모델, fail-closed 기본값 |
 | [`docs/ai-native-nhi.md`](docs/ai-native-nhi.md) | 에이전트 NHI, 재사용 방지, 회수, `act`·`imp_ro`, 조회 |
 | [`docs/migration-from-keycloak.md`](docs/migration-from-keycloak.md) | 개념 대응표와 단계별 병행 운영 |
-| [`deploy/README.md`](deploy/README.md) | ARM64 이미지, compose, Caddy 허용 목록, 백업·복원, 롤백 |
+| [`deploy/README.md`](deploy/README.md) | ARM64 이미지, [GHCR 이미지](deploy/README.md#미리-빌드한-이미지-ghcr), compose, Caddy 허용 목록, 백업·복원, 롤백 |
 | [`deploy/helm/rustsso`](deploy/helm/rustsso/README.md) | Kubernetes용 최소 Helm 차트 |
 | [`examples/integrations`](examples/integrations) | [FastAPI 자원 서버](examples/integrations/fastapi-nhi/README.md), [Next.js OIDC](examples/integrations/nextjs-oidc/README.md), [MCP 에이전트](examples/integrations/mcp-agent/README.md) |
 | [`apps/console/README.md`](apps/console/README.md) | 운영 콘솔의 보안 불변식 |
@@ -105,11 +105,13 @@ curl -s http://localhost:8080/readyz                                       # {"s
 - **SAML 암호화 assertion과 서명된 AuthnRequest**: 내장 검증기는 assertion 서명 확인만 한다. 서명을 건너뛰는 설정은 없다.
 - **SPIFFE와 새 정책 모듈의 `serve` 연결**: `client_assertion_type` `jwt-spiffe`는 토큰 엔드포인트가 받지 않고, 위임·조건부 접근·인증기 정책은 어떤 로그인이나 발급 판정에도 쓰이지 않는다.
 - **조직 기능**: 멤버십, 도메인, 조직별 로그인은 테이블과 저장소 코드만 있다. 조직은 토큰에 나타나지 않는다. SCIM 그룹도 권한을 주지 않는다.
-- **화면**: 기기 코드 입력 페이지와 첫 운영자 등록 페이지가 없다. API만 있다.
+- **화면**: 기기 코드 입력 페이지가 없다. API만 있다.
+- **실물 인증기 검증**: 콘솔의 첫 운영자 등록(`/bootstrap`)은 가짜 인증기를 쓴 jsdom 테스트로만 확인했다. 실제 브라우저와 하드웨어 인증기로는 확인하지 않았다.
 - **외부 IdP 로그인 뒤 원래 앱으로 돌아가기**: `apps/account`의 IdP 버튼은 `next`를 넘기지 않는다. 앱의 `authorize`에서 시작했어도 외부 IdP로 로그인하면 `/account/security`에서 끝나고, 앱에서 다시 시작하면 이어진다.
 - **`apply` 명령**: CLI는 없다. 승인된 번들은 admin API의 적용 경로로 반영한다. 새 realm은 키 파일을 두고 재시작해야 서비스된다. 스위치를 켜지 않은 배포에서는 필요한 행을 SQL로 넣는다([`deploy/README.md`](deploy/README.md) 3단계).
 - **MCP 전송 계층**: `sso-mcp`는 `rmcp` 서버 핸들러를 제공하는 라이브러리다. `rustsso` 바이너리는 MCP 엔드포인트를 열지 않는다.
-- 공개 컨테이너 이미지와 Helm 저장소, 외부 보안 감사.
+- **`v1.3.0` 이하의 공개 컨테이너 이미지**: [GHCR 이미지](deploy/README.md#미리-빌드한-이미지-ghcr)는 `v1.3.1` 태그부터 게시한다.
+- Helm 저장소, 외부 보안 감사.
 
 ## 개발
 
