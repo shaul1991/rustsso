@@ -31,7 +31,7 @@ const REALM: &str = "ecosystem";
 const ECDSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
 const SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
 
-fn now() -> OffsetDateTime {
+pub(crate) fn now() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
 }
 
@@ -297,7 +297,7 @@ impl Response {
     }
 }
 
-fn config() -> SamlSpConfig {
+pub(crate) fn config() -> SamlSpConfig {
     SamlSpConfig {
         enable_saml: true,
         sp_entity_id: SP.into(),
