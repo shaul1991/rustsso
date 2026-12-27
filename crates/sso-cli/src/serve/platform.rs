@@ -354,6 +354,11 @@ impl Host<'_> {
         }
         let realms = self.config.realms();
         let absent = absent_routes(wanted_mcp);
+        if wanted.rate_limit.is_none() {
+            tracing::warn!(
+                "no rate limit: set {ENV_RATE_LIMIT_ENABLED}=true, unless a proxy in front has one"
+            );
+        }
         let limiter = wanted.rate_limit.map(|(limits, digest)| {
             if limits.trusted_proxies.is_empty() {
                 tracing::warn!(

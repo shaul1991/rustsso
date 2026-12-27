@@ -6,7 +6,7 @@
 
 People sign in with passkeys. Services, workloads and agents authenticate with their own keys, have a named owner and an expiry date, and stop passing introspection as soon as they are revoked. Configuration is YAML, checked against OPA policies before it is applied.
 
-> The latest release is `v1.4.0`; `main` is preparing `v1.5.0`. There has been no external security audit. Read [what is not there yet](#not-there-yet) before you plan around it.
+> The latest release is `v1.5.0`; `main` is preparing `v1.6.0`, which hardens rate limits, outbound address checks, security headers and supply-chain checks. Read its three [compatibility notes](CHANGELOG.md) before you upgrade. There has been no external security audit. Read [what is not there yet](#not-there-yet) before you plan around it.
 
 ## Try it locally in 60 seconds
 
@@ -64,7 +64,7 @@ docker compose -f deploy/docker-compose.demo.yml down -v    # removes the genera
 | SSF 1.0 / CAEP 1.0 events, audit webhook | Opt-in | `RUSTSSO_SSF_ENABLED`, `RUSTSSO_AUDIT_WEBHOOK_URL`. Best-effort delivery |
 | Applying approved changes, signing-key rotation | Opt-in | Admin API only, no console screen. Rotation covers the operator realm's key |
 | State shared by several instances | Opt-in | `RUSTSSO_HA_PG_STORE_ENABLED`. Has [gaps](#not-there-yet) |
-| Rate limiting | Opt-in | `RUSTSSO_RATE_LIMIT_ENABLED`. Per client address |
+| Rate limiting | Opt-in | `RUSTSSO_RATE_LIMIT_ENABLED` (default `false`). Eight classes of routes, each counted per client address. Behind a proxy and the web apps it also needs `trusted_proxies` and `CONSOLE_FORWARD_CLIENT_IP` / `ACCOUNT_FORWARD_CLIENT_IP`, both off by default: follow the [enablement order](deploy/README.md#요청-속도-제한을-켜는-순서-16) |
 | Organizations | Partial | Create and list through the admin API; memberships and domains are library only |
 | MCP server (`sso-mcp`): seven read-only tools and one that proposes a change, the prompt `connect_new_service`, seven resources | Library only | The binary opens no MCP endpoint |
 | SPIFFE JWT-SVID, delegation, conditional access and authenticator policies | Library only | |
@@ -87,7 +87,10 @@ agents, APIs ──▶ TLS proxy ──────▶ public listener :8080 ─
 - **Audit log:** triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on `audit_events` for every role, including the owner.
 - **Human approval:** tools and agents can propose a change, not approve one. An approval is bound to the SHA-256 of the exact diff, and an NHI's approval gets a 403. [Direct setup](docs/architecture.md#직접-설정-15), off by default, is the one way around a second person: an operator with a passkey check from the last 15 minutes, for `ecosystem` realms only, and never through a tool.
 - **Keys:** only regular files with mode `0600` or `0400` are read, and no symbolic link is followed. Signatures are EdDSA or ES256, through `aws-lc-rs`. `unsafe_code` is forbidden across the workspace.
+- **Outbound requests:** webhooks, SSF pushes, back-channel logout and external IdP requests share one deny list of non-public addresses (`sso_domain::is_public_ip`). A host is resolved once, refused if any of its addresses is on the list, and connected to at the checked address. Redirects are not followed.
+- **HTTP headers:** the API and both web apps send HSTS, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, a CSP, and `same-origin` COOP and CORP. API redirects omit COOP. The set was chosen against OWASP ASVS Level 2, which is a design target here, not a certification. [Exact values](docs/architecture.md#보안-헤더-16).
 - **Containers:** the images run as UID `10001`. The provided Compose files add a read-only root filesystem for the server and web apps, and drop their capabilities.
+- **Automated checks:** CodeQL, Trivy, `npm audit` and `cargo-deny` run on pull requests and on `main`, and again every week for new advisories. Dependabot proposes updates. Report a vulnerability as [`SECURITY.md`](SECURITY.md) describes.
 - **Supply chain:** `linux/amd64` and `linux/arm64` images are built on native runners, with an SPDX SBOM and SLSA v1 provenance:
 
 ```sh

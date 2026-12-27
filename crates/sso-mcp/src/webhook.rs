@@ -21,7 +21,7 @@
 
 use std::fmt::{self, Write as _};
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use aws_lc_rs::hmac;
@@ -196,43 +196,8 @@ impl WebhookEndpoint {
     }
 }
 
-/// Whether `ip` is a globally routable unicast address a webhook may be sent to.
-///
-/// IPv6 is allowlisted: only native global unicast `2000::/3`, minus its special-purpose
-/// blocks (`2001::/23` with Teredo `2001::/32` and benchmarking `2001:2::/48`,
-/// documentation `2001:db8::/32` and `3fff::/20`, 6to4 `2002::/16`). Everything outside it
-/// is refused, which covers unspecified `::`, loopback `::1`, IPv4-mapped `::ffff:0:0/96`
-/// whatever address it carries, NAT64 `64:ff9b::/96`, unique local `fc00::/7`, link-local
-/// `fe80::/10` and multicast `ff00::/8`.
-#[must_use]
-pub fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_v4(v4),
-        IpAddr::V6(v6) => {
-            let [first, second, ..] = v6.segments();
-            let global_unicast = first & 0xe000 == 0x2000;
-            let protocol_assignments = first == 0x2001 && second < 0x0200;
-            let documentation =
-                (first == 0x2001 && second == 0x0db8) || (first == 0x3fff && second & 0xf000 == 0);
-            let six_to_four = first == 0x2002;
-            global_unicast && !(protocol_assignments || documentation || six_to_four)
-        }
-    }
-}
-
-fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !(a == 0
-        || ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || a >= 240
-        || (a == 100 && b & 0xc0 == 64)
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 198 && b & 0xfe == 18))
-}
+/// Whether a webhook may be sent to an address.
+pub use sso_domain::is_public_ip as is_public;
 
 /// One HTTP `POST`, already checked and signed.
 #[derive(Clone, Copy)]

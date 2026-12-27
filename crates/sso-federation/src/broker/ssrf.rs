@@ -3,6 +3,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use sso_domain::is_public_ip;
+
 use crate::Error;
 
 const MAX_URL_LEN: usize = 2048;
@@ -21,50 +23,26 @@ pub enum OutboundPolicy {
     LoopbackTestMode,
 }
 
-/// Whether `ip` is an address no identity provider lives at: loopback, private, link-local
-/// (the cloud metadata address `169.254.169.254` included), carrier-grade NAT, multicast,
-/// reserved and documentation ranges, and every IPv6 form that embeds such an IPv4 address.
+/// NAT64: the last 32 bits of `64:ff9b::/96` are the IPv4 address that is reached.
+const NAT64: Ipv6Addr = Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0);
+
+/// Whether `ip` is an address no identity provider lives at: one that is not public
+/// ([`is_public_ip`]). An IPv4-mapped or NAT64 address is judged by the IPv4 address in it:
+/// a host with IPv6 only reaches every IPv4 provider through NAT64.
 ///
 /// [`check_outbound_url`] applies it to IP literals. A transport must apply it to every
 /// address a host name resolves to and connect only to an address it checked, or a DNS
 /// answer can point a public name at an internal address.
 #[must_use]
 pub fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => forbidden_v4(ip),
-        IpAddr::V6(ip) => forbidden_v6(ip),
-    }
-}
-
-fn forbidden_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || a == 0
-        || a >= 240
-        || (a == 100 && (64..128).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 198 && (18..20).contains(&b))
-}
-
-fn forbidden_v6(ip: Ipv6Addr) -> bool {
-    let s = ip.segments();
-    // IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`, which covers `::` and
-    // `::1`) and NAT64 (`64:ff9b::/96`) all reach the embedded IPv4 address.
-    let embeds_v4 = (s[..5] == [0; 5] && (s[5] == 0 || s[5] == 0xffff))
-        || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]);
-    if embeds_v4 {
-        let (high, low) = (s[6].to_be_bytes(), s[7].to_be_bytes());
-        return forbidden_v4(Ipv4Addr::new(high[0], high[1], low[0], low[1]));
-    }
-    ip.is_multicast()
-        || s[0] & 0xfe00 == 0xfc00 // unique local, fc00::/7
-        || s[0] & 0xff80 == 0xfe80 // link-local and site-local, fe80::/9
-        || s[0] == 0x2002 // 6to4, embeds an IPv4 address
-        || (s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8)) // Teredo & co., documentation
+    let reached = match ip {
+        IpAddr::V6(v6) if v6.segments()[..6] == NAT64.segments()[..6] => {
+            let [.., a, b, c, d] = v6.octets();
+            IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+        }
+        ip => ip.to_canonical(),
+    };
+    !is_public_ip(reached)
 }
 
 /// A DNS name that can only be a public one: at least two labels of letters, digits and

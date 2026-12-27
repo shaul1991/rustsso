@@ -254,7 +254,25 @@ services:
 
 ### 1.2·1.3 기능
 
-모두 기본 꺼짐이고 이 디렉터리의 compose는 어느 것도 켜지 않는다. 환경 변수와 설정 파일 형식은 [`docs/architecture.md`](../docs/architecture.md#1213-기능-스위치-기본-꺼짐)에 있다. 설정 파일(`forward-auth`, SSF, SCIM, 외부 IdP)은 `registry/`처럼 `0600`, `10001:10001`로 두고 읽기 전용으로 마운트한다. `RUSTSSO_RATE_LIMIT_ENABLED`를 켜면 `RUSTSSO_RATE_LIMIT_CONFIG`의 `trusted_proxies`에 Caddy 네트워크의 대역을 적는다. 적지 않으면 모든 요청이 Caddy 주소 하나로 세어진다. 여러 인스턴스에서 속도 카운터를 PostgreSQL에 두면 오래된 행은 운영자가 지운다.
+모두 기본 꺼짐이고 이 디렉터리의 compose는 어느 것도 켜지 않는다. 환경 변수와 설정 파일 형식은 [`docs/architecture.md`](../docs/architecture.md#1213-기능-스위치-기본-꺼짐)에 있다. 설정 파일(`forward-auth`, SSF, SCIM, 외부 IdP)은 `registry/`처럼 `0600`, `10001:10001`로 두고 읽기 전용으로 마운트한다. 요청 속도 제한은 아래 순서로 켠다.
+
+#### 요청 속도 제한을 켜는 순서 (1.6)
+
+브라우저의 요청은 프록시 → BFF(`apps/console`, `apps/account`) → API로 온다. API가 보는 피어는 BFF이므로, 준비 없이 4번부터 켜면 모든 이용자가 주소 하나로 세어져 서로의 로그인을 막는다. 반드시 이 순서로 한다.
+
+1. **앞단 프록시가 `X-Forwarded-For`를 쓰는지 확인한다.** 클라이언트가 보낸 값을 덮어쓰거나 그 뒤에 실제 주소를 덧붙여야 하고, 두 앱에는 이 프록시로만 닿을 수 있어야 한다. 아니면 클라이언트가 주소를 위조할 수 있으므로 여기서 멈춘다. Caddy의 `reverse_proxy`는 기본으로 덮어쓴다. nginx는 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`가 필요하다.
+2. **BFF의 전달을 켠다.** 콘솔에 `CONSOLE_FORWARD_CLIENT_IP=true`, 계정 포털에 `ACCOUNT_FORWARD_CLIENT_IP=true`를 주고 재시작한다. 정확히 `true`만 켜짐이다. 프록시는 포트 없이 주소만 적어야 한다. `1.2.3.4:1234`처럼 IP 주소가 아닌 항목이 하나라도 있으면 BFF가 헤더 전체를 버리고, 요청은 BFF의 주소로 세어진다. 3번 전까지 API는 이 헤더를 믿지 않는다.
+3. **`trusted_proxies`에 프록시와 BFF의 대역을 적는다.** API에 직접 연결하는 프록시와 BFF, 그리고 그 앞에 프록시가 더 있으면 그 대역까지 모두 적는다. 이 대역의 모든 호스트는 클라이언트 주소를 마음대로 정할 수 있으므로 좁게 적는다. Docker 네트워크의 대역은 `docker network inspect <네트워크> --format '{{(index .IPAM.Config 0).Subnet}}'`로 본다.
+
+   ```sh
+   RUSTSSO_RATE_LIMIT_CONFIG='{"trusted_proxies": ["172.20.0.0/24", "172.21.0.0/24"]}'
+   ```
+
+4. **`RUSTSSO_RATE_LIMIT_ENABLED=true`로 API를 재시작한다.** 기동 로그에 `no trusted_proxies` 경고가 없어야 한다. 서로 다른 두 주소에서 접속해, 한쪽이 429를 받는 동안 다른 쪽은 받지 않는지 확인한다.
+
+3번과 4번의 값은 `docker-compose.auth.yml`이 넘기지 않으므로 덮어쓰기 파일의 `rustsso-api.environment`에 적는다. 분류별 기본값과 바꾸는 방법은 [`docs/architecture.md`](../docs/architecture.md#요청-속도-제한-분류-16)에 있다. 콘솔이 부르는 admin 리스너에도 같은 설정이 적용된다. 끌 때는 4번부터 거꾸로 한다.
+
+여러 인스턴스에서 속도 카운터를 PostgreSQL에 두면(`RUSTSSO_HA_PG_STORE_ENABLED`) `auth_rate_limit_buckets`의 오래된 행은 서버가 지우지 않는다. `rustsso_app`에 `DELETE` 권한이 없으므로 운영자가 주기적으로 지운다.
 
 ## 4. Caddy
 

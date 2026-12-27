@@ -28,6 +28,9 @@ confidence-threshold = 0.9
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+# Outbound HTTP goes through the transports that pin the checked address. A client that
+# resolves names or follows redirects itself would undo that.
+deny = [{ name = "reqwest" }, { name = "ureq" }, { name = "isahc" }, { name = "curl" }]
 
 [sources]
 unknown-registry = "deny"

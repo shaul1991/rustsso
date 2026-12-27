@@ -11,6 +11,7 @@ import { AuditTriage } from "@/components/audit";
 import { Dashboard } from "@/components/dashboard";
 import { NhiPanel } from "@/components/realm";
 import { ConsoleShell, SessionContext } from "@/components/session";
+import { ApiError, describeError } from "@/lib/api";
 import type { SessionStart } from "@/lib/types";
 import { fromBase64Url, toBase64Url } from "@/lib/webauthn";
 
@@ -419,4 +420,11 @@ it("sends organization names trimmed as the admin API trims them, and none that 
 it("login links to the first-operator setup", () => {
   render(<LoginPage />);
   expect(screen.getByRole("link", { name: "Enroll first operator Passkey" }).getAttribute("href")).toBe("/bootstrap");
+});
+
+it("explains a rate limit, unless the error has a message of its own", async () => {
+  mockApi({ "GET /realms/acme/organizations": fail(429, "rate_limited") });
+  inSession(<Organizations realm="acme" />);
+  expect(await screen.findByText("Too many attempts. Wait a moment and try again.")).toBeTruthy();
+  expect(describeError(new ApiError(429, "temporarily_unavailable"))).toMatch(/database is busy/);
 });

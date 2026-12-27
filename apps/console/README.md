@@ -10,11 +10,17 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 메서드·경로 �
   slug(`[a-z][a-z0-9_-]{0,62}`), 클라이언트 id는 `[a-z0-9_-]{1,64}`, NHI·정책 요청 id는 UUID만 통과한다. `PATCH`를 받는 경로는 없다.
 - 쿼리는 목록 경로의 `limit`·`cursor`, `audit/triage`의 `since`·`until`·`action_prefix`·`limit`만, 각각
   한 번, 128자 이하로 전달한다. 그 외 쿼리는 `404`다.
-- BFF는 자체 자격 증명이 없다. 호출자의 admin 세션 쿠키와 `X-CSRF-Token`만 전달한다. DB 접근, 공유 admin
+- BFF는 자체 자격 증명이 없다. 호출자의 admin 세션 쿠키와 `X-CSRF-Token`만 전달한다(클라이언트 주소는 아래 옵트인). DB 접근, 공유 admin
   토큰, CORS 헤더가 없다.
 - 세션 쿠키 이름은 `admin/mod.rs`와 같다. 기본은 `__Host-rustsso_admin` 하나뿐이고, 그 외 쿠키는 upstream으로
   보내지 않는다. `RUSTSSO_ADMIN_DEV_LOOPBACK=true`이면서 `CONSOLE_ALLOWED_ORIGIN`이 `http://127.0.0.1[:port]`
   또는 `http://localhost[:port]`일 때만 `rustsso_admin_dev`도 허용한다(로컬 E2E 전용).
+- 클라이언트 주소는 기본으로 upstream에 보내지 않는다. `CONSOLE_FORWARD_CLIENT_IP`가 정확히 `true`이고 받은 `X-Forwarded-For`가 1,024자
+  이하이며 쉼표로 나눈 모든 항목이 IPv4나 IPv6 주소일 때만 전달한다. 빈 항목, 포트, 이름, zone이 하나라도 있으면 헤더 전체를 버린다.
+  `[IPv6]`는 대괄호를 벗기고 항목 사이를 `, `로 맞춰 보낸다. 앞단 프록시가 `X-Forwarded-For`를 덮어쓰거나 덧붙이고, 앱에 그 프록시로만
+  닿을 수 있을 때만 켠다. 그렇지 않으면 클라이언트가 주소를 위조할 수 있다. API의 `trusted_proxies`에는 BFF의 주소를 넣는다. 꺼져 있거나
+  형식이 틀리면 API의 요청 제한은 BFF 주소로 센다. `Forwarded`, `CF-Connecting-IP`, `X-Real-IP`는 어느 경우에도 전달하지 않는다.
+- upstream의 `Retry-After`는 0 이상 18446744073709551615(`u64` 최댓값) 이하의 10진 정수(초)일 때만 돌려준다.
 - `Set-Cookie`는 `/session/finish`·`/session/logout`의 2xx 응답에서 위 세션 쿠키만 돌려준다. 그 외 경로와
   비 2xx 응답의 `Set-Cookie`는 모두 버린다.
 - `POST`와 `PUT`은 `Origin`이 `CONSOLE_ALLOWED_ORIGIN`과 정확히 일치해야 하고, 세션이 없는 단계인
@@ -25,7 +31,9 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 메서드·경로 �
   오류를 포함한 모든 응답이 `Cache-Control: no-store`다.
 - Cloudflare Access 검증(`src/lib/cf-access.ts`)은 기본 OFF다. 켜면 설정 누락, JWT 누락, `exp` 없는
   JWT, 검증 실패 시 `403`으로 닫힌다.
-- 문서 응답은 `src/proxy.ts`의 요청별 nonce CSP, 그 외 응답은 `next.config.ts`의 정적 보안 헤더를 받는다.
+- 정적 보안 헤더(`nosniff`, `X-Frame-Options`, `Referrer-Policy`, HSTS, COOP·CORP `same-origin`, `Permissions-Policy`)는
+  `next.config.ts`가 모든 응답에 붙인다. `Permissions-Policy`는 Passkey만 같은 출처에 허용한다.
+  정적 CSP는 `default-src 'none'`이고, 문서 응답에서는 `src/proxy.ts`의 요청별 nonce CSP가 이를 대신한다.
 - 승인된 정책 요청의 적용(실행)과 break-glass는 콘솔에 없다. 적용은 admin API, break-glass는 오프라인 CLI에만 있다.
   realm 하나나 클라이언트 하나를 바로 쓰는 [직접 설정](#직접-설정과-가이드-setup)은 이와 다른 기능이고 서버에서 기본 꺼짐이다.
 - `..`와 `%2e%2e`는 Next.js 서버가 라우팅 전에 정규화하므로, 정규화된 경로가 허용 목록 검사를 받는다.
