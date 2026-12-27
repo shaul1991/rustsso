@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import LoginPage from "@/app/login/page";
+import { Invites, Organizations } from "@/components/access";
 import { Approvals } from "@/components/approvals";
 import { AuditTriage } from "@/components/audit";
 import { Dashboard } from "@/components/dashboard";
@@ -298,4 +299,49 @@ it("login runs start → navigator.credentials.get → finish and reports a dism
     challenge_id: CHALLENGE_ID,
     credential: { id: "cred-1", rawId: "AQID", type: "public-key", response: { clientDataJSON: "AQ", authenticatorData: "Ag", signature: "-_8", userHandle: "AY88Hm8KfX6aUx8uPUxbag" } },
   });
+});
+
+it("creates an invite, shows its code once and stores it nowhere, and revokes after confirmation", async () => {
+  const invite = { id: UUID, allowed_email: "new@example.com", max_uses: 1, use_count: 0, expires_at: "2099-01-01T00:00:00Z", revoked_at: null, created_at: "2026-12-01T00:00:00Z" };
+  const stored = vi.spyOn(Storage.prototype, "setItem");
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  mockApi({
+    "GET /realms/acme/invites": page([invite, { ...invite, id: "spent", use_count: 1 }, { ...invite, id: "gone", revoked_at: "2026-12-02T00:00:00Z" }]),
+    "POST /realms/acme/invites": { ...invite, code: "one-time-code" },
+    [`DELETE /realms/acme/invites/${UUID}`]: invite,
+  });
+  inSession(<Invites realm="acme" />);
+  expect((await screen.findByText("spent")).closest("tr")!.textContent).toContain("used");
+  expect(screen.getByText("gone").closest("tr")!.textContent).toContain("revoked");
+
+  fireEvent.change(screen.getByLabelText("Email (optional)"), { target: { value: "new@example.com" } });
+  fireEvent.submit(screen.getByRole("button", { name: "Create invite" }).closest("form")!);
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByText("one-time-code")).toBeTruthy();
+  expect(posts()[0]!.body).toEqual({ allowed_email: "new@example.com", max_uses: 1, ttl_secs: 604_800 });
+  expect(posts()[0]!.headers.get("x-csrf-token")).toBe("csrf-1");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Copy code" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith("one-time-code"));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+  expect(document.body.innerHTML).not.toContain("one-time-code");
+  expect(stored).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+  expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Revoke now" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(calls.find((c) => c.method === "DELETE")!.headers.get("x-csrf-token")).toBe("csrf-1");
+});
+
+it("lists and creates organizations, and explains a taken slug", async () => {
+  const organization = { id: UUID, slug: "north", display_name: "North Ltd", status: "active", created_at: "2026-12-01T00:00:00Z" };
+  mockApi({ "GET /realms/acme/organizations": page([organization]), "POST /realms/acme/organizations": fail(409, "slug_taken") });
+  inSession(<Organizations realm="acme" />);
+  expect((await screen.findByText("North Ltd")).closest("tr")!.textContent).toContain("active");
+  fireEvent.change(screen.getByLabelText("Slug"), { target: { value: "north" } });
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: " North " } });
+  fireEvent.submit(screen.getByRole("button", { name: "Create organization" }).closest("form")!);
+  expect(await screen.findByText("An organization with this slug already exists.")).toBeTruthy();
+  expect(posts()[0]!.body).toEqual({ slug: "north", display_name: "North" });
 });

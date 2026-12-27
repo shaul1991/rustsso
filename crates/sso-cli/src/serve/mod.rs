@@ -62,11 +62,13 @@
 
 pub mod admin;
 pub mod federation_broker;
+pub mod forward_auth;
 mod keyfile;
 pub mod nhi;
 pub mod observe;
 pub mod ops_runtime;
 pub mod portal_oidc;
+pub mod rate_limit;
 pub mod resource;
 mod wiring;
 

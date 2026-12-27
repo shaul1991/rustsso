@@ -11,6 +11,7 @@
 //!   else: no identity provider, no passkey, no MCP server, no AI.
 //! - [`db`] keeps the database URL, which carries a password, out of every output.
 
+pub mod bootstrap;
 pub mod break_glass;
 pub mod check;
 pub mod db;
