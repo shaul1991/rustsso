@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState, useSyncExternalStore } from "react";
 import { api, ApiError, describeError } from "@/lib/api";
 import type { SessionStart } from "@/lib/types";
@@ -68,6 +69,12 @@ export default function LoginPage() {
         <button type="button" className="btn btn-primary h-9 w-full justify-center" disabled={busy || !supported} onClick={onSignIn}>
           {busy ? "Waiting for passkey…" : "Sign in with passkey"}
         </button>
+        <p className="muted text-xs">
+          Initial setup?{" "}
+          <Link className="link" href="/bootstrap">
+            Enroll first operator Passkey
+          </Link>
+        </p>
       </div>
     </main>
   );

@@ -379,6 +379,8 @@ it("takes the slugs and names of organizations that the database takes", () => {
   // Characters, not UTF-16 units: one of these takes two. No control characters, as in the admin API.
   const names = [
     ["A\u2028B", true], ["A\u2029B", true], ["A\tB", false], ["A\u007fB", false], ["A\u0085B", false], ["\tNorth\t", true],
+    // Trimmed as `str::trim()` does it: U+0085 is White_Space, U+FEFF is not, so it counts.
+    ["\u0085North\u0085", true], ["\u0085", false], [`\u0085${"n".repeat(longest)}\u0085`, true], [`\uFEFF${"n".repeat(longest - 1)}`, true], [`\uFEFF${"n".repeat(longest)}`, false],
     ["N", true], [" North Ltd ", true], ["북", true], ["😀".repeat(longest), true], ["", false], ["   ", false], ["n".repeat(longest + 1), false], ["😀".repeat(longest + 1), false],
   ] as const;
   for (const [value, valid] of names) expect(takes("Name", value), JSON.stringify(value)).toBe(valid);
@@ -394,4 +396,26 @@ it("lists and creates organizations, and explains a taken slug", async () => {
   fireEvent.submit(screen.getByRole("button", { name: "Create organization" }).closest("form")!);
   expect(await screen.findByText("An organization with this slug already exists.")).toBeTruthy();
   expect(posts()[0]!.body).toEqual({ slug: "north", display_name: "North" });
+});
+
+it("sends organization names trimmed as the admin API trims them, and none that is then too long", async () => {
+  mockApi({ "GET /realms/acme/organizations": page([]), "POST /realms/acme/organizations": fail(409, "slug_taken") });
+  inSession(<Organizations realm="acme" />);
+  const submit = async (name: string) => {
+    fireEvent.change(screen.getByLabelText("Slug"), { target: { value: "north" } });
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: name } });
+    fireEvent.click(await screen.findByRole("button", { name: "Create organization" })); // a click validates, `fireEvent.submit` does not
+  };
+  await submit(`\uFEFF${"n".repeat(200)}`);
+  expect(posts()).toHaveLength(0);
+  for (const [typed, sent] of [["\u0085North\u0085", "North"], ["\u3000\u2028North\u00a0", "North"], ["\uFEFFNorth", "\uFEFFNorth"]] as const) {
+    calls.length = 0;
+    await submit(typed);
+    await waitFor(() => expect(posts().map((c) => c.body)).toEqual([{ slug: "north", display_name: sent }]));
+  }
+});
+
+it("login links to the first-operator setup", () => {
+  render(<LoginPage />);
+  expect(screen.getByRole("link", { name: "Enroll first operator Passkey" }).getAttribute("href")).toBe("/bootstrap");
 });

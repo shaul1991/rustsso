@@ -1,4 +1,4 @@
-import type { PasskeyRegisterStartResponse, SessionStart } from "./types";
+import type { PasskeyRegisterStartResponse, RegistrationCredentialJson, SessionStart } from "./types";
 
 export function fromBase64Url(value: string): Uint8Array<ArrayBuffer> {
   const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
@@ -51,7 +51,7 @@ export function toCreationOptions(json: PasskeyRegisterStartResponse["options"][
 const TRANSPORTS = ["usb", "nfc", "ble", "internal", "hybrid"];
 
 /** The JSON webauthn-rs reads as a `RegisterPublicKeyCredential`. */
-export function serializeCreationCredential(credential: PublicKeyCredential) {
+export function serializeCreationCredential(credential: PublicKeyCredential): RegistrationCredentialJson {
   const response = credential.response as AuthenticatorAttestationResponse;
   // Absent on older browsers; the server then stores no transport hint.
   const transports = response.getTransports?.().filter((t) => TRANSPORTS.includes(t));
