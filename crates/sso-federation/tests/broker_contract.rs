@@ -496,6 +496,27 @@ fn ssrf_guard_admits_public_https_destinations_only() {
     let forbidden = |ip: &str| is_forbidden_ip(ip.parse::<IpAddr>().unwrap());
     let internal = "10.1.2.3 169.254.169.254 127.0.0.1 ::1 fc00::1 ::ffff:192.168.0.1";
     assert!(internal.split(' ').all(forbidden) && !forbidden("93.184.216.34"));
+    let special = "192.88.99.1 168.63.129.16 3fff::1 2002:808:808::1 2001::1 fec0::1 100::1 \
+        4000::1 ::8.8.8.8 64:ff9b:1::808:808";
+    for ip in special.split_whitespace() {
+        assert!(forbidden(ip), "{ip}");
+        let host = if ip.contains(':') {
+            format!("[{ip}]")
+        } else {
+            ip.to_owned()
+        };
+        assert!(refused(&format!("https://{host}/jwks"), production), "{ip}");
+    }
+    // NAT64 is how a host with IPv6 only reaches IPv4: it is as good as the address in it.
+    assert!(!forbidden("64:ff9b::808:808") && !forbidden("::ffff:8.8.8.8"));
+    for ip in [
+        "64:ff9b::a00:8",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b::7f00:1",
+        "64:ff9b::a83f:8110",
+    ] {
+        assert!(forbidden(ip), "{ip}");
+    }
 }
 
 #[tokio::test]

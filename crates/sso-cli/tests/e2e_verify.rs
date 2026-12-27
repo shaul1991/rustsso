@@ -335,6 +335,19 @@ async fn send(router: &Router, request: Request<Body>) -> (StatusCode, HeaderMap
     (status, headers, String::from_utf8_lossy(&body).into_owned())
 }
 
+/// The opener, resource and cache policy of a response.
+fn isolation(headers: &HeaderMap) -> [Option<&str>; 3] {
+    let names = [
+        "cross-origin-opener-policy",
+        "cross-origin-resource-policy",
+        "cache-control",
+    ];
+    names.map(|name| headers.get(name).map(|value| value.to_str().unwrap()))
+}
+
+/// [`isolation`] of discovery and the JWKS, which do not say that they may be kept.
+const PUBLISHED: [Option<&str>; 3] = [Some("same-origin"), Some("same-origin"), Some("no-store")];
+
 #[test]
 fn live_tests_are_not_skipped_in_ci() {
     if std::env::var_os("CI").is_some() {
@@ -916,6 +929,8 @@ async fn the_app_router_serves_probes_metrics_discovery_and_jwks() {
         ("x-frame-options", "DENY"),
         ("referrer-policy", "no-referrer"),
         ("cache-control", "no-store"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
     ] {
         assert_eq!(
             headers.get(name).and_then(|v| v.to_str().ok()),
@@ -937,8 +952,9 @@ async fn the_app_router_serves_probes_metrics_discovery_and_jwks() {
     for realm in ["admin", "ecosystem"] {
         let issuer = format!("{BASE_URL}/realms/{realm}");
         let path = format!("/realms/{realm}/.well-known/openid-configuration");
-        let (status, _, body) = get(&router, &path).await;
+        let (status, headers, body) = get(&router, &path).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(isolation(&headers), PUBLISHED);
         let document: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(document["issuer"], issuer);
         assert_eq!(
@@ -950,9 +966,10 @@ async fn the_app_router_serves_probes_metrics_discovery_and_jwks() {
             json!(["S256"])
         );
 
-        let (status, _, body) =
+        let (status, headers, body) =
             get(&router, &format!("/realms/{realm}/.well-known/jwks.json")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(isolation(&headers), PUBLISHED);
         let jwks: Value = serde_json::from_str(&body).unwrap();
         let published = jwks["keys"].as_array().unwrap();
         assert_eq!(published.len(), 1);
@@ -1011,6 +1028,21 @@ async fn the_app_router_serves_probes_metrics_discovery_and_jwks() {
         (StatusCode::NOT_FOUND, r#"{"error":"not_found"}"#)
     );
     assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    let same = Some("same-origin");
+    assert_eq!(isolation(&headers), [same, same, Some("no-store")]);
+
+    // A redirect keeps the popup it is followed in connected to the page that opened it.
+    sqlx::query("INSERT INTO clients (client_id, realm_id, tier, audience, redirect_uris, allowed_scopes, allowed_exchange_auds, region_policy_json, auth_methods, config_sha256) VALUES ('popup', 'ecosystem', 'first_party', 'api:popup', '{https://app.e2e.invalid/cb}', '{openid}', '{}', $1, '{passkey}', repeat('0', 64))")
+        .bind(json!({"supported_regions": ["KR"], "cross_region_access": "deny"}))
+        .execute(&db.owner)
+        .await
+        .unwrap();
+    let authorize = "/realms/ecosystem/oauth2/authorize?response_type=code&client_id=popup\
+         &redirect_uri=https%3A%2F%2Fapp.e2e.invalid%2Fcb&scope=openid&state=s1\
+         &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256";
+    let (status, headers, body) = get(&router, authorize).await;
+    assert!(status.is_redirection(), "{status} {body}");
+    assert_eq!(isolation(&headers), [None, same, Some("no-store")]);
 
     // Metrics: counts by method, route template and status. Nothing a caller typed.
     let (status, headers, metrics) = get(&router, "/metrics").await;

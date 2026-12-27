@@ -91,7 +91,8 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::middleware::from_fn_with_state;
+use axum::middleware::{from_fn_with_state, map_response};
+use axum::response::Response;
 use axum::routing::get;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -592,7 +593,12 @@ impl AppParts {
         let ops = self.ops.clone().map(build_ops_admin_router);
         let admin = self.admin.clone();
         let router = admin.map(|state| build_admin_router(state, ops.unwrap_or_default()));
-        router.map(|router| self.platform.limited(router))
+        // Outside the rate limit, so that its refusals carry the headers as well.
+        let secured = map_response(|mut response: Response| async {
+            observe::secure(&mut response);
+            response
+        });
+        router.map(|router| self.platform.limited(router).layer(secured))
     }
 }
 

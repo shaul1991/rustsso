@@ -85,10 +85,13 @@ async fn loopback_test_mode_opens_loopback_and_nothing_else() {
 
 #[test]
 fn only_public_addresses_are_public() {
-    let public = "8.8.8.8 1.1.1.1 2001:4860:4860::8888 ::ffff:8.8.8.8";
+    let public = "8.8.8.8 1.1.1.1 2001:4860:4860::8888 ::ffff:8.8.8.8 \
+         192.88.98.1 168.63.129.17 2003::1 2001:200::1 3fff:1000::1";
     let internal = "10.255.255.255 172.31.0.1 192.168.0.1 127.8.8.8 169.254.0.1 100.127.0.1 \
          192.0.0.1 198.18.0.1 224.0.0.1 240.0.0.1 255.255.255.255 0.1.2.3 192.0.2.1 :: ::1 \
-         ::10.0.0.5 fc00::1 fdff::1 febf::1 ff02::1 2001:db8::1";
+         ::10.0.0.5 fc00::1 fdff::1 febf::1 ff02::1 2001:db8::1 \
+         192.88.99.1 168.63.129.16 ::ffff:168.63.129.16 2002:808:808::1 2001::1 2001:2::1 \
+         3fff::1 fec0::1 100::1 4000::1 64:ff9b::808:808 64:ff9b:1::1";
     for (addresses, expected) in [(public, true), (internal, false)] {
         for address in addresses.split(' ') {
             assert_eq!(is_public(address.parse().unwrap()), expected, "{address}");

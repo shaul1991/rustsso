@@ -38,9 +38,22 @@ pub enum RouteClass {
     AuthSignup,
     AuthMfa,
     OauthToken,
+    /// Asking about a token, or ending it.
     OauthIntrospect,
+    /// The sign-in of operators, and the enrolment of the first one.
+    AdminAuth,
     AdminApi,
+    /// What a signed-in user changes about their account.
+    AccountApi,
 }
+
+/// Where an operator is authenticated.
+const ADMIN_AUTH: [&str; 4] = [
+    "/admin/v1/session/start",
+    "/admin/v1/session/finish",
+    "/admin/v1/bootstrap/start",
+    "/admin/v1/bootstrap/finish",
+];
 
 /// The realm in `path` and what is below it.
 fn action_of(path: &str) -> Option<(&str, &str)> {
@@ -50,11 +63,21 @@ fn action_of(path: &str) -> Option<(&str, &str)> {
 }
 
 impl RouteClass {
-    /// The class of a request, or `None` for one that is not limited: it checks no credential.
+    /// The class of a request, or `None` for one that is not limited: it checks no
+    /// credential and changes nothing of an account.
     #[must_use]
     pub fn of(method: &Method, path: &str) -> Option<Self> {
         if path.starts_with("/admin/v1/") {
-            return Some(Self::AdminApi);
+            let signs_in = method == Method::POST && ADMIN_AUTH.contains(&path);
+            return Some(if signs_in {
+                Self::AdminAuth
+            } else {
+                Self::AdminApi
+            });
+        }
+        if path.starts_with("/account/v1/") {
+            let reads = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+            return (!reads).then_some(Self::AccountApi);
         }
         if path == "/auth/v1/mfa/verify" {
             return (method == Method::POST).then_some(Self::AuthMfa);
@@ -69,14 +92,14 @@ impl RouteClass {
             // A user types the code of a device here, and could type others.
             "device" => return Some(Self::AuthMfa),
             "oauth2/token" | "oauth2/par" | "oauth2/device_authorization" => Self::OauthToken,
-            "oauth2/introspect" => Self::OauthIntrospect,
+            "oauth2/introspect" | "oauth2/revoke" => Self::OauthIntrospect,
             _ => return None,
         };
         (method == Method::POST).then_some(class)
     }
 }
 
-/// At most `max_requests` in any `window_secs` seconds.
+/// At most `max_requests` in any `window_secs` seconds: 65,536 requests at the most.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimit {
@@ -160,12 +183,13 @@ pub struct RateLimitConfig {
 #[must_use]
 pub const fn default_limits(class: RouteClass) -> ClassLimits {
     let (max, secs) = match class {
-        RouteClass::AuthLogin => (20, 60),
+        RouteClass::AuthLogin | RouteClass::AdminAuth => (20, 60),
         RouteClass::AuthSignup => (10, 600),
         RouteClass::AuthMfa => (10, 300),
         RouteClass::OauthToken => (120, 60),
         RouteClass::OauthIntrospect => (1200, 60),
         RouteClass::AdminApi => (300, 60),
+        RouteClass::AccountApi => (60, 60),
     };
     ClassLimits {
         per_ip: RateLimit::new(max, secs),
@@ -230,45 +254,126 @@ pub trait RateLimitStore: Send + Sync {
     fn hit<'a>(&'a self, key: &'a str, limit: RateLimit) -> HitFuture<'a>;
 }
 
-/// A store in the memory of this process, of at most 65,536 keys. For more, the eighth that
-/// was idle the longest is forgotten: many addresses never use the memory up.
+/// Keys [`MemoryRateLimitStore`] holds.
+const MAX_KEYS: usize = 16_384;
+/// Requests it holds, of all keys together: 16 bytes each.
+const MAX_HITS: usize = 262_144;
+/// The highest limit there can be, so that one key alone never fills the store.
+const MAX_REQUESTS: u32 = 65_536;
+
+/// A store in the memory of this process, of at most 16,384 keys and 262,144 requests. For
+/// more it forgets the keys whose window is over and, if that is not enough, those that were
+/// idle the longest, down to seven eighths: many addresses never use the memory up.
 pub struct MemoryRateLimitStore {
-    /// When the counted requests of a key came, oldest first: never more than the limit.
-    windows: Mutex<HashMap<String, VecDeque<Instant>>>,
+    windows: Mutex<Windows>,
     max_keys: usize,
+    max_hits: usize,
+}
+
+#[derive(Default)]
+struct Windows {
+    keys: HashMap<String, Window>,
+    /// How many requests all of `keys` hold.
+    hits: usize,
+}
+
+struct Window {
+    /// When the counted requests came, oldest first: never more than the limit.
+    hits: VecDeque<Instant>,
+    length: Duration,
 }
 
 impl Default for MemoryRateLimitStore {
     fn default() -> Self {
-        let windows = Mutex::default();
         Self {
-            windows,
-            max_keys: 65_536,
+            windows: Mutex::default(),
+            max_keys: MAX_KEYS,
+            max_hits: MAX_HITS,
         }
+    }
+}
+
+impl Windows {
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Forgets keys other than `active` until at most seven eighths of `max_keys` and of
+    /// `max_hits` are left. That much, so that not every request goes through all keys.
+    fn make_room(&mut self, active: &str, now: Instant, max_keys: usize, max_hits: usize) {
+        let mut hits = 0;
+        self.keys.retain(|key, window| {
+            let last = window.hits.back();
+            let live = last.is_some_and(|last| now.duration_since(*last) < window.length);
+            let stays = live || key == active;
+            hits += if stays { window.hits.len() } else { 0 };
+            stays
+        });
+        self.hits = hits;
+        let (max_keys, max_hits) = (max_keys / 8 * 7, max_hits / 8 * 7);
+        if self.len() <= max_keys && self.hits <= max_hits {
+            return;
+        }
+        let others = self.keys.iter().filter(|(key, _)| *key != active);
+        let mut others: Vec<_> = others
+            .map(|(key, window)| (window.hits.back().copied(), window.hits.len(), key))
+            .collect();
+        others.sort_unstable();
+        let (mut keys, mut hits) = (self.len(), self.hits);
+        let idle = others.into_iter().take_while(|(_, held, _)| {
+            let over = keys > max_keys || hits > max_hits;
+            if over {
+                keys -= 1;
+                hits -= held;
+            }
+            over
+        });
+        let idle: Vec<String> = idle.map(|(_, _, key)| key.clone()).collect();
+        for key in idle {
+            self.keys.remove(&key);
+        }
+        self.hits = hits;
     }
 }
 
 impl MemoryRateLimitStore {
     fn hit_at(&self, key: &str, limit: RateLimit, now: Instant) -> RateDecision {
         let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
-        if windows.len() >= self.max_keys && !windows.contains_key(key) {
-            let mut last: Vec<_> = windows.values().map(|hits| hits.back().copied()).collect();
-            let oldest = *last.select_nth_unstable(self.max_keys / 8).1;
-            windows.retain(|_, hits| hits.back().copied() > oldest);
-        }
-        let hits = windows.entry(key.to_owned()).or_default();
+        let windows = &mut *windows;
         let length = Duration::from_secs(limit.window_secs.into());
-        let age = |hit: &Instant| now.duration_since(*hit);
-        let passed = hits.iter().take_while(|hit| age(hit) >= length).count();
-        hits.drain(..passed);
-        let max = usize::try_from(limit.max_requests).unwrap_or(usize::MAX);
-        // The one that has to leave the window before there is room again.
-        let over = hits.len().checked_sub(max);
-        if let Some(hit) = over.and_then(|over| hits.get(over)) {
-            let retry_after = length.saturating_sub(age(hit));
-            return RateDecision::Limited { retry_after };
+        let mut known = false;
+        if let Some(window) = windows.keys.get_mut(key) {
+            known = true;
+            window.length = length;
+            let hits = &mut window.hits;
+            let age = |hit: &Instant| now.duration_since(*hit);
+            let passed = hits.iter().take_while(|hit| age(hit) >= length).count();
+            hits.drain(..passed);
+            windows.hits -= passed;
+            // The bound is on requests, so what a burst took up must not outlive it.
+            if passed > 0 && hits.capacity() / 4 > hits.len().max(4) {
+                hits.shrink_to(hits.len() * 2);
+            }
+            let max = usize::try_from(limit.max_requests).unwrap_or(usize::MAX);
+            // The one that has to leave the window before there is room again.
+            let over = hits.len().checked_sub(max);
+            if let Some(hit) = over.and_then(|over| hits.get(over)) {
+                let retry_after = length.saturating_sub(age(hit));
+                return RateDecision::Limited { retry_after };
+            }
         }
-        hits.push_back(now);
+        if windows.hits >= self.max_hits || (!known && windows.len() >= self.max_keys) {
+            windows.make_room(key, now, self.max_keys, self.max_hits);
+        }
+        let window = windows
+            .keys
+            .entry(key.to_owned())
+            .or_insert_with(|| Window {
+                hits: VecDeque::new(),
+                length,
+            });
+        window.hits.push_back(now);
+        windows.hits += 1;
         RateDecision::Allowed
     }
 }
@@ -334,16 +439,20 @@ impl RateLimiter {
     /// `digest` names clients and accounts in `store`.
     ///
     /// # Errors
-    /// A limit of no requests or no time.
+    /// A limit of no requests or no time, or of more than 65,536 requests.
     pub fn new(
         config: RateLimitConfig,
         store: Arc<dyn RateLimitStore>,
         digest: NameDigest,
     ) -> Result<Self, &'static str> {
         let limits = config.limits.values();
-        let mut limits = limits.flat_map(|class| [class.per_ip, class.per_account]);
-        if limits.any(|limit| limit.max_requests == 0 || limit.window_secs == 0) {
-            return Err("a rate limit must allow at least one request in at least one second");
+        for limit in limits.flat_map(|class| [class.per_ip, class.per_account]) {
+            if limit.max_requests == 0 || limit.window_secs == 0 {
+                return Err("a rate limit must allow at least one request in at least one second");
+            }
+            if limit.max_requests > MAX_REQUESTS {
+                return Err("a rate limit must allow at most 65536 requests");
+            }
         }
         Ok(Self {
             config: Arc::new(config),
@@ -581,7 +690,16 @@ mod tests {
             ("/realms/eco/oauth2/device_authorization", "oauth_token"),
             ("/auth/v1/realms/eco/device", "auth_mfa"),
             ("/realms/eco/oauth2/introspect", "oauth_introspect"),
-            ("/admin/v1/session/finish", "admin_api"),
+            ("/realms/eco/oauth2/revoke", "oauth_introspect"),
+            ("/admin/v1/session/start", "admin_auth"),
+            ("/admin/v1/session/finish", "admin_auth"),
+            ("/admin/v1/bootstrap/start", "admin_auth"),
+            ("/admin/v1/bootstrap/finish", "admin_auth"),
+            ("/admin/v1/session/logout", "admin_api"),
+            ("/admin/v1/session/start/", "admin_api"),
+            ("/admin/v1/keys/rotate", "admin_api"),
+            ("/account/v1/logout", "account_api"),
+            ("/account/v1/mfa/totp/verify", "account_api"),
         ] {
             let named = serde_json::from_value(json!(class)).unwrap();
             assert_eq!(RouteClass::of(&Method::POST, path), Some(named), "{path}");
@@ -593,5 +711,138 @@ mod tests {
         let device = get("/auth/v1/realms/eco/device");
         assert_eq!(device, Some(RouteClass::AuthMfa));
         assert_eq!(get("/auth/v1/realms/eco/config").or(get("/healthz")), None);
+        // To look is no sign-in, and a look at one's own account is not limited.
+        let admin = get("/admin/v1/session/start");
+        assert_eq!(admin, Some(RouteClass::AdminApi));
+        assert_eq!(get("/realms/eco/oauth2/revoke"), None);
+        let account = "/account/v1/session";
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert_eq!(RouteClass::of(&method, account), None, "{method}");
+        }
+        for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+            let class = RouteClass::of(&method, account);
+            assert_eq!(class, Some(RouteClass::AccountApi), "{method}");
+        }
+        for (class, max, secs) in [
+            (RouteClass::AuthLogin, 20, 60),
+            (RouteClass::AuthSignup, 10, 600),
+            (RouteClass::AuthMfa, 10, 300),
+            (RouteClass::OauthToken, 120, 60),
+            (RouteClass::OauthIntrospect, 1200, 60),
+            (RouteClass::AdminAuth, 20, 60),
+            (RouteClass::AdminApi, 300, 60),
+            (RouteClass::AccountApi, 60, 60),
+        ] {
+            let limits = default_limits(class);
+            assert_eq!(limits.per_ip, RateLimit::new(max, secs), "{class:?}");
+            assert_eq!(limits.per_account, RateLimit::new(max * 2, secs));
+        }
+    }
+
+    /// The store counts what it holds, and holds no more than it may.
+    fn assert_bounded(store: &MemoryRateLimitStore) {
+        let windows = store.windows.lock().unwrap();
+        let held: usize = windows.keys.values().map(|window| window.hits.len()).sum();
+        assert_eq!(windows.hits, held);
+        assert!(windows.len() <= store.max_keys && held <= store.max_hits);
+    }
+
+    #[test]
+    fn a_hundred_thousand_addresses_stay_within_both_bounds() {
+        let (store, start) = (MemoryRateLimitStore::default(), Instant::now());
+        let limit = RateLimit::new(20, 3600);
+        for key in 0..100_000_u64 {
+            let now = start + Duration::from_micros(key);
+            for _ in 0..=key % 20 {
+                assert_eq!(store.hit_at(&key.to_string(), limit, now), Allowed);
+            }
+            let windows = store.windows.lock().unwrap();
+            assert!(windows.len() <= MAX_KEYS && windows.hits <= MAX_HITS);
+            drop(windows);
+            if key % 5_000 == 0 {
+                assert_bounded(&store);
+            }
+        }
+        assert_bounded(&store);
+    }
+
+    #[test]
+    fn what_is_expired_goes_first_and_then_what_was_idle_the_longest() {
+        let (mut store, start) = (MemoryRateLimitStore::default(), Instant::now());
+        store.max_keys = 16;
+        let at = |secs| start + Duration::from_secs(secs);
+        let has = |store: &MemoryRateLimitStore, key: &str| {
+            store.windows.lock().unwrap().keys.contains_key(key)
+        };
+        // The oldest is of a long window, the four after it of a short one.
+        store.hit_at("long", RateLimit::new(1, 3600), at(0));
+        for key in 0..15_u64 {
+            let secs = if key < 4 { 10 } else { 3600 };
+            store.hit_at(&key.to_string(), RateLimit::new(1, secs), at(1 + key));
+        }
+        store.hit_at("new", RateLimit::new(1, 3600), at(20));
+        assert_bounded(&store);
+        assert!(has(&store, "long") && has(&store, "4") && has(&store, "new"));
+        assert!(!["0", "1", "2", "3"].iter().any(|key| has(&store, key)));
+        // Nothing is expired: down to seven eighths, the longest idle first.
+        for key in 20..24_u64 {
+            store.hit_at(&key.to_string(), RateLimit::new(1, 3600), at(key));
+        }
+        assert_bounded(&store);
+        assert!(!has(&store, "long") && !has(&store, "4") && has(&store, "5"));
+        assert_eq!(store.windows.lock().unwrap().len(), 15);
+    }
+
+    #[test]
+    fn a_limited_key_stays_limited_while_the_store_is_full() {
+        let (mut store, start) = (MemoryRateLimitStore::default(), Instant::now());
+        (store.max_keys, store.max_hits) = (1000, 64);
+        let limit = RateLimit::new(60, 3600);
+        let at = |ms| start + Duration::from_millis(ms);
+        // Its own requests fill the store and push the others out, never itself.
+        for other in 0..10_u64 {
+            store.hit_at(&format!("other{other}"), limit, at(other));
+        }
+        for ms in 10..70 {
+            assert_eq!(store.hit_at("k", limit, at(ms)), Allowed);
+            assert_bounded(&store);
+        }
+        for ms in 70..500 {
+            assert_ne!(store.hit_at("k", limit, at(ms)), Allowed);
+        }
+        assert_bounded(&store);
+        // A refusal makes no room: whoever is left is left.
+        assert!(store.windows.lock().unwrap().len() > 1);
+    }
+
+    #[test]
+    fn expired_requests_are_counted_out_and_their_memory_is_returned() {
+        let (store, start) = (MemoryRateLimitStore::default(), Instant::now());
+        let limit = RateLimit::new(5000, 10);
+        for _ in 0..5000 {
+            assert_eq!(store.hit_at("k", limit, start), Allowed);
+        }
+        store.hit_at("k", limit, start + Duration::from_secs(10));
+        assert_bounded(&store);
+        let windows = store.windows.lock().unwrap();
+        assert_eq!(windows.hits, 1);
+        assert!(windows.keys["k"].hits.capacity() < 100);
+    }
+
+    #[test]
+    fn a_limit_is_of_65536_requests_at_the_most() {
+        for (max, taken) in [(0, false), (1, true), (65_536, true), (65_537, false)] {
+            for wide in ["per_ip", "per_account"] {
+                let mut limits = json!({
+                    "per_ip": { "max_requests": 1, "window_secs": 1 },
+                    "per_account": { "max_requests": 1, "window_secs": 1 },
+                });
+                limits[wide]["max_requests"] = json!(max);
+                let config = json!({ "limits": { "admin_auth": limits } });
+                let config = serde_json::from_value(config).unwrap();
+                let limiter = RateLimiter::new(config, Arc::<Seen>::default(), digest(1));
+                assert_eq!(limiter.is_ok(), taken, "{wide} {max}");
+            }
+        }
     }
 }

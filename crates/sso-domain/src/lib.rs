@@ -9,6 +9,7 @@ mod ceiling;
 mod client;
 mod exchange;
 mod hitl;
+mod net;
 mod nhi;
 mod primitives;
 mod principal;
@@ -26,6 +27,7 @@ pub use client::{
 };
 pub use exchange::{ExchangeError, TokenExchangePolicy};
 pub use hitl::{HitlActionKind, HitlApprovalRequest, HitlError, HitlStatus};
+pub use net::is_public_ip;
 pub use nhi::{LegacyApiKey, LegacyKeyError, NhiError, NhiKind, NhiPrincipal};
 pub use primitives::{
     Audience, ClientId, CountryCode, Permission, RealmId, RegionCode, Scope, Sha256Hex, TenantId,

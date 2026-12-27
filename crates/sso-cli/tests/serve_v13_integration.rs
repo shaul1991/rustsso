@@ -67,6 +67,8 @@ const GATEWAY: &str = "RUSTSSO_FORWARD_AUTH_ENABLED";
 const GATEWAY_FILE: &str = "RUSTSSO_FORWARD_AUTH_CONFIG_PATH";
 const LIMITS: &str = "RUSTSSO_RATE_LIMIT_ENABLED";
 const LIMITS_CONFIG: &str = "RUSTSSO_RATE_LIMIT_CONFIG";
+/// What a server without a rate limit logs.
+const NO_LIMIT: &str = "no rate limit: set RUSTSSO_RATE_LIMIT_ENABLED=true";
 const HA: &str = "RUSTSSO_HA_PG_STORE_ENABLED";
 const KEYS_KEY: &str = "RUSTSSO_SIGNING_KEY_ENCRYPTION_KEY";
 const SSF: &str = "RUSTSSO_SSF_ENABLED";
@@ -350,16 +352,21 @@ impl Site {
             lines,
             public: nowhere,
             admin: nowhere,
+            said: String::new(),
         };
-        let mut said = String::new();
         loop {
             let line = match server.lines.recv_timeout(Duration::from_secs(60)) {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Disconnected) => {
                     let code = server.child.wait().unwrap().code();
-                    return Err((code.expect("an exit code"), said));
+                    return Err((
+                        code.expect("an exit code"),
+                        std::mem::take(&mut server.said),
+                    ));
                 }
-                Err(RecvTimeoutError::Timeout) => panic!("neither listened nor exited: {said}"),
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("neither listened nor exited: {}", server.said)
+                }
             };
             let mut fields = line.split_whitespace();
             let addr = fields.find_map(|field| field.strip_prefix("addr=")?.parse().ok());
@@ -369,7 +376,7 @@ impl Site {
                 server.public = addr.unwrap();
                 return Ok(server);
             }
-            said.push_str(&line);
+            server.said.push_str(&line);
         }
     }
 
@@ -613,6 +620,8 @@ struct Server {
     lines: Receiver<String>,
     public: SocketAddr,
     admin: SocketAddr,
+    /// What it logged before it listened.
+    said: String,
 }
 
 impl Server {
@@ -899,6 +908,8 @@ async fn by_default_nothing_of_it_is_there() {
     for changes in [&[][..], &leftover] {
         let started = site.try_start(changes);
         let server = started.unwrap_or_else(|said| panic!("{said:?}"));
+        // Without a limit it starts, and says so once.
+        assert_eq!(server.said.matches(NO_LIMIT).count(), 1, "{}", server.said);
         for (method, path) in additions(&site.eco) {
             let request = Request::builder().method(method.clone()).uri(&path);
             let request = request.header("host", "x").body(Body::empty());
@@ -1372,6 +1383,113 @@ async fn two_instances_have_one_count_and_one_set_of_keys() {
     assert_eq!(listed(&server).await, ended);
 }
 
+/// Every security header of an answer that is no redirect, and that it is not stored.
+#[track_caller]
+fn hardened(answer: &Answer) {
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+        (
+            "content-security-policy",
+            "default-src 'none'; frame-ancestors 'none'",
+        ),
+        (
+            "strict-transport-security",
+            "max-age=31536000; includeSubDomains",
+        ),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cache-control", "no-store"),
+    ] {
+        let values: Vec<_> = answer.headers.get_all(name).iter().collect();
+        assert_eq!(values, [value], "{name} of a {}", answer.status);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals_of_the_rate_limit_are_hardened_on_both_listeners() {
+    let site = Site::full().await;
+    site.bootstrap();
+    let limit = |max| json!({ "max_requests": max, "window_secs": 3600 });
+    let limit = |max| json!({ "per_ip": limit(max), "per_account": limit(max) });
+    let limits = json!({ "limits": {
+        "admin_auth": limit(1), "oauth_introspect": limit(2), "account_api": limit(1) } });
+    let limits = limits.to_string();
+    // Counted in the memory of the process, and then in the database.
+    for ha in ["false", "true"] {
+        let key = (ha == "true").then(|| site.env[KEYS_KEY].as_str());
+        let changes = [
+            (LIMITS_CONFIG, Some(&*limits)),
+            (HA, Some(ha)),
+            (KEYS_KEY, key),
+        ];
+        let started = site.try_start(&changes);
+        let server = started.unwrap_or_else(|said| panic!("{said:?}"));
+        assert!(!server.said.contains(NO_LIMIT), "{}", server.said);
+
+        let limited = |answer: &Answer| {
+            answer.refused(429, "rate_limited");
+            hardened(answer);
+            let retry = answer.headers["retry-after"].to_str().unwrap();
+            assert_eq!(answer.body["retry_after_secs"].to_string(), retry);
+            assert!((1..=3600).contains(&retry.parse::<u32>().unwrap()));
+        };
+        // Operators sign in under a limit of their own; the rest of the API goes on.
+        let page = (server.admin, ADMIN_ORIGIN);
+        let start = "/admin/v1/session/start";
+        let first = post(page, start, None, &json!({})).await;
+        assert_eq!(first.status, 200, "{}", first.body);
+        hardened(&first);
+        for path in [start, "/admin/v1/bootstrap/start"] {
+            limited(&post(page, path, None, &json!({})).await);
+        }
+        let session = get(server.admin, "/admin/v1/session", None).await;
+        session.refused(401, "unauthenticated");
+        hardened(&session);
+
+        // To end a token is counted with asking about it.
+        for endpoint in ["revoke", "introspect"] {
+            let answer = site.send(&server, endpoint, &[("token", "x")]).await;
+            assert_ne!(answer.status, 429, "{}", answer.body);
+        }
+        limited(&site.send(&server, "revoke", &[("token", "x")]).await);
+        // To look at the own account is not limited, to change it is.
+        let page = (server.public, ORIGIN);
+        let logout = "/account/v1/logout";
+        assert_ne!(post(page, logout, None, &json!({})).await.status, 429);
+        limited(&post(page, logout, None, &json!({})).await);
+        let session = get(server.public, "/account/v1/session", None).await;
+        assert_eq!(session.status, 401, "{}", session.body);
+        if ha == "false" {
+            continue;
+        }
+
+        // The store does not answer: nobody is let through, on either listener.
+        let name = format!("down_{}", site.admin.replace('-', "_"));
+        let sql = format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'the test stops the counting'; END $$; \
+             CREATE TRIGGER {name} BEFORE INSERT ON auth_rate_limit_buckets FOR EACH ROW \
+                 WHEN (NEW.realm_id IN ('{}', '{}')) EXECUTE FUNCTION {name}();",
+            site.admin, site.eco
+        );
+        let sql = sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
+        sql.execute(&site.owner).await.unwrap();
+        for answer in [
+            get(server.admin, "/admin/v1/session", None).await,
+            site.send(&server, "revoke", &[("token", "x")]).await,
+        ] {
+            answer.refused(503, "temporarily_unavailable");
+            hardened(&answer);
+        }
+        let sql =
+            format!("DROP TRIGGER {name} ON auth_rate_limit_buckets; DROP FUNCTION {name}();");
+        let sql = sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
+        sql.execute(&site.owner).await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_route_that_is_off_uses_up_no_limit() {
     let site = Site::full().await;
@@ -1672,6 +1790,15 @@ async fn a_server_that_is_configured_by_halves_does_not_start() {
         (
             LIMITS_CONFIG,
             Some("{\"limit\": 1}"),
+            "RUSTSSO_RATE_LIMIT_CONFIG is invalid",
+        ),
+        (
+            LIMITS_CONFIG,
+            Some(
+                r#"{"limits": {"admin_auth": {
+                "per_ip": {"max_requests": 65537, "window_secs": 60},
+                "per_account": {"max_requests": 1, "window_secs": 60}}}}"#,
+            ),
             "RUSTSSO_RATE_LIMIT_CONFIG is invalid",
         ),
         (

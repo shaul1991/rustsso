@@ -23,7 +23,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
-use sso_domain::RedirectUriValidator;
+use sso_domain::{RedirectUriValidator, is_public_ip};
 use sso_storage::begin_realm_tx;
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -311,35 +311,10 @@ pub(crate) fn parse_logout_uri(uri: &str) -> Result<(bool, &str, u16, String), L
     Ok((https, host, port, format!("{slash}{path}")))
 }
 
-/// Whether `ip` is an address on the public internet: none of loopback, private,
-/// link-local (which holds the cloud metadata services), CGNAT, unique-local, NAT64,
-/// documentation, multicast, reserved or unspecified.
+/// Whether `ip` is an address on the public internet ([`is_public_ip`]). An IPv4-mapped one is
+/// the IPv4 address in it.
 fn is_public(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_documentation()
-                || v4.is_multicast()
-                || a == 0
-                || a >= 240
-                || (a == 100 && b & 0xc0 == 64)
-                || (a == 192 && b == 0 && c == 0)
-                || (a == 198 && b & 0xfe == 18))
-        }
-        IpAddr::V6(v6) => {
-            let [a, b, ..] = v6.segments();
-            // `::/16` holds loopback, unspecified and the IPv4-compatible range.
-            !(a == 0
-                || v6.is_multicast()
-                || a & 0xfe00 == 0xfc00
-                || a & 0xffc0 == 0xfe80
-                || (a == 0x64 && b == 0xff9b)
-                || (a == 0x2001 && b == 0xdb8))
-        }
-    }
+    is_public_ip(ip.to_canonical())
 }
 
 /// A validated `end_session` request.

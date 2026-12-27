@@ -15,7 +15,7 @@ use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
     STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sqlx::PgPool;
@@ -315,6 +315,45 @@ pub async fn not_found() -> Response {
     fixed(StatusCode::NOT_FOUND, r#"{"error":"not_found"}"#)
 }
 
+/// What every response of both listeners carries.
+const SECURITY_HEADERS: [(HeaderName, &str); 6] = [
+    (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    (X_FRAME_OPTIONS, "DENY"),
+    (REFERRER_POLICY, "no-referrer"),
+    (
+        CONTENT_SECURITY_POLICY,
+        "default-src 'none'; frame-ancestors 'none'",
+    ),
+    (
+        STRICT_TRANSPORT_SECURITY,
+        "max-age=31536000; includeSubDomains",
+    ),
+    (
+        HeaderName::from_static("cross-origin-resource-policy"),
+        "same-origin",
+    ),
+];
+
+const OPENER_POLICY: HeaderName = HeaderName::from_static("cross-origin-opener-policy");
+
+/// Adds the security headers to `response`, and `no-store` unless it says itself whether it
+/// may be kept. Twice is the same as once.
+pub(super) fn secure(response: &mut Response) {
+    let redirects = response.status().is_redirection();
+    let headers = response.headers_mut();
+    for (name, value) in SECURITY_HEADERS {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    // On a redirect it would cut a sign-in popup off from the page that opened it, even
+    // where the popup ends up on that page's own origin.
+    if !redirects {
+        headers.insert(OPENER_POLICY, HeaderValue::from_static("same-origin"));
+    }
+    if !headers.contains_key(CACHE_CONTROL) {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+}
+
 /// Bounds the request by [`REQUEST_TIMEOUT`], adds the security headers to whatever comes
 /// back, and counts it.
 pub async fn layer(
@@ -335,22 +374,7 @@ pub async fn layer(
             r#"{"error":"temporarily_unavailable"}"#,
         ),
     };
-    let headers = response.headers_mut();
-    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    headers.insert(
-        CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
-    );
-    headers.insert(
-        STRICT_TRANSPORT_SECURITY,
-        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
-    );
-    // Discovery and the JWKS say how long they may be cached; nothing else may be.
-    if !headers.contains_key(CACHE_CONTROL) {
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    }
+    secure(&mut response);
     observability
         .metrics
         .record(method, route, response.status());
@@ -377,6 +401,27 @@ mod tests {
         assert!(text.contains("rustsso_uptime_seconds "));
         assert!(text.contains("rustsso_build_info{version=\""));
         assert!(text.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_redirect_has_every_security_header_but_the_opener_policy() {
+        for status in [200, 302, 303, 304, 401, 404, 429, 503] {
+            let status = StatusCode::from_u16(status).unwrap();
+            let mut response = status.into_response();
+            secure(&mut response);
+            secure(&mut response);
+            let headers = response.headers();
+            for (name, value) in SECURITY_HEADERS {
+                let values: Vec<_> = headers.get_all(&name).iter().collect();
+                assert_eq!(values, [value], "{status} {name}");
+            }
+            let opener = headers.get(OPENER_POLICY).is_some();
+            assert_eq!(opener, !status.is_redirection(), "{status}");
+            assert_eq!(headers[CACHE_CONTROL], "no-store");
+        }
+        let mut cached = [(CACHE_CONTROL, "public, max-age=300")].into_response();
+        secure(&mut cached);
+        assert_eq!(cached.headers()[CACHE_CONTROL], "public, max-age=300");
     }
 
     #[test]
