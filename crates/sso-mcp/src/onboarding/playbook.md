@@ -23,7 +23,10 @@ You prepare the change. People decide on it. Follow the steps in order, and stop
 3. **Show the YAML** and the `notes` to the person.
 4. **Write the files** at the returned paths into the configuration bundle on the working branch.
    Keep every other file: a resource missing from the bundle is planned as a deletion.
-5. **Validate.** Call `sso_validate_onboarding` with the new files and the file of their realm.
+5. **Validate.** Call `sso_validate_onboarding` with both `realms/<realm>.yaml` and
+   `apps/<app_id>.yaml` in its `files` array. For a realm that exists already, step 2 returned only
+   the app: read the realm's file from the bundle and pass it unchanged. Without it the app is
+   refused, because its realm is unknown.
 6. **Plan.** Call `sso_plan_config` with the bundle directory, and show the person each change.
    A change you did not intend is a reason to go back.
 7. **STOP.** Wait until the person confirms this plan.

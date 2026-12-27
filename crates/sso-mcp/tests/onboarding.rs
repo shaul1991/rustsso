@@ -348,6 +348,14 @@ async fn every_app_type_generates_what_validation_accepts() {
         spa.contains("CORS") && spa.contains("sso_plan_config"),
         "{spa}"
     );
+    // So the notes say that validation takes it as well.
+    for needed in [
+        "sso_validate_onboarding",
+        "realms/<realm>.yaml",
+        "apps/<app_id>.yaml",
+    ] {
+        assert!(spa.contains(needed), "{spa}");
+    }
     let agent = notes(&mut client, "ai_agent").await;
     assert!(
         agent.contains("autonomous agent") && agent.contains("(NHI)"),
@@ -367,6 +375,7 @@ async fn generation_refuses_values_no_new_client_may_have() {
     let cases = [
         ("app_id", json!("Zz-marker-zz")),
         ("app_id", json!("1shop")),
+        ("app_id", json!("new")),
         ("app_id", json!("a".repeat(65))),
         ("realm", json!("admin")),
         ("realm", json!("a".repeat(64))),
@@ -413,6 +422,11 @@ async fn generation_refuses_values_no_new_client_may_have() {
         let request = with(base(), field, value);
         client.refused("sso_generate_onboarding", request).await;
     }
+    // A realm called so may exist, but no new one is made.
+    let mut request = with(base(), "realm", json!("new"));
+    client.ok("sso_generate_onboarding", request.clone()).await;
+    request["new_realm"] = json!(true);
+    client.refused("sso_generate_onboarding", request).await;
     let hosted = json!(["https://shop.example.com/cb"]);
     let hosted = with(arguments("ai_agent"), "redirect_uris", hosted);
     client.refused("sso_generate_onboarding", hosted).await;

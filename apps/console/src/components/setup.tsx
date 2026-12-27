@@ -12,6 +12,8 @@ import { useSession } from "./session";
 import { Badge, ConfirmDialog, Mono, Notice, Panel, ResourceView, Table } from "./ui";
 
 const GITOPS_ONLY = "Only an approved GitOps change may set this.";
+/** `new` is the page that creates one. The server refuses it too. */
+const NEW_ID = { pattern: "(?!\\s*new\\s*$).*", title: "“new” is reserved. Choose another ID." };
 
 function Heading({ children, back }: { children: ReactNode; back?: { href: string; label: string } }) {
   const { href, label } = back ?? { href: "/", label: "Dashboard" };
@@ -194,6 +196,8 @@ function ConfigForm<C extends RealmConfig | AppConfig, V extends RealmView | Cli
   const preview = (event: FormEvent) => {
     event.preventDefault();
     const config = build();
+    // What was accepted before says nothing about this answer, which may be a refusal.
+    discard();
     check.run(async () => {
       const result = await api<SetupPreview>("/setup/preview", { csrf, body: { [kind]: config } });
       setChecked({ config, result });
@@ -327,8 +331,8 @@ function RealmForm({ view, status, onSaved }: { view: RealmView | null; status: 
       exported={() => <p className="muted">The AI prompt describes a client. Once this realm is applied, preview a client in it to copy the prompt.</p>}
     >
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="Realm ID" hint={view ? "The ID of a realm cannot change." : "A lowercase letter, then lowercase letters, digits, - or _."}>
-          <input className="input w-full" value={draft.realm_id} disabled={!!view} required maxLength={63} spellCheck={false} autoComplete="off" onChange={(event) => setDraft({ ...draft, realm_id: event.target.value.trim() })} />
+        <Field label="Realm ID" hint={view ? "The ID of a realm cannot change." : "A lowercase letter, then lowercase letters, digits, - or _. “new” is reserved."}>
+          <input className="input w-full" value={draft.realm_id} disabled={!!view} required {...NEW_ID} maxLength={63} spellCheck={false} autoComplete="off" onChange={(event) => setDraft({ ...draft, realm_id: event.target.value.trim() })} />
         </Field>
         <Field label="Kind" hint="The console creates ecosystem realms only.">
           <input className="input w-full" value={draft.kind} disabled />
@@ -580,8 +584,8 @@ function ClientForm(props: {
         <AppTypeSelect value={appType} onChange={onAppType} />
       </Field>
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="Client ID" hint={view ? "The ID of a client cannot change." : "A lowercase letter, then lowercase letters, digits, - or _. Unique across all realms."}>
-          <input {...bind("app_id")} disabled={!!view} required maxLength={64} />
+        <Field label="Client ID" hint={view ? "The ID of a client cannot change." : "A lowercase letter, then lowercase letters, digits, - or _. “new” is reserved. Unique across all realms."}>
+          <input {...bind("app_id")} disabled={!!view} required {...NEW_ID} maxLength={64} />
         </Field>
         <Field label="Audience" hint={view ? GITOPS_ONLY : "Empty: api:<client ID>"}>
           <input {...bind("audience")} disabled={!!view} placeholder={`api:${draft.app_id.trim() || "<client ID>"}`} />

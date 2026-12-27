@@ -298,6 +298,45 @@ it("lists policy violations as text and offers nothing to save", async () => {
   expect(screen.queryByRole("button", { name: "Create client…" })).toBeNull();
 });
 
+it("says why a preview was refused, whatever the status, and takes the one before it away", async () => {
+  mockApi({ "GET /setup": SETUP, "POST /setup/preview": ok("apps/a.yaml", "a: 1\n") });
+  show(<ClientSetup realm="shop" />);
+  await screen.findByLabelText(/^Client ID/);
+  for (const [status, code, detail, text] of [
+    [422, "invalid_config", { field: "app_id" }, "The server does not accept this value: app_id."],
+    [422, "policy_violation", { violations: [{ rule: "OPA-02", resource: "apps/a", message: "no" }] }, "The policy refuses this configuration: OPA-02 apps/a no."],
+    [403, "gitops_only_field", { fields: ["tier", "authz"] }, "Only an approved GitOps change may set this: tier, authz."],
+    [403, "realm_protected", {}, "This realm is protected."],
+    [409, "audience_taken", {}, "This audience is already in use."],
+    [409, "config_unreadable", {}, "not a valid document"],
+  ] as const) {
+    mockApi({ "POST /setup/preview": ok("apps/a.yaml", "a: 1\n") });
+    await preview();
+    mockApi({ "POST /setup/preview": fail(status, code, detail) });
+    fireEvent.submit(screen.getByRole("button", { name: "Preview YAML" }).closest("form")!);
+    expect((await screen.findByRole("alert")).textContent, code).toContain(text);
+    expect(screen.queryByRole("region", { name: "Preview" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Create client…" })).toBeNull();
+  }
+});
+
+it("does not take the ID that is the page to create one", async () => {
+  mockApi({ "GET /setup": SETUP });
+  for (const [ui, label] of [
+    [<RealmSetup key="r" />, /^Realm ID/],
+    [<ClientSetup key="c" realm="shop" />, /^Client ID/],
+  ] as const) {
+    show(ui);
+    await screen.findByLabelText(label);
+    expect(field(label).closest("label")!.textContent).toContain("“new” is reserved");
+    for (const [id, valid] of [["new", false], ["new-one", true], ["renew", true]] as const) {
+      type(label, id);
+      expect(field(label).validity.valid, id).toBe(valid);
+    }
+    cleanup();
+  }
+});
+
 it("asks for the EU and US requirements only when the region is given", async () => {
   mockApi({ "GET /setup": SETUP, "POST /setup/preview": ok("apps/a.yaml", "a: 1\n") });
   show(<ClientSetup realm="shop" />);

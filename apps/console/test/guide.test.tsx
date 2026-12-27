@@ -101,7 +101,7 @@ it("closes on Escape and returns the focus to the button that opened it", async 
   visit();
   await ready();
   for (const [scope, id] of [[screen.getAllByRole("banner")[0]!, "guide-header"], [screen.getByRole("main"), "guide-overview"]] as const) {
-    const button = within(scope).getByRole("button", { name: "Guide / 재설명" });
+    const button = within(scope).getByRole("button", { name: "Setup guide" });
     expect(button.id).toBe(id);
     fireEvent.click(button);
     expect(document.activeElement!.textContent).toBe("Step 1 of 5: Choose a path");
@@ -130,11 +130,11 @@ it("continues where it was closed while there is no client, and replays from ste
   fireEvent.click(await screen.findByRole("button", { name: "Continue setup" }));
   expect(current()).toEqual(["3. OIDC client"]);
   click("Close guide");
-  click("Guide / 재설명", screen.getAllByRole("banner")[0]!);
+  click("Setup guide", screen.getAllByRole("banner")[0]!);
   expect(current()[0]).toContain("1. Choose a path");
   expect(record()).toMatchObject({ step: 1, path: "console", realm_id: "shop" }); // choices stay
   click(/^4\. /);
-  click("Guide / 재설명", screen.getByRole("main")); // also while it is open
+  click("Setup guide", screen.getByRole("main")); // also while it is open
   expect(current()[0]).toContain("1. Choose a path");
 });
 
@@ -143,7 +143,7 @@ it("offers to continue only while something is missing", async () => {
   visit(SUB, { ...ROUTES, "/overview": overview(1) });
   await ready();
   expect(screen.queryByRole("button", { name: "Continue setup" })).toBeNull();
-  expect(screen.getAllByRole("button", { name: "Guide / 재설명" })).toHaveLength(2);
+  expect(screen.getAllByRole("button", { name: "Setup guide" })).toHaveLength(2);
 
   save({ status: "completed", step: 5 });
   visit();

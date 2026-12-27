@@ -30,6 +30,8 @@ pub(crate) use guide::{connect_new_service, read_resource, resources};
 pub(crate) use validate::validate;
 pub use validate::{DocumentError, ValidateOnboardingParams, ValidationReport};
 
+/// The id the Admin Console's pages to create a realm or a client have in their path.
+const RESERVED_ID: &str = "new";
 const MAX_REDIRECT_URIS: usize = 16;
 const MAX_SCOPES: usize = 64;
 const AUTH_METHODS: [&str; 5] = ["apple", "google", "kakao", "naver", "passkey"];
@@ -168,8 +170,8 @@ fn check(ok: bool, message: &'static str) -> Result<(), Error> {
 
 fn check_app_id(app_id: &str) -> Result<(), Error> {
     check(
-        is_new_id(app_id, 64),
-        "app_id must match ^[a-z][a-z0-9_-]{0,63}$",
+        is_new_id(app_id, 64) && app_id != RESERVED_ID,
+        "app_id must match ^[a-z][a-z0-9_-]{0,63}$ and must not be new",
     )
 }
 
@@ -224,6 +226,10 @@ fn issuer(base_url: &str, realm: &str) -> String {
 fn check_params(params: &GenerateOnboardingParams) -> Result<(), Error> {
     check_app_id(&params.app_id)?;
     check_realm(&params.realm)?;
+    check(
+        !params.new_realm || params.realm != RESERVED_ID,
+        "a new realm must not be called new",
+    )?;
     check_issuer_base_url(&params.issuer_base_url)?;
     check(
         params.redirect_uris.len() <= MAX_REDIRECT_URIS,
@@ -411,13 +417,21 @@ fn notes(params: &GenerateOnboardingParams) -> Vec<&'static str> {
          resource missing from the bundle is planned as a deletion.",
         "Neither the server nor a sign-in was tested. The snippet is a starting point.",
     ];
-    notes.push(if params.new_realm {
-        "A new realm is not served until a person has created its signing.pk8 and mac.key and \
-         restarted the server with it."
+    if params.new_realm {
+        notes.push(
+            "A new realm is not served until a person has created its signing.pk8 and mac.key and \
+             restarted the server with it.",
+        );
     } else {
-        "The realm was assumed to exist with the default ecosystem settings. Check the real \
-         bundle with sso_plan_config."
-    });
+        notes.push(
+            "The realm was assumed to exist with the default ecosystem settings. Check the real \
+             bundle with sso_plan_config.",
+        );
+        notes.push(
+            "Only apps/<app_id>.yaml was generated. sso_validate_onboarding needs two documents in \
+             its files array: that one, and the realms/<realm>.yaml the bundle already has.",
+        );
+    }
     match params.app_type {
         AppType::Web => {
             notes.push("Keep the tokens on the server; give the browser a session cookie.");

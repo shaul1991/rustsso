@@ -15,7 +15,6 @@ export class ApiError extends Error {
   readonly field?: string;
   readonly violations?: Violation[];
 
-
   constructor(
     readonly status: number,
     readonly code: string,

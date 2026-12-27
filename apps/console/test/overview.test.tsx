@@ -78,8 +78,8 @@ it("checklist counts what is done and says how to do the rest", async () => {
   expect(client.textContent).toMatch(/^To do.*apps\/\*\.yaml.*rustsso plan <config-dir>/);
   expect(href(client, "Create client")).toBe("/setup/realms/ecosystem/clients/new");
   expect(document.body.textContent).not.toContain("console cannot create one");
-  expect(screen.getByRole("button", { name: "Guide / 재설명" })).toBeTruthy(); // does nothing here, without the console shell
-  fireEvent.click(screen.getByRole("button", { name: "Guide / 재설명" }));
+  expect(screen.getByRole("button", { name: "Setup guide" })).toBeTruthy(); // does nothing here, without the console shell
+  fireEvent.click(screen.getByRole("button", { name: "Setup guide" }));
   expect(screen.queryByRole("complementary")).toBeNull();
   expect(href(await step("Signup invite created"), "Invites")).toBe("/realms/ecosystem/invites");
   expect((await step("Non-human identity active")).textContent).toMatch(

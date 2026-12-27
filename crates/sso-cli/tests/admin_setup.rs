@@ -37,7 +37,8 @@ use sso_crypto::hash::pkce_s256_challenge;
 use sso_crypto::{SigningAlgorithm, SigningKey};
 use sso_domain::{Audience, AuthMethod, Principal, RealmId};
 use sso_mcp::{
-    AllowedRoots, ConfigPlanner, PERMISSION_POLICY_APPLY_APPROVE, PERMISSION_POLICY_APPLY_EXECUTE,
+    AllowedRoots, ConfigPlanner, KNOWN_ACTIONS, PERMISSION_POLICY_APPLY_APPROVE,
+    PERMISSION_POLICY_APPLY_EXECUTE,
 };
 use sso_oidc::AuthenticatedSession;
 use sso_policy::{ConfigBundle, PolicyEvaluator};
@@ -745,7 +746,7 @@ async fn t1_03_a_write_that_cannot_be_recorded_is_not_made() {
     let app = with(&app, "/oidc/access_token_ttl_sec", json!(600));
     let shop = with(&shop, "/session_idle_sec", json!(3600));
     let (client_path, realm_path) = (client_of("ecosystem", "kept"), config_of("kept"));
-    let new = client("ecosystem", "new");
+    let new = client("ecosystem", "fresh");
     // The path, the body, what is recorded in the realm and in that of the operator, and how
     // many fields changed.
     let writes = [
@@ -758,7 +759,7 @@ async fn t1_03_a_write_that_cannot_be_recorded_is_not_made() {
         ),
         (
             REALMS,
-            create(&realm("new")),
+            create(&realm("fresh")),
             "realm.config.create",
             "admin.realm.created",
             9,
@@ -803,6 +804,8 @@ async fn t1_03_a_write_that_cannot_be_recorded_is_not_made() {
     }
     // It was that and nothing else. The events name what changed, and hold none of it.
     for (path, body, theirs, ours, fields) in &writes {
+        // The audit triage of `sso-mcp` knows both by these very names.
+        assert!(KNOWN_ACTIONS.contains(theirs) && KNOWN_ACTIONS.contains(ours));
         let result = if path.ends_with("/config") {
             "updated"
         } else {
@@ -852,15 +855,15 @@ async fn t1_03_a_write_that_cannot_be_recorded_is_not_made() {
     let known = summary["fingerprints"].as_object().unwrap().keys();
     let known: Vec<_> = known.map(String::as_str).collect();
     let all = [
+        "apps/fresh",
         "apps/kept",
-        "apps/new",
         "realms/ecosystem",
+        "realms/fresh",
         "realms/kept",
-        "realms/new",
     ];
     assert_eq!(known, all);
-    assert_eq!(summary["apps"], json!({ "kept": app, "new": new }));
-    let realms = json!({ "kept": "ecosystem", "new": "ecosystem" });
+    assert_eq!(summary["apps"], json!({ "kept": app, "fresh": new }));
+    let realms = json!({ "kept": "ecosystem", "fresh": "ecosystem" });
     assert_eq!(summary["app_realms"], realms);
     console.db.drop().await;
 }
@@ -1242,7 +1245,7 @@ async fn t1_07_what_was_not_written_here_is_told_apart_and_not_overwritten() {
         .get(&operator, &client_of("ecosystem", "broken"))
         .await;
     assert_eq!(refused(&answer), "409 config_unreadable");
-    let new = create(&client("ecosystem", "new"));
+    let new = create(&client("ecosystem", "fresh"));
     let refusal = "409 config_unreadable";
     console.refuse(&operator, CLIENTS, &new, refusal).await;
     let sql = "INSERT INTO reconcile_snapshots
@@ -1252,7 +1255,7 @@ async fn t1_07_what_was_not_written_here_is_told_apart_and_not_overwritten() {
     console.db.sql(sql).await;
     let refusal = "409 applied_state_unreadable";
     console
-        .refuse(&operator, REALMS, &create(&realm("new")), refusal)
+        .refuse(&operator, REALMS, &create(&realm("fresh")), refusal)
         .await;
     console.db.drop().await;
 }
@@ -1286,7 +1289,7 @@ async fn t1_08_every_rule_refuses() {
     };
     let uris = many(17, &|n| format!("https://a.example.com/{n}"));
     let scopes = many(65, &|n| format!("shop:s{n}"));
-    let new = client("ecosystem", "new");
+    let new = client("ecosystem", "fresh");
     let invalid = async |path: &str, body: Value, field: &str| {
         let refusal = "422 invalid_config";
         let answer = console.refuse(&operator, path, &body, refusal).await;
@@ -1304,6 +1307,8 @@ async fn t1_08_every_rule_refuses() {
     for (path, value, field) in [
         ("/realm_id", json!("1shop"), "realm_id"),
         ("/realm_id", json!("Shop"), "realm_id"),
+        // The console creates a realm at `/setup/realms/new`, and a client at `.../clients/new`.
+        ("/realm_id", json!("new"), "realm_id"),
         ("/realm_id", json!("a".repeat(64)), "realm_id"),
         ("/kind", json!("workforce_admin"), "kind"),
         ("/prevent_email_merge", json!(false), "prevent_email_merge"),
@@ -1318,10 +1323,11 @@ async fn t1_08_every_rule_refuses() {
         ("/sms_daily_cap", json!(21), "sms_daily_cap"),
         ("/schema_version", json!(2), "schema_version"),
     ] {
-        invalid(REALMS, create(&with(&realm("new"), path, value)), field).await;
+        invalid(REALMS, create(&with(&realm("fresh"), path, value)), field).await;
     }
     for (path, value, field) in [
         ("/app_id", json!("1new"), "app_id"),
+        ("/app_id", json!("new"), "app_id"),
         ("/app_id", json!("a".repeat(65)), "app_id"),
         ("/oidc/redirect_uris", uris, "oidc.redirect_uris"),
         (
@@ -1473,7 +1479,7 @@ async fn t1_08_every_rule_refuses() {
     let violations = answer["violations"].as_array().unwrap();
     assert_eq!(violations.len(), 2, "{answer}");
     let reason = "EU support requires verification_requirements.EU.gdpr_terms_version";
-    let first = json!({ "rule": "OPA-11", "resource": "apps/new", "message": reason });
+    let first = json!({ "rule": "OPA-11", "resource": "apps/fresh", "message": reason });
     assert!(violations.contains(&first), "{answer}");
     let preview = console
         .write(&operator, PREVIEW, &json!({ "client": europe }))
@@ -1541,13 +1547,13 @@ async fn t1_08_every_rule_refuses() {
     for (path, body) in [
         (&*shop_clients, create(&heard)),
         (CLIENTS, create(&deep)),
-        (CLIENTS, create(&client("shop", "new"))),
+        (CLIENTS, create(&client("shop", "fresh"))),
         (CLIENTS, update(&new, &app_sha)),
         (CLIENTS, create(&with(&new, "/oidc/audience", json!("a\0")))),
         (&app_path, create(&app)),
         (&app_path, update(&new, &app_sha)),
         (&app_path, update(&app, &json!("0".repeat(63)))),
-        (&shop_path, update(&realm("new"), &shop_sha)),
+        (&shop_path, update(&realm("fresh"), &shop_sha)),
         ("/admin/v1/realms/Shop/clients", create(&new)),
         (PREVIEW, json!({})),
         (PREVIEW, json!({ "realm": shop, "client": app })),
@@ -1558,11 +1564,11 @@ async fn t1_08_every_rule_refuses() {
     for (path, body) in [
         (
             "/admin/v1/realms/none/clients",
-            create(&client("none", "new")),
+            create(&client("none", "fresh")),
         ),
-        (&client_of("ecosystem", "new"), update(&new, &app_sha)),
+        (&client_of("ecosystem", "fresh"), update(&new, &app_sha)),
         (&config_of("none"), update(&realm("none"), &app_sha)),
-        (PREVIEW, json!({ "client": client("none", "new") })),
+        (PREVIEW, json!({ "client": client("none", "fresh") })),
     ] {
         console
             .refuse(&operator, path, &body, "404 not_found")

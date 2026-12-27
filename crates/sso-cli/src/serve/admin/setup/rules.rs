@@ -17,6 +17,9 @@ use super::store::Document;
 
 /// The sign-in methods that may be added here.
 const AUTH_METHODS: [&str; 5] = ["passkey", "google", "apple", "kakao", "naver"];
+/// The id nothing new gets: the console's pages to create a realm or a client have it as the
+/// last segment of their path, so what is called so could not be opened there.
+const RESERVED_ID: &str = "new";
 const MAX_REDIRECT_URIS: usize = 16;
 const MAX_SCOPES: usize = 64;
 
@@ -29,9 +32,9 @@ const MAX_SCOPES: usize = 64;
 pub(super) fn check(wanted: &Document, current: Option<&Document>) -> Result<(), Refusal> {
     let (gitops_only, invalid) = match (wanted, current) {
         (Document::Realm(wanted), Some(Document::Realm(current))) => {
-            (loosened(wanted, current), realm(wanted))
+            (loosened(wanted, current), realm(wanted, true))
         }
-        (Document::Realm(wanted), _) => (Vec::new(), realm(wanted)),
+        (Document::Realm(wanted), _) => (Vec::new(), realm(wanted, false)),
         (Document::Client(wanted), Some(Document::Client(current))) => (
             reserved(wanted, Some(current)),
             client(wanted, Some(current)),
@@ -70,10 +73,14 @@ fn loosened(wanted: &RealmConfig, current: &RealmConfig) -> Vec<&'static str> {
     ])
 }
 
-fn realm(wanted: &RealmConfig) -> Option<&'static str> {
+/// `exists`: the realm is there already, whatever it is called.
+fn realm(wanted: &RealmConfig, exists: bool) -> Option<&'static str> {
     let broken = named([
         ("schema_version", wanted.schema_version != SCHEMA_VERSION),
-        ("realm_id", realm_slug(&wanted.realm_id).is_err()),
+        (
+            "realm_id",
+            realm_slug(&wanted.realm_id).is_err() || !exists && wanted.realm_id == RESERVED_ID,
+        ),
         ("kind", wanted.kind != RealmKind::Ecosystem),
         ("prevent_email_merge", !wanted.prevent_email_merge),
         (
@@ -166,8 +173,9 @@ fn client(wanted: &AppConfig, current: Option<&AppConfig>) -> Option<&'static st
     let is_uri = |uri: &String| RedirectUriValidator::validate_shape(uri).is_ok();
     let logout = oidc.backchannel_logout_uri.as_ref();
     let scopes = current.map(|current| &current.oidc.allowed_scopes);
-    // An id with a digit first is one that is there already.
-    let is_new_id = wanted.app_id.starts_with(|c: char| c.is_ascii_lowercase());
+    // An id with a digit first, or the reserved one, is one that is there already.
+    let is_new_id =
+        wanted.app_id != RESERVED_ID && wanted.app_id.starts_with(|c: char| c.is_ascii_lowercase());
     let broken = named([
         ("schema_version", wanted.schema_version != SCHEMA_VERSION),
         (

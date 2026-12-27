@@ -83,7 +83,7 @@ export function GuideButton({ id = HEADER_BUTTON }: { id?: string }) {
   const { open } = useGuide();
   return (
     <button id={id} type="button" className="btn btn-primary whitespace-nowrap" onClick={() => open(id)}>
-      Guide / 재설명
+      Setup guide
     </button>
   );
 }
