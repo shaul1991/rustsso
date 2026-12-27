@@ -26,6 +26,7 @@ fn grant(sub: Uuid) -> CodeGrant {
         amr: Vec::new(),
         sid: None,
         locale: "ko-KR".to_owned(),
+        resource: None,
     }
 }
 

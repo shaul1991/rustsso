@@ -148,6 +148,9 @@ pub struct ConsentPrompt {
     pub redirect_uri: String,
     /// The requested scopes, sorted.
     pub scopes: Vec<String>,
+    /// The API the client wants to use them at, if it is not its own (RFC 8707).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
     /// Goes back with the approval (a hidden form field): a MAC over the session and the
     /// request, so an approval can only ever be spent on the request it was shown for.
     pub binding: String,

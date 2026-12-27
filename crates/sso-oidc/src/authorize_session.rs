@@ -21,7 +21,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::json;
 use sso_crypto::hash::constant_time_eq;
-use sso_domain::AccessDecision;
+use sso_domain::{AccessDecision, Audience};
 use sso_storage::{AuditOutcome, RealmTx, begin_realm_tx};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -33,6 +33,7 @@ use crate::browser_login::{
 use crate::client::load_client;
 use crate::code::CodeGrant;
 use crate::error::{ErrorCode, OAuthError};
+use crate::par_device::resolve_pushed;
 use crate::params::Params;
 use crate::state::OidcState;
 use crate::store::{Audit, audit, load_active_subject};
@@ -101,6 +102,7 @@ impl BoundRequest<'_> {
             &opt(request.state.as_deref()),
             &opt(self.prompt),
             &opt(self.max_age),
+            &opt(request.resource.as_ref().map(Audience::as_str)),
         ];
         let mut mac = hmac::Context::with_key(self.key);
         mac.update(domain);
@@ -200,12 +202,15 @@ impl OidcState {
     ) -> Result<AuthorizeStep, Rejection> {
         let store = self.realm(realm)?;
         let params = Params::from_pairs(pairs)?;
+        // Only read for now: a login or consent page may bring the same request back.
+        let asked = params.clone();
+        let params = resolve_pushed(self, realm, params, false, now).await?;
         let client_id = params.require("client_id")?;
         let mut tx = begin_realm_tx(self.pool(), realm).await?;
         let client = load_client(&mut tx, client_id)
             .await?
             .ok_or(OAuthError::invalid_request("unknown client"))?;
-        let request = validate(&client, &params)?;
+        let request = validate(&client, &params, self.inner().allow_loopback_resources)?;
         let client_id = client.client_id.as_str();
         let bound = BoundRequest {
             key: &store.mac_key,
@@ -241,6 +246,7 @@ impl OidcState {
         let prompt =
             Prompt::parse(params.get("prompt")).ok_or_else(|| deny(ErrorCode::InvalidRequest))?;
         if decision == Some(ConsentDecision::Deny) {
+            resolve_pushed(self, realm, asked, true, now).await?;
             return Err(deny(ErrorCode::AccessDenied));
         }
 
@@ -330,9 +336,12 @@ impl OidcState {
                 redirect_uri: request.redirect_uri.clone(),
                 binding: bound.seal(CONSENT_DOMAIN, &who, stamp),
                 scopes,
+                resource: request.resource.as_ref().map(|uri| uri.as_str().to_owned()),
                 expires_at,
             }));
         }
+
+        resolve_pushed(self, realm, asked, true, now).await?;
 
         // Too many codes for this subject, or a full store, is answered directly (429 / 503).
         let family_id = Uuid::now_v7();
@@ -352,6 +361,7 @@ impl OidcState {
             amr: session.amr.clone(),
             sid: Some(session.session_id.clone()),
             locale: request.locale.clone().unwrap_or(subject.locale),
+            resource: request.resource.clone(),
         };
         store.codes.issue(&code, grant, now)?;
         let event = record("oauth.authorize", AuditOutcome::Allow, "code_issued");

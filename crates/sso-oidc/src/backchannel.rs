@@ -277,7 +277,7 @@ impl LogoutDispatcher for BackchannelLogoutDispatcher {
 }
 
 /// `(https, host, port, path and query)` of a URL of the one accepted shape.
-fn parse_logout_uri(uri: &str) -> Result<(bool, &str, u16, String), LogoutUriRefusal> {
+pub(crate) fn parse_logout_uri(uri: &str) -> Result<(bool, &str, u16, String), LogoutUriRefusal> {
     use LogoutUriRefusal::Malformed;
     let printable = |b: u8| (0x21..=0x7e).contains(&b) && b != b'\\' && b != b'#';
     if uri.len() > MAX_URI_LEN || !uri.bytes().all(printable) {

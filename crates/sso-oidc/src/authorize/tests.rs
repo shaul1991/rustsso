@@ -72,7 +72,7 @@ fn request_for(
             pairs.push(((*name).to_owned(), (*value).to_owned()));
         }
     }
-    validate(client, &Params::from_pairs(pairs).unwrap())
+    validate(client, &Params::from_pairs(pairs).unwrap(), false)
 }
 
 fn redirected_error(result: Result<AuthorizeRequest, Rejection>) -> ErrorCode {

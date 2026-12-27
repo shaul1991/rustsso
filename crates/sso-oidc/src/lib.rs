@@ -10,6 +10,9 @@
 //! | `GET  /realms/{realm}/.well-known/jwks.json` | public keys (`staged`, `active`, `retiring`) |
 //! | `GET  /realms/{realm}/oauth2/authorize` | authorization code + PKCE `S256` |
 //! | `POST /realms/{realm}/oauth2/token` | `authorization_code`, `refresh_token`, `client_credentials` (machine identities, `private_key_jwt`), RFC 8693 token exchange |
+//! | | RFC 8628 `device_code`; with a `DPoP` proof (RFC 9449) every token is bound to its key |
+//! | `POST /realms/{realm}/oauth2/par` | pushed authorization requests (RFC 9126) |
+//! | `POST /realms/{realm}/oauth2/device_authorization` | RFC 8628, if the host has a page for it |
 //! | `POST /realms/{realm}/oauth2/introspect` | RFC 7662 |
 //! | `POST /realms/{realm}/oauth2/revoke` | RFC 7009 |
 //! | `POST /realms/{realm}/oauth2/logout` | single logout + Back-Channel Logout |
@@ -34,6 +37,7 @@ mod browser_login;
 mod client;
 mod code;
 mod discovery;
+mod dpop_rar;
 mod error;
 mod exchange;
 mod grant;
@@ -41,12 +45,15 @@ mod identity;
 mod impersonation;
 mod introspect;
 mod logout;
+mod mcp_oauth;
 mod nhi;
+mod par_device;
 mod params;
 mod replay;
 mod scopes;
 mod state;
 mod store;
+mod token_exchange;
 mod tokens;
 
 #[cfg(test)]
@@ -65,6 +72,7 @@ pub use browser_login::{
     RedirectUrl,
 };
 pub use code::CodeLimits;
+pub use dpop_rar::{AuthorizationDetail, AuthorizationDetails, Confirmation, DpopProof};
 pub use error::{ErrorCode, OAuthError};
 pub use identity::{LoginResolution, resolve_login};
 pub use impersonation::{
@@ -75,7 +83,15 @@ pub use logout::{
     BACKCHANNEL_LOGOUT_EVENT, ForcedLogout, LogoutDelivery, LogoutDispatch, LogoutDispatchError,
     LogoutDispatcher, LogoutTokenClaims,
 };
+pub use mcp_oauth::{
+    ClientMetadata, ClientMetadataError, ClientMetadataFetch, ClientMetadataFetcher,
+    MAX_CLIENT_METADATA_BYTES, ProtectedResourceMetadata,
+};
 pub use nhi::NhiKeyResolver;
+pub use par_device::{
+    DeviceAuthStore, DevicePoll, DeviceRequest, InMemoryRequestStore, PushedAuthRequestStore,
+    PushedRequest, RequestStoreError, StoreFuture,
+};
 pub use replay::{
     InMemoryJtiReplayStore, JtiClaim, JtiReplayStore, PgJtiReplayStore, ReplayOrFull,
 };
@@ -83,6 +99,7 @@ pub use state::{
     AuthenticatedSession, IntrospectCaller, IntrospectCallerKind, InvalidConfig, OidcConfig,
     OidcState, RealmKeys,
 };
+pub use token_exchange::DelegationLimits;
 pub use tokens::{
     AccessClaims, ActClaim, ActKind, GrantKind, IdClaims, LOGOUT_TOKEN_TYP, NhiKindClaim,
     Sensitive, TokenUse,
@@ -107,6 +124,11 @@ pub fn router_without_authorize(state: OidcState) -> Router {
             get(discovery::jwks),
         )
         .route("/realms/{realm}/oauth2/token", post(grant::token))
+        .route("/realms/{realm}/oauth2/par", post(par_device::push))
+        .route(
+            "/realms/{realm}/oauth2/device_authorization",
+            post(par_device::device_authorization),
+        )
         .route(
             "/realms/{realm}/oauth2/introspect",
             post(introspect::introspect),

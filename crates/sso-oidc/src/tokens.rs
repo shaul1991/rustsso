@@ -12,6 +12,7 @@ use sso_crypto::hash::{TokenHash, constant_time_eq};
 use sso_domain::Scope;
 use uuid::Uuid;
 
+use crate::dpop_rar::Confirmation;
 use crate::error::OAuthError;
 
 /// Tells an access token from an ID token. Both are signed by the same realm keys, and a
@@ -163,6 +164,9 @@ pub struct AccessClaims {
     pub imp_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nhi_kind: Option<NhiKindClaim>,
+    /// The key the token is bound to (RFC 9449): whoever accepts it must ask for a proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cnf: Option<Confirmation>,
 }
 
 /// Deepest `act` chain this provider issues or accepts.
@@ -440,10 +444,25 @@ fn nonce() -> Result<[u8; NONCE_LEN], OAuthError> {
     Ok(nonce)
 }
 
+/// What a refresh token hands on from the sign-in to every rotation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RefreshContext {
+    /// How the user signed in; empty if the host did not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amr: Vec<String>,
+    /// RFC 8707: the API the family's access tokens are for, unless it is the client's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// RFC 9449 §5: the key the token is bound to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jkt: Option<String>,
+}
+
 /// A refresh token this server issued, taken apart.
 ///
 /// Wire form: `base64url(family_id || sub || session_version || nonce) "."
-/// base64url(scope) "." tag`, see [`seal`].
+/// base64url(scope) ["." base64url(context)] "." tag`, see [`seal`]. The context is left out
+/// when it is empty, as it is in every token from before there was one.
 ///
 /// The tag is the proof that this server issued exactly this string to that client in that
 /// realm. Only such a string is ever compared with a family's stored hash, which is the
@@ -455,6 +474,7 @@ pub(crate) struct RefreshToken {
     pub sub: Uuid,
     pub session_version: i64,
     pub scope: BTreeSet<Scope>,
+    pub context: RefreshContext,
     /// SHA-256 of the token string as presented.
     pub hash: TokenHash,
 }
@@ -468,6 +488,7 @@ impl RefreshToken {
         sub: Uuid,
         session_version: i64,
         scope: &BTreeSet<Scope>,
+        context: &RefreshContext,
     ) -> Result<(String, TokenHash), OAuthError> {
         let head = [
             family_id.as_bytes().as_slice(),
@@ -476,12 +497,21 @@ impl RefreshToken {
             &nonce()?,
         ]
         .concat();
-        let body = format!(
+        let mut body = format!(
             "{}.{}",
             URL_SAFE_NO_PAD.encode(head),
             URL_SAFE_NO_PAD.encode(scope_string(scope))
         );
+        if *context != RefreshContext::default() {
+            let context = serde_json::to_vec(context).map_err(|_| OAuthError::server_error())?;
+            body.push('.');
+            body.push_str(&URL_SAFE_NO_PAD.encode(context));
+        }
         let token = seal(key, REFRESH_DOMAIN, binding, &body);
+        // `unseal` would never take it back.
+        if token.len() > MAX_SEALED_LEN {
+            return Err(OAuthError::server_error());
+        }
         let hash = TokenHash::of(token.as_bytes());
         Ok((token, hash))
     }
@@ -489,7 +519,14 @@ impl RefreshToken {
     /// `token` taken apart, if this server issued exactly this string to
     /// `binding.client_id` in `binding.realm`. See [`unseal`].
     pub(crate) fn authenticate(key: &hmac::Key, binding: Binding<'_>, token: &str) -> Option<Self> {
-        let (head, scope) = unseal(key, REFRESH_DOMAIN, binding, token)?.split_once('.')?;
+        let (head, rest) = unseal(key, REFRESH_DOMAIN, binding, token)?.split_once('.')?;
+        let (scope, context) = match rest.split_once('.') {
+            None => (rest, RefreshContext::default()),
+            Some((scope, context)) => {
+                let context = URL_SAFE_NO_PAD.decode(context).ok()?;
+                (scope, serde_json::from_slice(&context).ok()?)
+            }
+        };
         let head: [u8; REFRESH_HEAD_LEN] = URL_SAFE_NO_PAD.decode(head).ok()?.try_into().ok()?;
         let scope = String::from_utf8(URL_SAFE_NO_PAD.decode(scope).ok()?).ok()?;
         Some(Self {
@@ -497,6 +534,7 @@ impl RefreshToken {
             sub: Uuid::from_slice(&head[16..32]).ok()?,
             session_version: i64::from_be_bytes(head[32..40].try_into().ok()?),
             scope: parse_scope(&scope)?,
+            context,
             hash: TokenHash::of(token.as_bytes()),
         })
     }
@@ -548,13 +586,19 @@ mod tests {
 
     use super::{
         AccessClaims, ActClaim, ActKind, AuthorizationCode, Binding, GrantKind, NhiKindClaim,
-        REFRESH_HEAD_LEN, RefreshToken, Sensitive, TokenBinding, TokenUse, parse_scope,
-        scope_string,
+        REFRESH_HEAD_LEN, RefreshContext, RefreshToken, Sensitive, TokenBinding, TokenUse,
+        parse_scope, scope_string,
     };
 
     const BINDING: Binding<'static> = Binding {
         realm: "ecosystem",
         client_id: "app-a",
+    };
+
+    const NONE: &RefreshContext = &RefreshContext {
+        amr: Vec::new(),
+        resource: None,
+        jkt: None,
     };
 
     /// Bindings that must not authenticate something sealed for [`BINDING`].
@@ -583,7 +627,7 @@ mod tests {
 
     fn mint(key: &hmac::Key, family_id: Uuid) -> String {
         let scope = parse_scope("openid orders:read").unwrap();
-        RefreshToken::mint(key, BINDING, family_id, Uuid::now_v7(), 3, &scope)
+        RefreshToken::mint(key, BINDING, family_id, Uuid::now_v7(), 3, &scope, NONE)
             .unwrap()
             .0
     }
@@ -613,7 +657,8 @@ mod tests {
     fn refresh_token_round_trips_and_authenticates() {
         let (key, family_id, sub) = (key(1), Uuid::now_v7(), Uuid::now_v7());
         let scope = parse_scope("openid orders:read").unwrap();
-        let (token, hash) = RefreshToken::mint(&key, BINDING, family_id, sub, 7, &scope).unwrap();
+        let (token, hash) =
+            RefreshToken::mint(&key, BINDING, family_id, sub, 7, &scope, NONE).unwrap();
         let parsed = RefreshToken::authenticate(&key, BINDING, &token).unwrap();
         assert_eq!(
             (parsed.family_id, parsed.sub, parsed.session_version),
@@ -624,9 +669,30 @@ mod tests {
         assert_eq!(hash, TokenHash::of(token.as_bytes()));
 
         let (other, other_hash) =
-            RefreshToken::mint(&key, BINDING, family_id, sub, 7, &scope).unwrap();
+            RefreshToken::mint(&key, BINDING, family_id, sub, 7, &scope, NONE).unwrap();
         assert_ne!(other, token);
         assert_ne!(other_hash, hash);
+    }
+
+    #[test]
+    fn the_context_of_a_refresh_token_round_trips_under_the_tag() {
+        let (key, scope) = (key(1), parse_scope("openid").unwrap());
+        let context = RefreshContext {
+            amr: vec!["pwd".to_owned(), "fed".to_owned()],
+            resource: Some("https://mcp.example.com/mcp".to_owned()),
+            jkt: Some("j".repeat(43)),
+        };
+        let mint = |context: &RefreshContext| {
+            let (family_id, sub) = (Uuid::from_u128(1), Uuid::from_u128(2));
+            RefreshToken::mint(&key, BINDING, family_id, sub, 1, &scope, context)
+        };
+        let (token, _) = mint(&context).unwrap();
+        let parsed = RefreshToken::authenticate(&key, BINDING, &token).unwrap();
+        assert_eq!(parsed.context, context);
+        // Dropping the context, and with it every restriction in it, breaks the tag.
+        let parts: Vec<&str> = token.split('.').collect();
+        let stripped = format!("{}.{}.{}", parts[0], parts[1], parts[3]);
+        assert!(!authentic(&key, &stripped));
     }
 
     /// Knowing a family id (or a whole token) is not enough to make another token this
@@ -856,6 +922,7 @@ mod tests {
             imp_ro: false,
             imp_id: None,
             nhi_kind: None,
+            cnf: None,
         }
     }
 

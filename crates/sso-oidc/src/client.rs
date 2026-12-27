@@ -43,6 +43,12 @@ impl RegisteredClient {
         !amr.iter().any(|method| method == FEDERATED) || self.auth_methods.iter().any(external)
     }
 
+    /// Whether the client may be given a token for `audience`: its own API, or one it may
+    /// exchange a token for anyway.
+    pub(crate) fn may_target(&self, audience: &Audience) -> bool {
+        self.audience == *audience || self.allowed_exchange_auds.contains(audience)
+    }
+
     /// The client as the domain rules see it. `realm` is the realm of the transaction the
     /// row was read in: row-level security shows no other realm's clients.
     pub(crate) fn to_domain(&self, realm: &RealmId) -> Client {

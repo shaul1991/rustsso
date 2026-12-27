@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use crate::error::OAuthError;
+use crate::par_device::DEVICE_CODE_GRANT;
 use crate::state::OidcState;
 
 pub(crate) async fn openid_configuration(
@@ -14,11 +15,12 @@ pub(crate) async fn openid_configuration(
     Path(realm): Path<String>,
 ) -> Result<Json<Value>, OAuthError> {
     state.realm(&realm)?;
-    Ok(Json(metadata(&state.issuer(&realm))))
+    let device_flow = state.inner().device_verification_uri.is_some();
+    Ok(Json(metadata(&state.issuer(&realm), device_flow)))
 }
 
-fn metadata(issuer: &str) -> Value {
-    json!({
+fn metadata(issuer: &str, device_flow: bool) -> Value {
+    let mut document = json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{issuer}/oauth2/authorize"),
         "token_endpoint": format!("{issuer}/oauth2/token"),
@@ -43,7 +45,18 @@ fn metadata(issuer: &str) -> Value {
         "backchannel_logout_session_supported": false,
         "claims_supported": ["iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "acr", "locale"],
         "authorization_response_iss_parameter_supported": true,
-    })
+        "pushed_authorization_request_endpoint": format!("{issuer}/oauth2/par"),
+        "require_pushed_authorization_requests": false,
+        "dpop_signing_alg_values_supported": ["EdDSA", "ES256"],
+    });
+    if device_flow {
+        document["device_authorization_endpoint"] =
+            json!(format!("{issuer}/oauth2/device_authorization"));
+        if let Some(grants) = document["grant_types_supported"].as_array_mut() {
+            grants.push(json!(DEVICE_CODE_GRANT));
+        }
+    }
+    document
 }
 
 pub(crate) async fn jwks(
@@ -63,7 +76,16 @@ mod tests {
     #[test]
     fn metadata_is_rooted_at_the_realm_issuer_and_allows_only_s256() {
         let issuer = "https://auth.example.com/realms/ecosystem";
-        let doc = metadata(issuer);
+        let doc = metadata(issuer, false);
+        assert_eq!(doc["authorization_response_iss_parameter_supported"], true);
+        assert!(doc.get("device_authorization_endpoint").is_none());
+        let with_device = metadata(issuer, true);
+        let endpoint = format!("{issuer}/oauth2/device_authorization");
+        assert_eq!(with_device["device_authorization_endpoint"], endpoint);
+        assert_eq!(
+            with_device["grant_types_supported"][4],
+            super::DEVICE_CODE_GRANT
+        );
         assert_eq!(doc["issuer"], issuer);
         assert_eq!(doc["code_challenge_methods_supported"], json!(["S256"]));
         assert_eq!(
@@ -76,6 +98,7 @@ mod tests {
             "introspection_endpoint",
             "revocation_endpoint",
             "jwks_uri",
+            "pushed_authorization_request_endpoint",
         ] {
             let url = doc[endpoint].as_str().unwrap();
             assert!(url.starts_with(&format!("{issuer}/")), "{endpoint}: {url}");

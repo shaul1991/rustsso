@@ -112,6 +112,7 @@ fn access_token(state: &OidcState, realm: &str, audience: &str, now: OffsetDateT
         imp_ro: false,
         imp_id: None,
         nhi_kind: None,
+        cnf: None,
     };
     state.sign(realm, &claims).unwrap()
 }
@@ -654,6 +655,7 @@ async fn code_stores_are_separate_per_realm() {
         amr: Vec::new(),
         sid: None,
         locale: "ko-KR".to_owned(),
+        resource: None,
     };
     let admin = &state.realm("admin").unwrap().codes;
     let ecosystem = &state.realm("ecosystem").unwrap().codes;

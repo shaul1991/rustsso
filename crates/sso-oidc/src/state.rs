@@ -21,12 +21,19 @@ use crate::logout::{
     BACKCHANNEL_LOGOUT_EVENT, LogoutDispatcher, LogoutTokenClaims, sign_logout_jwt,
 };
 use crate::nhi::NhiKeyResolver;
-use crate::replay::JtiReplayStore;
+use crate::par_device::{DeviceAuthStore, InMemoryRequestStore, PushedAuthRequestStore};
+use crate::replay::{InMemoryJtiReplayStore, JtiReplayStore};
 use crate::store::access_token_is_live;
+use crate::token_exchange::DelegationLimits;
 use crate::tokens::{AccessClaims, IdClaims, JWT_TYP, LOGOUT_TOKEN_TYP, TokenUse, require_typ};
 
 /// Shortest accepted refresh token MAC key.
 const MIN_MAC_KEY_LEN: usize = 32;
+
+/// Fresh `DPoP` proofs remembered per realm by the store of this process.
+const MAX_DPOP_PROOFS: usize = 100_000;
+/// Pushed requests, and device authorizations, held per realm by the store of this process.
+const MAX_HELD_REQUESTS: usize = 10_000;
 
 /// Provider settings.
 ///
@@ -60,12 +67,27 @@ pub struct OidcConfig {
     /// Delay before the second delivery attempt of a logout token; doubled for each
     /// further attempt.
     pub logout_retry_backoff: std::time::Duration,
+    /// How far a user's authority may be delegated by token exchange.
+    pub delegation: DelegationLimits,
+    /// Takes `http` resource indicators (RFC 8707) that name this machine. For tests.
+    pub allow_loopback_resources: bool,
+    /// Where the `jti` of a `DPoP` proof is claimed. `None`: in this process, so a proof
+    /// could be replayed at another instance while it is fresh. Set a shared store
+    /// ([`PgJtiReplayStore`](crate::PgJtiReplayStore)) when there is more than one.
+    pub dpop_replay_store: Option<Arc<dyn JtiReplayStore>>,
+    /// Keeps pushed authorization requests. `None`: in this process.
+    pub pushed_request_store: Option<Arc<dyn PushedAuthRequestStore>>,
+    /// Keeps device authorizations. `None`: in this process.
+    pub device_store: Option<Arc<dyn DeviceAuthStore>>,
+    /// The host's page where a user enters a device's code. `None`: no device flow.
+    pub device_verification_uri: Option<String>,
 }
 
 impl OidcConfig {
     /// Settings for `base_url` with the defaults: 30-day refresh token families, default
     /// code limits, no machine identity keys and no replay store for their assertions, no
-    /// logout transport, 500 ms logout retry backoff.
+    /// logout transport, 500 ms logout retry backoff, no device flow, and everything RFC
+    /// 9126 and RFC 9449 need remembered kept in this process.
     #[must_use]
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
@@ -76,6 +98,12 @@ impl OidcConfig {
             nhi_keys: None,
             logout_dispatcher: None,
             logout_retry_backoff: std::time::Duration::from_millis(500),
+            delegation: DelegationLimits::default(),
+            allow_loopback_resources: false,
+            dpop_replay_store: None,
+            pushed_request_store: None,
+            device_store: None,
+            device_verification_uri: None,
         }
     }
 }
@@ -225,7 +253,7 @@ impl Realm {
 }
 
 #[derive(Debug)]
-struct Inner {
+pub(crate) struct Inner {
     base_url: String,
     refresh_ttl: Duration,
     pool: PgPool,
@@ -234,6 +262,12 @@ struct Inner {
     jti_replays: Option<Arc<dyn JtiReplayStore>>,
     logout_dispatcher: Option<Arc<dyn LogoutDispatcher>>,
     logout_retry_backoff: std::time::Duration,
+    pub(crate) delegation: DelegationLimits,
+    pub(crate) allow_loopback_resources: bool,
+    pub(crate) dpop_replays: Arc<dyn JtiReplayStore>,
+    pub(crate) pushed_requests: Arc<dyn PushedAuthRequestStore>,
+    pub(crate) device_requests: Arc<dyn DeviceAuthStore>,
+    pub(crate) device_verification_uri: Option<String>,
 }
 
 /// Cheaply cloneable handle given to the router.
@@ -292,6 +326,16 @@ impl OidcState {
                 Ok((realm, realm_state))
             })
             .collect::<Result<_, _>>()?;
+        let dpop_replays = config.dpop_replay_store.clone().unwrap_or_else(|| {
+            let served = realms.keys().map(String::as_str);
+            Arc::new(InMemoryJtiReplayStore::explicit_single_process_only(
+                served,
+                MAX_DPOP_PROOFS,
+            ))
+        });
+        let in_memory = Arc::new(InMemoryRequestStore::new(MAX_HELD_REQUESTS));
+        let pushed_requests = config.pushed_request_store.clone();
+        let device_requests = config.device_store.clone();
         Ok(Self(Arc::new(Inner {
             base_url: config.base_url.trim_end_matches('/').to_owned(),
             refresh_ttl: config.refresh_ttl,
@@ -301,6 +345,12 @@ impl OidcState {
             jti_replays: config.jti_replay_store.clone(),
             logout_dispatcher: config.logout_dispatcher.clone(),
             logout_retry_backoff: config.logout_retry_backoff,
+            delegation: config.delegation,
+            allow_loopback_resources: config.allow_loopback_resources,
+            dpop_replays,
+            pushed_requests: pushed_requests.unwrap_or_else(|| in_memory.clone()),
+            device_requests: device_requests.unwrap_or(in_memory),
+            device_verification_uri: config.device_verification_uri.clone(),
         })))
     }
 
@@ -542,6 +592,10 @@ impl OidcState {
 
     pub(crate) fn jti_replays(&self) -> Option<&dyn JtiReplayStore> {
         self.0.jti_replays.as_deref()
+    }
+
+    pub(crate) fn inner(&self) -> &Inner {
+        &self.0
     }
 
     pub(crate) fn logout_dispatcher(&self) -> Option<Arc<dyn LogoutDispatcher>> {
