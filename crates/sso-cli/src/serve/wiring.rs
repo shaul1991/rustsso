@@ -21,8 +21,8 @@ use super::federation_broker::{
     self, FederationBrokerConfig, FederationBrokerRuntime, HttpsBrokerHttp,
 };
 use super::ops_runtime::{
-    AuditWebhook, ENV_JWKS_ROTATION_ENABLED, OpsAdminRuntime, OpsParts, OpsRuntimeConfig,
-    RotatingKeys,
+    AuditWebhook, ENV_DIRECT_SETUP_ENABLED, ENV_JWKS_ROTATION_ENABLED, OpsAdminRuntime, OpsParts,
+    OpsRuntimeConfig, RotatingKeys, assert_apply_role,
 };
 use super::portal_oidc::{
     ENV_PORTAL_ENABLED, HttpsLogoutTransport, PortalOidcConfig, PortalOidcParts, PortalOidcRuntime,
@@ -188,8 +188,8 @@ pub(super) fn external_idp_from_env() -> Result<Option<FederationBrokerConfig>, 
 pub struct OpsSettings {
     /// What is turned on.
     pub config: OpsRuntimeConfig,
-    /// The role an approved change is applied as. Needed with
-    /// [`OpsRuntimeConfig::apply_enabled`].
+    /// The role an approved change is applied as, and the direct setup writes as. Needed with
+    /// [`OpsRuntimeConfig::apply_enabled`] and [`OpsRuntimeConfig::direct_setup_enabled`].
     pub apply_url: Option<DatabaseUrl>,
 }
 
@@ -198,14 +198,15 @@ impl OpsSettings {
     ///
     /// # Errors
     ///
-    /// Those of [`OpsRuntimeConfig::from_env`]; [`ServeError::Database`] if applying is on
-    /// and [`ENV_APPLY_DATABASE_URL`] is not set.
+    /// Those of [`OpsRuntimeConfig::from_env`]; [`ServeError::Database`] if applying or
+    /// the direct setup is on and [`ENV_APPLY_DATABASE_URL`] is not set.
     pub fn from_env() -> Result<Option<Self>, ServeError> {
         let config = OpsRuntimeConfig::from_env()?;
-        if !(config.apply_enabled || config.jwks_rotation_enabled || config.webhook.is_some()) {
+        let writes = config.apply_enabled || config.direct_setup_enabled;
+        if !(writes || config.jwks_rotation_enabled || config.webhook.is_some()) {
             return Ok(None);
         }
-        let apply_url = if config.apply_enabled {
+        let apply_url = if writes {
             let url = DatabaseUrl::from_env(ENV_APPLY_DATABASE_URL);
             Some(url.map_err(|err| ServeError::Database(ENV_APPLY_DATABASE_URL, err))?)
         } else {
@@ -265,17 +266,31 @@ pub(super) async fn build_ops(
     // Every route of theirs, and every event the webhook is told of, is the admin API's.
     let admin = admin.ok_or(ServeError::MissingSetting(ENV_ADMIN_LISTEN_ADDR))?;
     let webhook: Option<AuditWebhook> = ops.config.spawn_webhook()?;
-    let admin = admin.with_webhook(webhook.clone());
-    if !(ops.config.apply_enabled || ops.config.jwks_rotation_enabled) {
-        return Ok((Some(admin), None, None));
-    }
-    let apply = match ops.apply_url.filter(|_| ops.config.apply_enabled) {
+    let mut admin = admin.with_webhook(webhook.clone());
+    let direct = ops.config.direct_setup_enabled;
+    let writes = ops.config.apply_enabled || direct;
+    let apply = match ops.apply_url.filter(|_| writes) {
         Some(url) => {
             let pool = url.connect(4).await;
             Some(pool.map_err(|err| ServeError::Database(ENV_APPLY_DATABASE_URL, err))?)
         }
         None => None,
     };
+    if direct {
+        let missing = ServeError::MissingSetting(ENV_APPLY_DATABASE_URL);
+        let pool = apply.clone().ok_or(missing)?;
+        let judged = assert_apply_role(&pool).await;
+        judged.map_err(|err| match err {
+            ServeError::InvalidSetting(_, reason) => {
+                ServeError::InvalidSetting(ENV_DIRECT_SETUP_ENABLED, reason)
+            }
+            err => err,
+        })?;
+        admin = admin.with_direct_setup(pool);
+    }
+    if !(ops.config.apply_enabled || ops.config.jwks_rotation_enabled) {
+        return Ok((Some(admin), None, None));
+    }
     let keys = keys.map(|(key, provider)| RotatingKeys::new(admin.realm(), key, provider));
     let keys = keys.transpose()?.map(|keys| keys.with_shared(shared_keys));
     let parts = OpsParts {

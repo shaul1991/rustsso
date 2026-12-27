@@ -26,6 +26,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 sqlx.workspace = true
 sso-crypto = { path = "../sso-crypto" }
 sso-domain = { path = "../sso-domain" }

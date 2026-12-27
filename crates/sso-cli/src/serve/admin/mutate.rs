@@ -34,7 +34,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use sso_crypto::hash::constant_time_eq;
 use sso_domain::Permission;
 use sso_mcp::PERMISSION_POLICY_APPLY_APPROVE;
@@ -64,6 +64,8 @@ const REQUEST_APPROVED: &str = "admin.policy_request.approved";
 pub(super) enum Refusal {
     Admin(AdminError),
     Other(StatusCode, &'static str),
+    /// With more in its body than the code.
+    Explained(StatusCode, Value),
 }
 
 pub(super) const NOT_FOUND: Refusal = Refusal::Other(StatusCode::NOT_FOUND, "not_found");
@@ -83,6 +85,7 @@ impl IntoResponse for Refusal {
         match self {
             Self::Admin(err) => err.into_response(),
             Self::Other(status, code) => (status, Json(json!({ "error": code }))).into_response(),
+            Self::Explained(status, body) => (status, Json(body)).into_response(),
         }
     }
 }
@@ -108,23 +111,40 @@ pub(super) fn strict_uuid(text: &str) -> Result<Uuid, AdminError> {
     id.ok_or(AdminError::InvalidRequest)
 }
 
-/// The transaction a mutation runs in, opened only if `principal` is, at this moment and by
-/// the clock of the database, what the request said it was: its session unexpired and
-/// unrevoked, its subject active and at the session's `session_version`, the user
-/// verification fresh, and `permission` held in a live membership of an active tenant.
-/// All of those rows stay locked `FOR SHARE` until the transaction ends.
+/// The transaction a mutation runs in, opened only if [`judge`] lets `principal` pass.
 pub(super) async fn live_tx(
     state: &AdminState,
     principal: &AdminPrincipal,
     permission: &str,
 ) -> Result<RealmTx, AdminError> {
-    let mut tx = begin_realm_all_tenants_tx(&state.inner.pool, &principal.realm).await?;
+    let mut tx = begin(&state.inner.pool, &principal.realm).await?;
+    judge(&mut tx, principal, permission).await?;
+    Ok(tx)
+}
+
+/// A transaction of `realm` on `pool`, connected as `rustsso_realm_admin` or a member of it,
+/// in which no statement and no lock takes longer than [`MUTATION_TIMEOUT`].
+pub(super) async fn begin(pool: &PgPool, realm: &str) -> Result<RealmTx, AdminError> {
+    let mut tx = begin_realm_all_tenants_tx(pool, realm).await?;
     sqlx::query(
         "SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)",
     )
     .bind(MUTATION_TIMEOUT)
     .execute(&mut *tx)
     .await?;
+    Ok(tx)
+}
+
+/// Passes if `principal` is, at this moment and by the clock of the database, what the
+/// request said it was: its session unexpired and unrevoked, its subject active and at the
+/// session's `session_version`, the user verification fresh, and `permission` held in a live
+/// membership of an active tenant. `conn` is in a transaction of its realm, and all of those
+/// rows stay locked `FOR SHARE` until that ends.
+pub(super) async fn judge(
+    conn: &mut PgConnection,
+    principal: &AdminPrincipal,
+    permission: &str,
+) -> Result<(), AdminError> {
     let fresh: Option<bool> = sqlx::query_scalar(
         "SELECT a.uv_verified_at >= clock_timestamp() - make_interval(secs => $3) \
          FROM admin_sessions a \
@@ -139,7 +159,7 @@ pub(super) async fn live_tx(
     .bind(principal.session_id)
     .bind(principal.sub)
     .bind(STEP_UP_MAX_AGE.as_seconds_f64())
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
     match fresh {
         None => return Err(AdminError::Unauthenticated),
@@ -154,13 +174,13 @@ pub(super) async fn live_tx(
          FOR SHARE OF m, t",
     )
     .bind(principal.sub)
-    .fetch_all(&mut *tx)
+    .fetch_all(conn)
     .await?;
     let wanted = Permission::new(permission).map_err(|_| AdminError::Forbidden)?;
     let mut held = granted.into_iter().flatten();
     let covers = |held: String| Permission::new(held).is_ok_and(|held| held.covers(&wanted));
     if held.any(covers) {
-        Ok(tx)
+        Ok(())
     } else {
         Err(AdminError::Forbidden)
     }
