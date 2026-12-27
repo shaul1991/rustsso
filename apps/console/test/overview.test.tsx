@@ -69,7 +69,7 @@ it("checklist counts what is done and says how to do the rest", async () => {
   const passkey = await step("Operator passkey enrolled");
   expect(passkey.textContent).toMatch(/^Done.*sso\.example\.test/);
   expect(href(passkey, "Passkeys")).toBe("/security");
-  const recovery = await step("Backup TOTP enrolled");
+  const recovery = await step("Operator backup factor ready");
   expect(recovery.textContent).toMatch(/^To do.*RUSTSSO_TOTP_ENCRYPTION_KEY.*second passkey/);
   expect(recovery.textContent).not.toMatch(/recovery code/i); // the operator realm answers 403 to them
   expect(href(recovery, "TOTP and passkeys")).toBe("/security");
@@ -79,6 +79,16 @@ it("checklist counts what is done and says how to do the rest", async () => {
   expect((await step("Non-human identity active")).textContent).toMatch(
     /^To do.*nhi_principals as step 4 of docs\/quickstart\.md shows.*nhi-keys\.json.*Applying nhi\/\*\.yaml does not create the row/,
   );
+});
+
+it("a ready backup factor is not called TOTP, since an old recovery code is enough", async () => {
+  // All the server says of an operator with a recovery code and no TOTP.
+  const checklist = { ...CHECKLIST, recovery_or_totp_ready: true };
+  show({ "/overview": { ...OVERVIEW, checklist }, "/realms/ecosystem/summary": ECOSYSTEM });
+  expect((await step("Operator backup factor ready")).textContent).toBe(
+    "DoneOperator backup factor readyYour account has an active TOTP or an unused recovery code.TOTP and passkeys",
+  );
+  expect(screen.queryByText(/TOTP enrolled/)).toBeNull();
 });
 
 it("checklist folds away once all six are done", async () => {

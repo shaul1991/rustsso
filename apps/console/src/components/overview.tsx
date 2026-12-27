@@ -47,9 +47,12 @@ function steps({ admin_rp_id, checklist, realms }: Overview): Step[] {
     },
     {
       done: checklist.recovery_or_totp_ready,
-      // The operator realm is always `workforce_admin`, which issues no recovery codes (SEC-12): only TOTP completes this.
-      label: "Backup TOTP enrolled",
-      detail: !checklist.recovery_or_totp_ready && (
+      // True for an active TOTP or an unused recovery code; the server does not say which. The operator realm is
+      // `workforce_admin`, which issues no new codes (SEC-12), so the way to complete this is TOTP.
+      label: "Operator backup factor ready",
+      detail: checklist.recovery_or_totp_ready ? (
+        "Your account has an active TOTP or an unused recovery code."
+      ) : (
         <>
           Enroll an authenticator app. The server needs <Mono>RUSTSSO_TOTP_ENCRYPTION_KEY</Mono> for it. Add a second passkey as well: it does not complete
           this item, but only a passkey can sign in here.
