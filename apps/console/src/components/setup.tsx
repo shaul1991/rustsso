@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError, describeError, formatTime } from "@/lib/api";
 import { useGuide } from "@/lib/guide";
 import { agentPrompt, APP_TYPE_LABELS, APP_TYPE_NOTES, APP_TYPES, envVars, pkceSnippet, type AppType, type KitSource } from "@/lib/onboarding";
@@ -495,7 +495,12 @@ const REDIRECT_EXAMPLE: Record<AppType, string> = {
   backend: "Leave empty for an API audience",
   ai_agent: "http://127.0.0.1:8765/callback",
 };
-const words = (text: string) => [...new Set(text.split(/[\s,]+/).filter(Boolean))];
+const unique = (parts: string[]) => [...new Set(parts.map((part) => part.trim()).filter(Boolean))];
+/** Region and country codes. */
+const codes = (text: string) => unique(text.split(/[\s,]+/));
+// A comma is a valid character of a redirect URI and of a scope, so it separates neither.
+const lines = (text: string) => unique(text.split("\n"));
+const words = (text: string) => unique(text.split(/\s+/));
 
 /** The verification inputs of a new client. What a region needs is the server's to say. */
 const VERSION_FIELDS = { EU: ["gdpr_terms_version", "GDPR terms version"], US: ["terms_version", "Terms version"] } as const;
@@ -532,7 +537,7 @@ function ClientForm(props: {
     autoComplete: "off",
     onChange: (event: { target: { value: string } }) => setDraft({ ...draft, [key]: event.target.value }),
   });
-  const regions = words(draft.supported_regions);
+  const regions = codes(draft.supported_regions);
   const asked = view ? [] : (Object.keys(VERSION_FIELDS) as Verified[]).filter((region) => regions.includes(region));
 
   const build = (): AppConfig => {
@@ -547,7 +552,7 @@ function ClientForm(props: {
       app_id,
       region_policy: {
         supported_regions: regions,
-        allowed_countries: words(draft.allowed_countries),
+        allowed_countries: codes(draft.allowed_countries),
         cross_region_access: draft.cross_region_access as AppConfig["region_policy"]["cross_region_access"],
       },
       auth_methods: methods,
@@ -556,7 +561,7 @@ function ClientForm(props: {
         ...base.oidc,
         audience: draft.audience.trim() || `api:${app_id}`,
         access_token_ttl_sec: Number(draft.access_token_ttl_sec),
-        redirect_uris: words(draft.redirect_uris),
+        redirect_uris: lines(draft.redirect_uris),
         backchannel_logout_uri: draft.backchannel_logout_uri.trim() || null,
         allowed_scopes: words(draft.allowed_scopes),
       },
@@ -590,10 +595,10 @@ function ClientForm(props: {
         <Field label="Audience" hint={view ? GITOPS_ONLY : "Empty: api:<client ID>"}>
           <input {...bind("audience")} disabled={!!view} placeholder={`api:${draft.app_id.trim() || "<client ID>"}`} />
         </Field>
-        <Field label="Redirect URIs" hint="One per line. https://, or http:// on localhost, 127.0.0.1 and [::1]. Without one, nobody can sign in through this client.">
+        <Field label="Redirect URIs" hint="One per line, without commas between them. https://, or http:// on localhost, 127.0.0.1 and [::1]. Without one, nobody can sign in through this client.">
           <textarea {...bind("redirect_uris")} className="input h-20 w-full py-1 font-mono text-xs" placeholder={REDIRECT_EXAMPLE[appType]} />
         </Field>
-        <Field label="Allowed scopes" hint="Separated by spaces.">
+        <Field label="Allowed scopes" hint="Separated by spaces or line breaks, not by commas.">
           <textarea {...bind("allowed_scopes")} className="input h-20 w-full py-1 font-mono text-xs" required />
         </Field>
         <Field label="Supported regions" hint="Separated by commas, for example KR, EU.">
@@ -794,12 +799,11 @@ export function IntegrationKit({ source, served, appType, dpop }: { source: KitS
   );
 }
 
-export function ReadinessCheck({ realm, client, onVerified }: { realm: string; client: string; onVerified?: () => void }) {
-  const readiness = useApi<Readiness>(`/realms/${realm}/clients/${client}/readiness`);
-  const verified = readiness.state === "ok" && readiness.data.login_verified;
-  useEffect(() => {
-    if (verified) onVerified?.();
-  }, [verified, onVerified]);
+function ReadinessCheck({ realm, client }: { realm: string; client: string }) {
+  return <ReadinessView readiness={useApi<Readiness>(`/realms/${realm}/clients/${client}/readiness`)} />;
+}
+
+export function ReadinessView({ readiness }: { readiness: Resource<Readiness> & { reload: () => void } }) {
   return (
     <SetupResource resource={readiness}>
       {(data) => (

@@ -84,6 +84,16 @@ describe("the nine setup routes", () => {
     expect((await call(method, path, { headers: HEADERS, body: new Uint8Array(MAX_BODY_BYTES) })).status).toBe(200);
   });
 
+  it.each(WRITES)("takes application/json and no other media type on %s /%s", async (method, path) => {
+    const send = async (type: string) => (await call(method, path, init(method, { ...HEADERS, "Content-Type": type }))).status;
+    for (const type of ["application/json-seq", "application/json-seq; charset=utf-8", "application/json+foo", "application/json/x", "application/json, text/plain", "text/plain; application/json", ""]) {
+      expect(await send(type), type).toBe(415);
+    }
+    expect((await call(method, path, { headers: without("Content-Type"), body: new Uint8Array(2) })).status).toBe(415);
+    expect(upstream).not.toHaveBeenCalled();
+    for (const type of ["application/json; charset=utf-8", "application/json;charset=utf-8", "Application/JSON ; charset=utf-8"]) expect(await send(type), type).toBe(200);
+  });
+
   it.each([
     ["PATCH", "realms/shop/config", "GET, PUT"],
     ["DELETE", "realms/shop/config", "GET, PUT"],

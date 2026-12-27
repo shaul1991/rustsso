@@ -235,6 +235,97 @@ it("follows a client previewed while direct setup is off, without storing it", a
   expect(record()).toMatchObject({ client_id: null });
 });
 
+const VERIFIED = { ...ROUTES, "/realms/shop/clients/shop-web/readiness": { ...READINESS, login_verified: true } };
+const step = (n: number) => within(guide()!).getByRole("button", { name: new RegExp(`^${n}\\. `) }).textContent;
+
+it("shows the client previewed last, not the one chosen before it, while direct setup is off", async () => {
+  save({ status: "completed", step: 4, path: "console", realm_id: "shop", client_id: "shop-web" });
+  nav.pathname = "/setup/realms/shop/clients/new";
+  const yaml = "app_id: other-web\n";
+  const preview = { valid: true, files: [{ path: "apps/other-web.yaml", content: yaml }], violations: [] };
+  visit(SUB, { ...VERIFIED, "/setup": { ...SETUP, direct_setup_enabled: false }, "/setup/preview": preview }, <ClientSetup realm="shop" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Setup guide" }));
+  click(/^4\. /, guide()!);
+  const kit = () => within(guide()!).queryByRole("region", { name: "YAML" })?.querySelector("pre")!.textContent;
+  await waitFor(() => expect(kit()).toBe(YAML));
+  fireEvent.change(screen.getByLabelText(/^Client ID/), { target: { value: "other-web" } });
+  fireEvent.submit(screen.getByRole("button", { name: "Preview YAML" }).closest("form")!);
+  await waitFor(() => expect(kit()).toBe(yaml));
+  expect(within(guide()!).getByRole("region", { name: "Environment variables" }).textContent).toContain("OIDC_CLIENT_ID=other-web");
+  expect(guide()!.textContent).not.toContain("shop-web");
+  expect(guide()!.textContent).toContain("From a preview.");
+  expect(record()).toMatchObject({ status: "open", realm_id: "shop", client_id: null });
+  click(/^5\. /, guide()!);
+  expect(guide()!.textContent).toContain("No registered client is chosen");
+  expect(step(5)).not.toContain("Done");
+
+  // An edit takes the preview away, and the client before it does not come back.
+  fireEvent.change(screen.getByLabelText(/^Client ID/), { target: { value: "other-webs" } });
+  click(/^4\. /, guide()!);
+  expect(kit()).toBeUndefined();
+});
+
+it("shows the previewed values of the chosen client itself, and keeps it chosen", async () => {
+  save({ status: "open", step: 4, path: "console", realm_id: "shop", client_id: "shop-web" });
+  nav.pathname = "/setup/realms/shop/clients/new";
+  const preview = { valid: true, files: [{ path: "apps/shop-web.yaml", content: "edited: true\n" }], violations: [] };
+  visit(SUB, { ...ROUTES, "/setup": { ...SETUP, direct_setup_enabled: false }, "/setup/preview": preview }, <ClientSetup realm="shop" />);
+  fireEvent.change(await screen.findByLabelText(/^Client ID/), { target: { value: "shop-web" } });
+  fireEvent.submit(screen.getByRole("button", { name: "Preview YAML" }).closest("form")!);
+  await waitFor(() => expect(within(guide()!).getByRole("region", { name: "YAML" }).querySelector("pre")!.textContent).toBe("edited: true\n"));
+  expect(record()).toMatchObject({ client_id: "shop-web" });
+});
+
+it("takes the confirmed sign-in back when another realm is chosen", async () => {
+  save({ status: "open", step: 5, path: "console", realm_id: "shop", client_id: "shop-web" });
+  visit(SUB, VERIFIED);
+  await screen.findByText("Sign-in confirmed");
+  await waitFor(() => expect(record()!.status).toBe("completed"));
+  expect(step(5)).toContain("Done");
+  click(/^2\. /, guide()!);
+  expect(step(5)).toContain("Done"); // still the same client
+  fireEvent.click(await within(guide()!).findByRole("radio", { name: /^fresh/ }));
+  expect(step(5)).not.toContain("Done");
+  expect(record()).toMatchObject({ status: "open", realm_id: "fresh", client_id: null });
+  click(/^5\. /, guide()!);
+  expect(within(guide()!).getByText("Not confirmed yet")).toBeTruthy();
+  expect(step(5)).not.toContain("Done");
+});
+
+it("takes the confirmed sign-in back when another client is chosen, until that one has its own", async () => {
+  save({ status: "completed", step: 3, path: "console", realm_id: "shop", client_id: "shop-web" });
+  const clients = [...SUMMARY.clients, { ...SUMMARY.clients[0]!, client_id: "other-web" }];
+  visit(SUB, {
+    ...VERIFIED,
+    "/realms/shop/summary": { ...SUMMARY, clients },
+    "/realms/shop/clients/other-web/config": { ...CLIENT, client_id: "other-web" },
+    "/realms/shop/clients/other-web/readiness": READINESS,
+  });
+  await ready();
+  click("Setup guide", screen.getByRole("main"));
+  click(/^5\. /, guide()!);
+  await waitFor(() => expect(step(5)).toContain("Done"));
+  click(/^3\. /, guide()!);
+  fireEvent.change(await within(guide()!).findByLabelText("Use a client that exists"), { target: { value: "other-web" } });
+  expect(step(5)).not.toContain("Done");
+  click(/^5\. /, guide()!);
+  expect(within(guide()!).queryByText("Sign-in confirmed")).toBeNull();
+  expect(await within(guide()!).findByText("Not confirmed yet")).toBeTruthy();
+  expect(step(5)).not.toContain("Done");
+  expect(record()).toMatchObject({ status: "open", client_id: "other-web" });
+});
+
+it("does not mark a sign-in from the stored progress alone", async () => {
+  // A "completed" that the server does not confirm any more. The panel is open because the operator opened it.
+  save({ status: "completed", step: 5, path: "console", realm_id: "shop", client_id: "shop-web" });
+  visit();
+  await ready();
+  click("Setup guide", screen.getByRole("main"));
+  click(/^5\. /, guide()!);
+  expect(await within(guide()!).findByText("Not confirmed yet")).toBeTruthy();
+  expect(step(5)).not.toContain("Done");
+});
+
 it("explains the steps on a server without /setup, and offers nothing to create", async () => {
   visit(SUB, { "/overview": overview(0), "/realms": ROUTES["/realms"] });
   const panel = await opened();

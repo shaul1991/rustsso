@@ -300,7 +300,7 @@ GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 
 스냅샷을 남기므로 GitOps가 이어진다. 대신 지킬 것이 있다.
 
-- **저장한 뒤 화면의 YAML을 Git에 커밋한다.** 커밋하면 다음 `plan`에 그 리소스의 변경이 나오지 않는다. 커밋하지 않으면 다음 `plan`이 삭제 대상으로 본다.
+- **저장한 뒤 화면의 YAML을 Git에 커밋한다.** 커밋하면 다음 `plan`에 그 리소스의 변경이 나오지 않는다. 커밋하지 않은 클라이언트는 다음 `plan`에 삭제로 나오고, 적용하면 지워진다. 커밋하지 않은 realm은 지워지지 않는 대신 GitOps를 막는다. realm 삭제는 지원하지 않아 `plan`에 삭제로 나온 변경을 적용할 때 `unsupported_change`로 전체가 거부되고, 그 realm의 클라이언트만 커밋했으면 `plan`부터 `unknown realm`으로 실패한다.
 - 직접 쓰기 전에 받은 GitOps 승인은 기준 상태가 달라져 무효다. 다시 제안한다.
 - 손으로 고친 행은 덮어쓰지 않는다(409 `config_drifted`). SQL로 만든 클라이언트는 컬럼이 없는 필드를 기본값으로 채우고 `assumed_fields`로 알려 준다.
 - SQL로 넣고 한 번도 적용하지 않은 realm은 클라이언트를 처음 쓸 때 부모 realm만 스냅샷에 함께 등록된다. 운영자 realm은 여전히 `plan`에 생성으로 나온다.

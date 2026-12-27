@@ -2,14 +2,14 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, describeError } from "@/lib/api";
 import { clearGuide, GuideContext, NEW_GUIDE, readGuide, useGuide, writeGuide, type Guide, type GuideRecord } from "@/lib/guide";
 import { APP_TYPE_NOTES } from "@/lib/onboarding";
-import type { ClientView, Overview, RealmSummary, SetupStatus } from "@/lib/types";
-import { useApi, useLoader } from "@/lib/use-api";
+import type { ClientView, Overview, Readiness, RealmSummary, SetupStatus } from "@/lib/types";
+import { useApi, useLoader, type Resource } from "@/lib/use-api";
 import { CopyButton } from "./security";
-import { AppTypeSelect, IntegrationKit, NotServed, ReadinessCheck } from "./setup";
+import { AppTypeSelect, IntegrationKit, NotServed, ReadinessView } from "./setup";
 import { Badge, Mono, Notice } from "./ui";
 
 const HEADER_BUTTON = "guide-header";
@@ -17,6 +17,14 @@ const HEADER_BUTTON = "guide-header";
 const RESET: GuideRecord = { ...NEW_GUIDE };
 
 type State = Pick<Guide, "record" | "visible" | "previewed" | "revision" | "focus">;
+
+/** The record with `patch`. A sign-in confirmed for one client says nothing about another, so the guide is then not completed. */
+function choose({ record, visible }: State, patch: Partial<GuideRecord>): GuideRecord {
+  const before = record ?? NEW_GUIDE;
+  const after = { ...before, ...patch };
+  const other = after.realm_id !== before.realm_id || after.client_id !== before.client_id;
+  return other && after.status === "completed" ? { ...after, status: visible ? "open" : "dismissed" } : after;
+}
 
 /** Holds the guide of one operator. Key it by `sub`. */
 export function GuideProvider({ sub, children }: { sub: string; children: ReactNode }) {
@@ -63,15 +71,23 @@ export function GuideProvider({ sub, children }: { sub: string; children: ReactN
           if (!s.record) return s;
           // A client belongs to its realm: another realm means no client is chosen yet.
           const moved = patch.realm_id !== undefined && patch.realm_id !== s.record.realm_id;
+          const record = choose(s, { ...(moved && { client_id: null }), ...patch });
           const picked = patch.realm_id !== undefined || patch.client_id !== undefined;
           return {
             ...s,
-            record: { ...s.record, ...(moved && { client_id: null }), ...patch },
+            record,
             previewed: picked ? null : s.previewed,
             revision: s.revision + (picked ? 1 : 0),
           };
         }),
-      preview: (previewed) => setState((s) => ({ ...s, previewed })),
+      preview: (previewed) =>
+        setState((s) => {
+          if (!s.record || !previewed) return { ...s, previewed };
+          // The guide is about the previewed client now. Another one chosen before no longer is.
+          const realm_id = previewed.config.realm;
+          const same = s.record.realm_id === realm_id && s.record.client_id === previewed.client_id;
+          return { ...s, previewed, record: same ? s.record : choose(s, { realm_id, client_id: null }) };
+        }),
     };
   }, [sub]);
 
@@ -114,22 +130,28 @@ export function GuidePanel() {
 }
 
 function OpenGuide({ record }: { record: GuideRecord }) {
-  const { close, reset, goTo, previewed, revision, focus } = useGuide();
+  const { close, reset, goTo, note, previewed, revision, focus } = useGuide();
   const { step, realm_id, client_id } = record;
   const setup = useApi<SetupStatus>("/setup");
   const client = useLoader(
     useMemo(() => () => (realm_id && client_id ? api<ClientView>(`/realms/${realm_id}/clients/${client_id}/config`) : Promise.resolve(null)), [realm_id, client_id]),
   );
+  const chosen = realm_id && client_id ? `/realms/${realm_id}/clients/${client_id}` : null;
+  // Asked for in step 5, and for the mark on step 5 once it was reached.
+  const asked = step === 5 || record.status === "completed" ? chosen : null;
+  const readiness = useLoader(useMemo(() => async () => ({ of: asked, data: asked ? await api<Readiness>(`${asked}/readiness`) : null }), [asked]));
   const heading = useRef<HTMLHeadingElement>(null);
   const [kitRead, setKitRead] = useState(false);
 
   const { reload: reloadSetup } = setup;
   const { reload: reloadClient } = client;
+  const { reload: reloadReadiness } = readiness;
   useEffect(() => {
     if (revision === 0) return;
     reloadSetup();
     reloadClient();
-  }, [revision, reloadSetup, reloadClient]);
+    reloadReadiness();
+  }, [revision, reloadSetup, reloadClient, reloadReadiness]);
 
   useEffect(() => {
     if (focus > 0) heading.current?.focus();
@@ -145,9 +167,14 @@ function OpenGuide({ record }: { record: GuideRecord }) {
   const status = setup.state === "ok" ? setup.data : null;
   const unsupported = setup.state === "error" && setup.error.status === 404;
   // Of the client chosen now, not of the one before it that is still on screen while loading.
-  const view = client.state === "ok" && client.data?.client_id === client_id ? client.data : null;
-  const kit = view ?? previewed;
-  const done = [record.path !== null, !!status?.realms.length, kit !== null, kitRead, record.status === "completed"];
+  const view = client.state === "ok" && client.data?.client_id === client_id && client.data.realm_id === realm_id ? client.data : null;
+  const kit = previewed ?? view;
+  const answer = readiness.state === "ok" && readiness.data.of === chosen ? readiness.data.data : null;
+  const verified = view !== null && answer !== null && answer.login_verified;
+  useEffect(() => {
+    if (verified && record.status !== "completed") note({ status: "completed" });
+  }, [verified, record.status, note]);
+  const done = [record.path !== null, !!status?.realms.length, kit !== null, kitRead, verified];
   const move = (to: GuideRecord["step"]) => {
     if (step === 4 && to === 5 && kit) setKitRead(true);
     goTo(to);
@@ -202,7 +229,7 @@ function OpenGuide({ record }: { record: GuideRecord }) {
         {step === 4 &&
           (kit ? (
             <>
-              {!view && <Notice tone="warn">From a preview. This client is not registered until its YAML is applied.</Notice>}
+              {previewed && <Notice tone="warn">From a preview. This client is not registered with these values until its YAML is applied.</Notice>}
               {view && !view.served && <NotServed realm={view.realm_id} />}
               <div className="-mx-4">
                 <IntegrationKit source={kit} served={view?.served ?? !!status?.realms.find((r) => r.realm_id === kit.config.realm)?.served} appType={record.app_type ?? "web"} dpop={!!status?.dpop_supported} />
@@ -217,7 +244,7 @@ function OpenGuide({ record }: { record: GuideRecord }) {
               </p>
             </>
           ))}
-        {step === 5 && <SignInStep realm={realm_id} view={view} />}
+        {step === 5 && <SignInStep realm={realm_id} view={view} readiness={readiness.state === "error" ? readiness : answer ? { state: "ok", data: answer, reload: reloadReadiness } : { state: "loading", reload: reloadReadiness }} />}
         <div className="flex justify-between gap-2">
           <button type="button" className="btn" disabled={step === 1} onClick={() => move((step - 1) as GuideRecord["step"])}>
             Back
@@ -358,16 +385,14 @@ function ExistingClients({ realm, chosen }: { realm: string; chosen: string | nu
   );
 }
 
-function SignInStep({ realm, view }: { realm: string | null; view: ClientView | null }) {
-  const { note } = useGuide();
-  const complete = useCallback(() => note({ status: "completed" }), [note]);
+function SignInStep({ realm, view, readiness }: { realm: string | null; view: ClientView | null; readiness: Resource<Readiness> & { reload: () => void } }) {
   const curl = view && `curl -fsS '${view.discovery_url}'`;
   return (
     <>
       <p>Sign in through your application with a real account, then check here. Nothing but that sign-in confirms the setup.</p>
       {view ? (
         <div className="-mx-4">
-          <ReadinessCheck realm={view.realm_id} client={view.client_id} onVerified={complete} />
+          <ReadinessView readiness={readiness} />
         </div>
       ) : (
         <p>

@@ -86,7 +86,7 @@ Declared configuration (${file.path}):
 ${file.content}
 
 Rules
-1. If the rustsso MCP server is connected, start with its prompt connect_new_service and use sso_validate_onboarding and sso_plan_config. If it is not, use \`rustsso check <dir>\` and \`rustsso plan <dir>\`.
+1. If the rustsso MCP server is connected, start with its prompt connect_new_service and use sso_validate_onboarding and sso_plan_config. If it is not, use \`rustsso schema\` for the document format, then \`rustsso check <dir>\` and \`rustsso plan <dir>\`.
 2. Change configuration only as YAML in a Git branch. Never write to the database, call the admin API, or operate the Admin Console.
 3. Show me the plan and wait for my answer before you call sso_propose_change. Then give me the request_id and diff_sha256 and stop. Only people approve and execute changes.
 4. Never ask for, print or store passwords, tokens, private keys or cookies. Keep tokens on the server side of the app.

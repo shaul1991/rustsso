@@ -221,6 +221,29 @@ it("edits a client: keeps the whole document, locks what is GitOps only, and sen
   expect(sent("PUT")[0]!.body).toEqual({ config: { ...config, oidc: { ...oidc, access_token_ttl_sec: 600 } }, expected_config_sha256: SHA });
 });
 
+it("keeps the commas of a redirect URI and of a scope when only the token lifetime is edited", async () => {
+  const oidc = { ...CLIENT_CONFIG.oidc, redirect_uris: ["https://shop.example.com/cb?ids=1,2", "https://shop.example.com/a,b"], allowed_scopes: ["openid", "orders:read,write"] };
+  const config: AppConfig = { ...CLIENT_CONFIG, oidc };
+  mockApi({
+    "GET /setup": SETUP,
+    "GET /realms/shop/clients/shop-web/config": { ...CLIENT, config },
+    "GET /realms/shop/clients/shop-web/readiness": READINESS,
+    "POST /setup/preview": ok("apps/shop-web.yaml", CLIENT_YAML),
+    "PUT /realms/shop/clients/shop-web/config": { ...CLIENT, config, result: "updated", snapshot_id: "s" },
+  });
+  show(<ClientSetup realm="shop" client="shop-web" />);
+  await screen.findByRole("button", { name: "Preview YAML" });
+  type(/^Access token lifetime/, "600");
+  await preview();
+  const wanted = { ...config, oidc: { ...oidc, access_token_ttl_sec: 600 } };
+  expect(calls.at(-1)!.body).toEqual({ client: wanted });
+  click("Save client…");
+  expect(screen.getByRole("dialog").textContent).toContain("These fields change: oidc.access_token_ttl_sec.");
+  click("Save client");
+  await screen.findByText(/Commit this YAML to Git/);
+  expect(sent("PUT")[0]!.body).toEqual({ config: wanted, expected_config_sha256: SHA });
+});
+
 it("edits a realm: MFA, recovery and impersonation can be tightened only", async () => {
   mockApi({
     "GET /setup": SETUP,

@@ -204,7 +204,8 @@ async function forward(req: Request, segments: readonly string[], env: Env): Pro
   }
   // A DELETE names its target in the path; whatever body came with it is not read or forwarded.
   if (match.method === "POST" || match.method === "PUT") {
-    if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) {
+    // The whole media type, without its parameters: `application/json-seq` is another one.
+    if (req.headers.get("content-type")?.split(";")[0]!.trim().toLowerCase() !== "application/json") {
       return reply(415, "unsupported_media_type");
     }
     const declared = Number(req.headers.get("content-length") ?? 0);

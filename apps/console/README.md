@@ -77,6 +77,7 @@ YAML, AI 프롬프트를 각각 복사 버튼과 함께 보여 준다. 클라이
 - 진행 상태만 `localStorage`의 `rustsso.console.guide.v1:<sub>`에 둔다. 값은 상태, 단계, 경로, 앱 종류, realm id, client id뿐이다.
   형식이 틀리면 없는 것으로 보고, 저장소를 쓸 수 없으면 메모리로 동작한다. "Reset progress"는 이 키만 지운다.
 - 완료는 서버의 `readiness`가 `login_verified: true`일 때, 곧 최근 24시간에 이 클라이언트로 토큰이 발급됐을 때만 표시한다.
+  다른 realm이나 클라이언트를 고르거나 미리 보면 완료는 취소되고 새 대상으로 다시 확인한다.
 
 ## 첫 운영자 등록 (`/bootstrap`)
 
