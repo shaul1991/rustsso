@@ -19,7 +19,7 @@ dc() { docker compose --env-file deploy/.env.auth -f deploy/docker-compose.auth.
 
 ## 로컬 데모
 
-`docker-compose.demo.yml`은 GHCR 이미지로 서버, 콘솔, 포털, PostgreSQL을 이 컴퓨터에만 띄운다. **운영에 쓰지 않는다.** 평문 HTTP이고, 누구나 가입할 수 있고, 키가 Docker 볼륨에 암호화되지 않은 채 있다.
+`docker-compose.demo.yml`은 GHCR 이미지로 서버, 콘솔, 포털, PostgreSQL을 이 컴퓨터에만 띄운다. **운영에 쓰지 않는다.** 평문 HTTP이고, 누구나 가입할 수 있고, 운영자 한 명이 승인 없이 realm과 클라이언트를 만들 수 있고(1.5), 키가 Docker 볼륨에 암호화되지 않은 채 있다.
 
 ```sh
 demo() { docker compose -f deploy/docker-compose.demo.yml "$@"; }
@@ -28,10 +28,11 @@ demo run --rm bootstrap-admin       # 콘솔 http://localhost:3001/bootstrap 에
 demo down -v                        # 키와 데이터까지 삭제
 ```
 
-- `init`이 첫 기동에 키와 비밀번호를 만들고, `migrate`가 `apply-migrations.sh`를 그대로 실행한 뒤 realm 두 개를 넣는다. 다시 `up`해도 기존 키와 데이터를 쓴다.
+- `init`이 첫 기동에 키와 비밀번호를 만들고, `migrate`가 `apply-migrations.sh`를 그대로 실행한 뒤 realm 두 개와 적용 롤 `rustsso_apply`를 넣는다(1.5). 1.4 이하의 데모 볼륨에도 다음 `up`에서 더해진다. 다시 `up`해도 기존 키와 데이터를 쓴다.
 - 포트는 `127.0.0.1`의 `8080`(API), `3000`(포털), `3001`(콘솔)이다. admin 리스너(`8081`)는 컨테이너의 루프백에만 있고, 콘솔이 같은 네트워크 네임스페이스에서 부른다.
 - `RUSTSSO_IMAGE_TAG`로 세 이미지의 태그를 정한다(기본 `latest`). 마이그레이션은 체크아웃한 저장소의 것을 쓰므로 태그와 체크아웃의 버전을 맞춘다.
-- 앱의 대화형 로그인(`/oauth2/authorize`)은 포털과 API를 한 origin으로 묶는 프록시가 필요해 이 데모에 없다. NHI도 등록하지 않는다. 토큰 발급은 [`docs/quickstart.md`](../docs/quickstart.md#소스-빌드로-첫-nhi-토큰까지)에서 해 본다.
+- 콘솔의 [직접 설정](#콘솔에서-직접-설정-15)이 켜져 있어 [첫 OIDC 클라이언트](../docs/quickstart.md#첫-oidc-클라이언트-15)를 바로 만들 수 있다. 이 저장소에서 켜 둔 compose는 이것뿐이다.
+- 앱에서 시작한 로그인(`/oauth2/authorize`)이 포털 로그인 뒤에 돌아오려면 포털과 API를 한 origin으로 묶는 프록시가 필요하고, 이 데모에는 없다. 포털에 먼저 로그인한 브라우저라면 동의 화면으로 바로 이어진다. NHI는 등록하지 않는다. 토큰 발급은 [`docs/quickstart.md`](../docs/quickstart.md#소스-빌드로-첫-nhi-토큰까지)에서 해 본다.
 
 ## 구성
 
@@ -218,7 +219,38 @@ dc run --rm --no-deps rustsso-api invite list --realm ecosystem
 - 서버가 `auth.example.com`, 콘솔이 `admin.example.com`이면 `RUSTSSO_ADMIN_RP_ID=admin.example.com`으로 둔다. 두 호스트를 묶으려고 `RUSTSSO_RP_ID`를 `example.com`으로 넓힐 필요가 없다.
 - **경고: `RUSTSSO_ADMIN_RP_ID`는 첫 운영자를 등록하기 전에 정한다.** Passkey는 등록할 때의 RP ID에 묶인다. 운영자가 이미 있는 배포에서 이 값을 새로 넣거나 바꾸거나 지우면 이전 RP ID로 등록한 운영자 전원이 콘솔에 로그인할 수 없다. 서버는 이를 감지하지 못하고 정상으로 기동한다. TOTP는 콘솔 로그인 수단이 아니고 운영자 realm은 복구 코드를 발급하지 않으며 `bootstrap-admin`은 Passkey가 등록된 운영자가 있으면 거부한다. 잠겼다면 이전 값으로 되돌리고 재시작한다.
 - `http://` origin은 호스트가 `localhost`나 루프백 주소일 때만 허용된다. `http://admin.localhost`는 거부되므로, RP ID를 나눈 구성은 로컬에서도 `https://` origin이 필요하다.
-- 인스턴스 하나의 최대 연결 수는 두 풀의 합에 2(캐시 무효화 리스너와 그 heartbeat)를 더한 값이다. `RUSTSSO_HA_PG_STORE_ENABLED`면 8, `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`면 4를 더한다. 모든 인스턴스의 합이 PostgreSQL의 `max_connections`(이 compose는 40)보다 작아야 하고, 백업과 마이그레이션이 쓸 여유도 남긴다.
+- 인스턴스 하나의 최대 연결 수는 두 풀의 합에 2(캐시 무효화 리스너와 그 heartbeat)를 더한 값이다. `RUSTSSO_HA_PG_STORE_ENABLED`면 8, `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`나 `RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED`면 4(둘 다여도 4)를 더한다. 모든 인스턴스의 합이 PostgreSQL의 `max_connections`(이 compose는 40)보다 작아야 하고, 백업과 마이그레이션이 쓸 여유도 남긴다.
+
+### 콘솔에서 직접 설정 (1.5)
+
+`RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED=true`면 운영자 한 명이 콘솔에서 `ecosystem` realm과 OIDC 클라이언트를 만들고 고친다. 기본은 `false`다. 꺼져 있어도 콘솔은 설정을 검사하고 YAML을 내보낸다. 켜기 전에 [승인 절차와의 차이](../docs/architecture.md#직접-설정-15)를 읽는다. `admin:*`를 가진 운영자는 모두 곧바로 이 권한을 갖는다.
+
+admin 리스너와 적용 롤이 필요하다. 롤은 `apply-migrations.sh`가 만들지 않는다. 비밀번호를 `openssl rand -hex 32`로 만들어 `.env.auth`의 `RUSTSSO_APPLY_DB_PASSWORD`에 적고 한 번 실행한다. 비밀번호는 표준 입력으로만 넘어간다.
+
+```sh
+{ cat <<'SQL'
+CREATE ROLE rustsso_apply LOGIN IN ROLE rustsso_realm_admin;
+GRANT INSERT, UPDATE ON realms TO rustsso_apply;
+GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
+SQL
+  sed -n "s/^RUSTSSO_APPLY_DB_PASSWORD=\(.*\)/ALTER ROLE rustsso_apply PASSWORD '\1';/p" deploy/.env.auth
+} | dc exec -T rustsso-postgres psql -X -q -v ON_ERROR_STOP=1 --single-transaction -U postgres -d rustsso
+```
+
+`docker-compose.auth.yml`은 이 값을 넘기지 않으므로 덮어쓰기 파일에 적는다. admin 리스너의 `RUSTSSO_ADMIN_*` 설정도 같은 곳에 있어야 한다.
+
+```yaml
+services:
+  rustsso-api:
+    environment:
+      RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED: "true"
+      RUSTSSO_APPLY_DATABASE_URL: postgres://rustsso_apply:${RUSTSSO_APPLY_DB_PASSWORD:?set RUSTSSO_APPLY_DB_PASSWORD}@rustsso-postgres:5432/rustsso
+```
+
+- 롤의 권한이 위와 정확히 같지 않거나 접속 문자열이 없으면 `serve`가 기동을 거부한다. 정책 적용(`RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`)을 이미 쓰고 있으면 같은 롤을 그대로 쓴다.
+- **저장할 때마다 화면의 YAML을 설정 저장소에 커밋하고 서버의 `config/`에도 넣는다.** 그러지 않으면 다음 `plan`이 그 리소스를 삭제하려 한다.
+- 새 realm은 `config/realms/`의 YAML과 `secrets/realms/<realm>/`의 키를 넣고 재시작한 뒤에 서비스된다. 서비스 중인 realm의 새 클라이언트는 재시작이 필요 없다.
+- 끄려면 스위치를 지우고 재시작한다. 이미 만든 realm과 클라이언트는 남는다.
 
 ### 1.2·1.3 기능
 

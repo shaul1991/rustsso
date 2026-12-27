@@ -1,6 +1,6 @@
 # 아키텍처
 
-v1.3.0 준비 시점의 코드를 기준으로 하고, "1.4"로 표시한 항목은 v1.4.0 준비 시점의 코드를 기준으로 한다. 각 절 끝에 근거 파일을 적었다.
+v1.3.0 준비 시점의 코드를 기준으로 하고, "1.4"와 "1.5"로 표시한 항목은 각각 v1.4.0과 v1.5.0 준비 시점의 코드를 기준으로 한다. 각 절 끝에 근거 파일을 적었다.
 
 ## 구성 요소
 
@@ -40,9 +40,9 @@ rustsso serve      ─▶ SSF 수신자 (서명된 SET을 HTTPS로 push)
 | `sso-pdp` | 인가 결정(fail-closed), 권한 상한 위임, `LISTEN/NOTIFY` 무효화 캐시 | DB |
 | `sso-federation` | 테넌트 IdP(OIDC·SAML) 브로커, 외부 OIDC IdP 브로커와 SAML 2.0 브리지, 내장 XML-DSig 검증기, SPIFFE JWT-SVID 인증기(미연결), 동의와 pairwise `sub`, SCIM 2.0 회수, 지역 정책, SMS 한도 | DB, HTTPS 전송은 `serve`가 제공 |
 | `sso-gateway` | `Authorization: Bearer`와 `X-Legacy-Api-Key`를 하나의 principal로 정규화, `act` 가드, outbound 키 브로커 | 호스트가 주입 |
-| `sso-mcp` | `rmcp` 도구 표면(읽기 4 + 제안 1), 감사 triage, 사람 승인 게이트, `PgChangeApplier`, `WebhookDispatcher`, SSF/CAEP 송신기. 라이브러리이며 전송 계층은 호스트 몫 | DB, 파일 |
+| `sso-mcp` | `rmcp` 도구 표면(읽기 7 + 제안 1), 프롬프트 `connect_new_service`와 고정 리소스 7개(1.5), 감사 triage, 사람 승인 게이트, `PgChangeApplier`, `WebhookDispatcher`, SSF/CAEP 송신기. 라이브러리이며 전송 계층은 호스트 몫 | DB, 파일 |
 | `sso-cli` | `rustsso` 바이너리: `serve`와 운영 CLI, `/admin/v1`, `/healthz`·`/readyz`·`/metrics`. 1.1 기능(포털, 외부 IdP, 적용·키 회전·웹훅)과 1.2·1.3 기능은 스위치 뒤에 있다 | 전부 |
-| `apps/console` | Next.js 16.5.3 standalone 운영 콘솔. 자체 자격 증명과 DB 접근이 없는, 허용 목록의 메서드·경로 조합 31개짜리 BFF. 첫 화면은 설정 체크리스트와 realm별 현황(1.4), `/bootstrap`은 첫 운영자의 Passkey 등록, `/security`는 운영자 본인의 Passkey·TOTP 관리 | HTTP |
+| `apps/console` | Next.js 16.5.3 standalone 운영 콘솔. 자체 자격 증명과 DB 접근이 없는, 허용 목록의 메서드·경로 조합 40개짜리 BFF. 첫 화면은 설정 체크리스트와 realm별 현황(1.4), `/setup/*`은 realm과 클라이언트의 [직접 설정](#직접-설정-15)과 가이드(1.5), `/bootstrap`은 첫 운영자의 Passkey 등록, `/security`는 운영자 본인의 Passkey·TOTP 관리 | HTTP |
 | `apps/account` | Next.js 16.5.3 standalone 최종 사용자 인증(`/login`, `/signup`, `/mfa`, `/consent`)과 계정 포털(`/account/security`). 허용 목록 21개 경로의 BFF | HTTP |
 
 근거: 각 크레이트의 `src/lib.rs` 머리말, `crates/sso-cli/src/serve/mod.rs`.
@@ -105,7 +105,7 @@ rustsso serve      ─▶ SSF 수신자 (서명된 SET을 HTTPS로 push)
 
 DB 서명 키를 켜면 키가 없는 realm은 처음 한 번 `signing.pk8`을 가져오고, 그 뒤로는 DB가 기준이다. 파일을 바꿔도 서명 키는 바뀌지 않는다. 다른 인스턴스는 3초마다 확인하므로, 회전 직후 그동안은 새 `kid`로 서명된 토큰을 거부할 수 있다. 회전·폐기와 그 감사 이벤트는 한 트랜잭션이라 감사를 남기지 못하면 키도 바뀌지 않는다. 만료된 항목은 60초마다 지운다. 속도 카운터의 클라이언트 주소와 기기 흐름의 `user_code`는 원문 대신 `subject-digest.key`로 만든 HMAC으로 저장하므로, 모든 인스턴스가 같은 파일을 써야 한다. `auth_rate_limit_buckets`의 행은 `rustsso_app`에 `DELETE` 권한이 없어 서버가 지우지 않는다. 운영자가 주기적으로 지운다.
 
-이 스위치는 연결 8개짜리 풀을 하나 더 쓴다. 풀 상한이 기본값(16과 4)이면 무효화 리스너와 그 heartbeat가 쓰는 2개를 더해 인스턴스마다 최대 30개다. `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`도 켜면 4개가 더 든다. 이를 기준으로 `max_connections`를 정하거나, 1.4부터는 `RUSTSSO_DB_MAX_CONNECTIONS`와 `RUSTSSO_REALM_ADMIN_DB_MAX_CONNECTIONS`로 상한을 바꾼다.
+이 스위치는 연결 8개짜리 풀을 하나 더 쓴다. 풀 상한이 기본값(16과 4)이면 무효화 리스너와 그 heartbeat가 쓰는 2개를 더해 인스턴스마다 최대 30개다. `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`나 `RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED`(1.5)를 켜면 4개가 더 든다. 둘은 풀 하나를 같이 쓴다. 이를 기준으로 `max_connections`를 정하거나, 1.4부터는 `RUSTSSO_DB_MAX_CONNECTIONS`와 `RUSTSSO_REALM_ADMIN_DB_MAX_CONNECTIONS`로 상한을 바꾼다.
 
 근거: `crates/sso-cli/src/serve/shared_state.rs`, `crates/sso-cli/src/serve/db_keys.rs`, `crates/sso-storage/src/ephemeral.rs`.
 
@@ -165,7 +165,8 @@ DB URL은 인자로 받지 않는다. 프로세스 목록에 보이기 때문이
 | `RUSTSSO_EXTERNAL_IDP_CONFIG_PATH` | 외부 IdP | 제공자 목록 JSON의 절대 경로. 모드 `0600`·`0400`(실행 비트도 거부), 심볼릭 링크 불가. 형식은 `federation_broker::load_providers` 문서에 있다 |
 | `RUSTSSO_EXTERNAL_IDP_LOOPBACK_DEV` | 아니오 | `true`면 콜백 origin만 루프백 `http://` |
 | `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED` | 스위치 | 승인된 변경의 적용. admin 리스너가 필요하다 |
-| `RUSTSSO_APPLY_DATABASE_URL` | 적용 | 적용 전용 롤의 접속 문자열(아래 SQL) |
+| `RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED` (1.5) | 스위치 | 콘솔의 [직접 설정](#직접-설정-15). admin 리스너가 필요하고, 위 적용 스위치와는 독립이다 |
+| `RUSTSSO_APPLY_DATABASE_URL` | 적용, 직접 설정 | 적용 전용 롤의 접속 문자열(아래 SQL) |
 | `RUSTSSO_JWKS_ROTATION_ENABLED` | 스위치 | 운영자 realm의 키 회전. admin 리스너가 필요하다 |
 | `RUSTSSO_AUDIT_WEBHOOK_URL`, `RUSTSSO_AUDIT_WEBHOOK_SECRET` | 스위치(둘 다) | `https://` 주소와 32바이트 이상의 서명 키. admin 리스너가 필요하다 |
 
@@ -259,6 +260,8 @@ GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 | `RUSTSSO_ADMIN_RP_ID`가 admin origin의 호스트나 그 상위 도메인이 아님, 또는 DB 풀 상한이 범위 밖(1.4) | DB에 연결하기 전에 기동 거부 |
 | 1.1 스위치를 켜고 필요한 값이 없거나 서로 맞지 않음(포털 없는 외부 IdP, admin 리스너 없는 적용·회전·웹훅, 키 없는 SAML) | 기동 거부 |
 | 1.2·1.3 스위치를 켜고 필요한 값이 없거나 서로 맞지 않음(포털 없는 Forward-Auth·Device Flow, 규칙 없는 Forward-Auth, 권한이 넓은 설정 파일) | 기동 거부 |
+| `RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED`를 켰는데 admin 리스너나 적용 롤이 없거나 롤의 권한이 다름(1.5) | 기동 거부 |
+| 직접 설정이 꺼진 채로 realm·클라이언트를 쓰려 함(1.5) | 409 `direct_setup_disabled`. 경로는 있고 조회와 미리보기는 된다 |
 | Forward-Auth에 맞는 규칙이 없음 | 403 |
 | SCIM 토큰이 없거나 틀리거나 만료됨, 또는 스코프 부족 | 401, 403 |
 | 부트스트랩 토큰이 틀리거나 만료·사용됨, 또는 운영자에게 이미 Passkey가 있음 | 401 `invalid_bootstrap_token`(이유는 말하지 않음) |
@@ -278,3 +281,30 @@ GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 4. 실행은 승인된 요청의 다이제스트를 적용 직전의 번들에서 다시 계산해 한 바이트라도 다르면 거부한다. 실행은 `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`를 켠 배포의 `POST /admin/v1/realms/{realm}/policy-requests/{id}/apply`이며, 승인과 같은 조건(15분 이내 사용자 검증, 권한 `admin:policy_apply:execute`, 사람)을 요구한다. 이 조건은 요청 행의 잠금을 얻은 뒤 같은 트랜잭션에서 DB 시각으로 다시 확인하므로, 잠금을 기다리는 동안 세션이 끝나거나 검증이 오래되면 되돌리고 401 또는 403이다. `PgChangeApplier`가 별도 롤로 쓴다. 콘솔 화면에는 실행과 break-glass가 없다.
 
 근거: `crates/sso-mcp/src/lib.rs`, `crates/sso-mcp/src/gate.rs`, `crates/sso-cli/src/serve/admin/mutate.rs`, `crates/sso-cli/src/serve/ops_runtime.rs`.
+
+### 직접 설정 (1.5)
+
+위 절차에는 승인자가 1명(클라이언트)이나 2명(realm) 필요하다. `RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED`(기본 꺼짐)를 켜면 운영자 한 명이 콘솔에서 `ecosystem` realm과 그 클라이언트를 바로 만들고 고친다. 두 경로는 함께 쓸 수 있고, 다음 점이 다르다.
+
+| | GitOps 승인 | 직접 설정 |
+| --- | --- | --- |
+| 대상 | 번들 전체의 realm·클라이언트 변경 | realm 하나 또는 클라이언트 하나의 생성·수정. 삭제는 없다 |
+| 사람 | 제안자 외의 승인자 1~2명과 실행자 | 권한 `admin:realms:manage`나 `admin:clients:manage`가 있고 15분 이내에 사용자 검증을 한 운영자 1명. NHI는 거부한다 |
+| 운영자 realm | 바꿀 수 있다 | 읽기와 쓰기 모두 403 `realm_protected`. DB의 `realms.kind`로 판정한다 |
+| 보안을 완화하는 필드 | 바꿀 수 있다 | 403 `gitops_only_field`: 신뢰 등급, 토큰 교환, pairwise sector, 동의 생략, 위임 관리, 레거시 키, MFA·셀프 복구 완화, 대리 접속 시간 연장 |
+| 도구·에이전트 | 제안까지만 | 닿을 수 없다. MCP 도구는 이 API를 부르지 않는다 |
+
+`admin:*`를 가진 운영자(`bootstrap-admin`이 만든 운영자 포함)는 스위치를 켜는 즉시 두 권한을 갖는다.
+
+**쓰기는 적용 롤의 트랜잭션 하나다.** GitOps 적용과 같은 advisory lock을 얻고, 세션·권한·사용자 검증을 다시 확인하고, 행을 잠가 현재 내용과 `expected_config_sha256`을 대조하고, OPA로 평가한 뒤 행과 `reconcile_snapshots`의 새 `applied` 스냅샷과 두 realm의 감사 이벤트를 쓴다. 하나라도 실패하면 아무것도 남지 않는다. 적용 롤은 두 기능이 같은 것을 쓴다. 새 마이그레이션과 새 권한은 없다.
+
+스냅샷을 남기므로 GitOps가 이어진다. 대신 지킬 것이 있다.
+
+- **저장한 뒤 화면의 YAML을 Git에 커밋한다.** 커밋하면 다음 `plan`에 그 리소스의 변경이 나오지 않는다. 커밋하지 않으면 다음 `plan`이 삭제 대상으로 본다.
+- 직접 쓰기 전에 받은 GitOps 승인은 기준 상태가 달라져 무효다. 다시 제안한다.
+- 손으로 고친 행은 덮어쓰지 않는다(409 `config_drifted`). SQL로 만든 클라이언트는 컬럼이 없는 필드를 기본값으로 채우고 `assumed_fields`로 알려 준다.
+- SQL로 넣고 한 번도 적용하지 않은 realm은 클라이언트를 처음 쓸 때 부모 realm만 스냅샷에 함께 등록된다. 운영자 realm은 여전히 `plan`에 생성으로 나온다.
+
+**바로 되는 것과 안 되는 것.** 서버는 클라이언트를 요청마다 DB에서 읽으므로 서비스 중인 realm의 새 클라이언트는 재시작 없이 동작한다. 새 realm은 `served: false`다. YAML을 `RUSTSSO_CONFIG_DIR`에 넣고 `signing.pk8`과 `mac.key`를 만든 뒤 재시작해야 서비스된다. `new`는 콘솔의 생성 화면 경로(`/setup/realms/new`)와 겹치므로 새 realm과 클라이언트의 id로 쓸 수 없다. 클라이언트 시크릿은 서버가 검증하지 않으므로 발급하지 않는다.
+
+근거: `crates/sso-cli/src/serve/admin/setup.rs`, `crates/sso-cli/src/serve/admin/setup/{rules,store}.rs`, `crates/sso-cli/tests/admin_setup.rs`.

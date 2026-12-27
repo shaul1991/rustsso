@@ -6,7 +6,7 @@
 
 People sign in with passkeys. Services, workloads and agents authenticate with their own keys, have a named owner and an expiry date, and stop passing introspection as soon as they are revoked. Configuration is YAML, checked against OPA policies before it is applied.
 
-> The latest release is `v1.3.1`; `main` is preparing `v1.4.0`. There has been no external security audit. Read [what is not there yet](#not-there-yet) before you plan around it.
+> The latest release is `v1.4.0`; `main` is preparing `v1.5.0`. There has been no external security audit. Read [what is not there yet](#not-there-yet) before you plan around it.
 
 ## Try it locally in 60 seconds
 
@@ -22,7 +22,7 @@ The last command prints a single-use token, valid for 10 minutes. Then open:
 
 | | |
 | --- | --- |
-| Admin Console | <http://localhost:3001/bootstrap>: paste the token, create the first operator's passkey, then sign in at `/login` |
+| Admin Console | <http://localhost:3001/bootstrap>: paste the token, create the first operator's passkey, then sign in at `/login`. From `v1.5.0`, **Setup guide** walks you from there to an OIDC client in five steps |
 | Account Portal | <http://localhost:3000/login>: end-user sign-in; anyone can create an account at `/signup` |
 | API | <http://localhost:8080/realms/ecosystem/.well-known/openid-configuration> |
 
@@ -32,13 +32,13 @@ Use `localhost`, not `127.0.0.1`: passkeys are bound to the host name. The image
 docker compose -f deploy/docker-compose.demo.yml down -v    # removes the generated keys and data too
 ```
 
-**This stack is for local evaluation only.** It speaks plain HTTP on loopback and lets anyone sign up. For a real deployment, follow [`deploy/README.md`](deploy/README.md). To register a machine identity and issue, introspect and revoke its token, follow [`docs/quickstart.md`](docs/quickstart.md).
+**This stack is for local evaluation only.** It speaks plain HTTP on loopback, lets anyone sign up, and lets one operator create realms and clients without a second approver. For a real deployment, follow [`deploy/README.md`](deploy/README.md). To register a machine identity and issue, introspect and revoke its token, follow [`docs/quickstart.md`](docs/quickstart.md).
 
 ## Why rustsso, and why not
 
 **One process and one database.** The server is a single Rust binary next to PostgreSQL 16. The two web apps (Next.js) are optional and hold no credentials of their own. There is no JVM or Python runtime to tune. Idle, the demo's server container showed 3.8–4.3 MiB in `docker stats` on ARM64 Linux; `VmRSS`, which also counts the mapped 46 MB binary, was about 23 MiB. These are single observations, not a benchmark.
 
-**Isolation in the database, not only in the code.** Realm- and tenant-scoped tables use `FORCE ROW LEVEL SECURITY`, which binds even the table owner. Requests run as `rustsso_app`, a role that is neither superuser nor `BYPASSRLS`; a query that names no realm sees no rows. The server refuses to start with a more powerful role. The price is that PostgreSQL is the only supported database, and that you manage four roles.
+**Isolation in the database, not only in the code.** Realm- and tenant-scoped tables use `FORCE ROW LEVEL SECURITY`, which binds even the table owner. Requests run as `rustsso_app`, a role that is neither superuser nor `BYPASSRLS`; a query that names no realm sees no rows. The server refuses to start with a more powerful role. The price is that PostgreSQL is the only supported database, and that you manage four roles, or five with the optional configuration-apply role.
 
 **Machine identities are not client secrets.** An NHI authenticates with `private_key_jwt` (EdDSA or ES256) only. Each has an owner and lives at most 365 days. Assertions are single-use across instances and restarts, and an identity whose owner is deactivated is permanently revoked the next time it asks for a token. The price is that legacy clients that can only send a shared secret do not fit.
 
@@ -55,6 +55,7 @@ docker compose -f deploy/docker-compose.demo.yml down -v    # removes the genera
 | Discovery, JWKS, token, introspection and revocation endpoints; per-realm issuer and keys | Built in | Refresh token rotation with reuse detection, token exchange (RFC 8693) with an `act` chain |
 | Machine identities (`client_credentials`), resource-server introspection | Built in | Closed until `RUSTSSO_NHI_KEYS_DIR` and `RUSTSSO_RESOURCE_SERVERS_DIR` name a registry |
 | Admin API, first-operator bootstrap, invitations, setup checklist and per-realm overview | Opt-in | `RUSTSSO_ADMIN_*`. A separate listener, never part of the public one |
+| Creating and editing `ecosystem` realms and their OIDC clients in the console, with a five-step guide | Opt-in | `RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED`. One operator is enough, so fields that loosen security are refused. Off, the console still checks a configuration and exports its YAML |
 | End-user portal, authorization code flow (PKCE `S256` only), consent, back-channel logout | Opt-in | `RUSTSSO_PORTAL_ENABLED`. `ecosystem` realms only |
 | OAuth for MCP: PAR, resource indicators, DPoP, device flow, protected resource metadata | Opt-in | `RUSTSSO_MCP_OAUTH_ENABLED`. You supply the page where a device code is entered |
 | External OIDC and SAML 2.0 login | Opt-in | `RUSTSSO_EXTERNAL_IDP_ENABLED`. SAML signatures are verified; encrypted assertions are not supported |
@@ -65,7 +66,7 @@ docker compose -f deploy/docker-compose.demo.yml down -v    # removes the genera
 | State shared by several instances | Opt-in | `RUSTSSO_HA_PG_STORE_ENABLED`. Has [gaps](#not-there-yet) |
 | Rate limiting | Opt-in | `RUSTSSO_RATE_LIMIT_ENABLED`. Per client address |
 | Organizations | Partial | Create and list through the admin API; memberships and domains are library only |
-| MCP server tools (`sso-mcp`): four read-only, one that proposes a change | Library only | The binary opens no MCP endpoint |
+| MCP server (`sso-mcp`): seven read-only tools and one that proposes a change, the prompt `connect_new_service`, seven resources | Library only | The binary opens no MCP endpoint |
 | SPIFFE JWT-SVID, delegation, conditional access and authenticator policies | Library only | |
 
 ## Architecture
@@ -77,14 +78,14 @@ agents, APIs ──▶ TLS proxy ──────▶ public listener :8080 ─
 ```
 
 - `rustsso serve` opens the public listener and, if asked to, the admin listener. TLS ends at a proxy in front.
-- The browser never talks to the admin API. The console's backend-for-frontend forwards an allowlist of 31 method and path pairs with the operator's own session.
-- `rustsso check`, `plan` and `drift` evaluate the YAML bundle against 12 built-in guardrails (`OPA-01`–`OPA-12`). There is no `apply` command: approved realm and client changes go through the admin API, or in as SQL. Machine identities go in as SQL only.
+- The browser never talks to the admin API. The console's backend-for-frontend forwards an allowlist of 40 method and path pairs with the operator's own session.
+- `rustsso check`, `plan` and `drift` evaluate the YAML bundle against 12 built-in guardrails (`OPA-01`–`OPA-12`). There is no `apply` command: approved realm and client changes go through the admin API, or in as SQL. With direct setup on, an operator can also write them from the console; the console then shows the YAML to commit. Machine identities go in as SQL only.
 - The workspace has 11 crates. [`docs/architecture.md`](docs/architecture.md) maps them and the reasons behind the defaults.
 
 ## Security model
 
 - **Audit log:** triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on `audit_events` for every role, including the owner.
-- **Human approval:** tools and agents can propose a change, not approve one. An approval is bound to the SHA-256 of the exact diff, and an NHI's approval gets a 403.
+- **Human approval:** tools and agents can propose a change, not approve one. An approval is bound to the SHA-256 of the exact diff, and an NHI's approval gets a 403. [Direct setup](docs/architecture.md#직접-설정-15), off by default, is the one way around a second person: an operator with a passkey check from the last 15 minutes, for `ecosystem` realms only, and never through a tool.
 - **Keys:** only regular files with mode `0600` or `0400` are read, and no symbolic link is followed. Signatures are EdDSA or ES256, through `aws-lc-rs`. `unsafe_code` is forbidden across the workspace.
 - **Containers:** the images run as UID `10001`. The provided Compose files add a read-only root filesystem for the server and web apps, and drop their capabilities.
 - **Supply chain:** `linux/amd64` and `linux/arm64` images are built on native runners, with an SPDX SBOM and SLSA v1 provenance:
@@ -101,9 +102,12 @@ Row-level security contains application bugs. It does not stop an attacker who c
 ## Not there yet
 
 - **Fully stateless instances.** Without `RUSTSSO_HA_PG_STORE_ENABLED`, run one instance: pending logins live in memory. With it, a passkey sign-up must still finish on the instance where it started, and webhook and SSF queues stay per instance.
-- **Clients from the console.** OIDC clients are declared in YAML or SQL. Machine identities need a database row, [inserted with SQL](docs/quickstart.md#4-데이터베이스와-첫-realm): applying YAML does not create one. The console can only revoke an NHI.
+- **Client secrets.** The server checks none, so the console issues none. Web, single-page and backend apps sign people in as public clients with PKCE `S256`; machines use an NHI.
+- **A new realm without a restart.** Each realm needs its own key files, and the configuration is read once at startup. Until then the console marks the realm as not served yet. A new client in a served realm works at once.
+- **CORS.** The token endpoint sends no CORS headers, so a single-page app needs a backend or proxy on its own origin.
+- **Machine identities from the console.** They need a database row, [inserted with SQL](docs/quickstart.md#4-데이터베이스와-첫-realm): applying YAML does not create one. The console can only revoke an NHI.
 - **Return to the app after an external IdP login.** The user lands on `/account/security` and has to start again from the app.
-- **A check with real authenticators.** First-operator enrolment in the console was tested with a simulated authenticator, not with a browser and hardware.
+- **A check with real authenticators.** First-operator enrolment and the setup screens were tested with a simulated authenticator, not with a browser and hardware.
 - **Also missing:** an MCP endpoint, a device-code page, signed SAML requests, a Helm repository, and an external audit.
 
 ## Documentation
@@ -112,7 +116,7 @@ Everything except this page is currently in Korean.
 
 | Document | Contents |
 | --- | --- |
-| [`docs/quickstart.md`](docs/quickstart.md) | The demo, console onboarding, and a first NHI token from a source build |
+| [`docs/quickstart.md`](docs/quickstart.md) | The demo, console onboarding, a first OIDC client, and a first NHI token from a source build |
 | [`docs/architecture.md`](docs/architecture.md) | Crates, all settings and switches, RLS and audit design, fail-closed defaults |
 | [`docs/ai-native-nhi.md`](docs/ai-native-nhi.md) | Agent identities: replay protection, revocation, delegation, introspection |
 | [`docs/migration-from-keycloak.md`](docs/migration-from-keycloak.md) | Concept mapping and running both side by side |

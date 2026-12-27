@@ -6,7 +6,7 @@
 
 사람(Passkey)과 사람 아닌 주체(서비스·워크로드·AI 에이전트)를 같은 서버가 발급·조회·회수하는 OAuth 2.1 / OpenID Connect 프로바이더다. 설정은 YAML과 OPA 정책으로 선언하고, 테넌트 격리는 PostgreSQL 16의 강제 RLS가, 변경 승인은 사람만 통과하는 게이트가 맡는다.
 
-> 상태: 최신 릴리스는 `v1.3.1`이고 `main`은 `v1.4.0`을 준비한다. [`CHANGELOG.md`](CHANGELOG.md)에 들어 있는 것과 [아직 없는 것](#아직-없는-것)을 먼저 읽기 바란다.
+> 상태: 최신 릴리스는 `v1.4.0`이고 `main`은 `v1.5.0`을 준비한다. [`CHANGELOG.md`](CHANGELOG.md)에 들어 있는 것과 [아직 없는 것](#아직-없는-것)을 먼저 읽기 바란다.
 
 ## 60초 로컬 데모
 
@@ -18,11 +18,11 @@ docker compose -f deploy/docker-compose.demo.yml up -d
 docker compose -f deploy/docker-compose.demo.yml run --rm bootstrap-admin    # 10분짜리 1회용 토큰
 ```
 
-- 운영 콘솔: <http://localhost:3001/bootstrap>에 토큰을 붙여 넣어 첫 Passkey를 만들고, 이어서 `/login`으로 로그인한다.
+- 운영 콘솔: <http://localhost:3001/bootstrap>에 토큰을 붙여 넣어 첫 Passkey를 만들고, 이어서 `/login`으로 로그인한다. 1.5부터 **Setup guide** 버튼이 첫 OIDC 클라이언트까지 5단계로 안내한다.
 - 최종 사용자 포털: <http://localhost:3000/login>. 가입은 `/signup`에서 누구나 할 수 있다.
 - API: <http://localhost:8080/realms/ecosystem/.well-known/openid-configuration>
 
-Passkey가 `localhost`에 묶이므로 `127.0.0.1`로 열지 않는다. 이미지 버전은 `RUSTSSO_IMAGE_TAG=1.3.1`처럼 고정할 수 있고 기본은 `latest`다. `docker compose -f deploy/docker-compose.demo.yml down -v`가 키와 데이터까지 지운다. **로컬 데모 전용이다.** 평문 HTTP에 가입이 열려 있으므로 운영에는 [`deploy/README.md`](deploy/README.md)를 따른다.
+Passkey가 `localhost`에 묶이므로 `127.0.0.1`로 열지 않는다. 이미지 버전은 `RUSTSSO_IMAGE_TAG=1.3.1`처럼 고정할 수 있고 기본은 `latest`다. `docker compose -f deploy/docker-compose.demo.yml down -v`가 키와 데이터까지 지운다. **로컬 데모 전용이다.** 평문 HTTP에 가입이 열려 있고 운영자 한 명이 승인 없이 realm과 클라이언트를 만들 수 있으므로, 운영에는 [`deploy/README.md`](deploy/README.md)를 따른다.
 
 ## 무엇을 하는가
 
@@ -30,8 +30,10 @@ Passkey가 `localhost`에 묶이므로 `127.0.0.1`로 열지 않는다. 이미�
 - **OIDC 코어**: realm별 issuer·서명 키, 인가 코드 + PKCE `S256` 전용, refresh token 회전과 재사용 탐지, RFC 8693 토큰 교환(`act` 체인), RFC 7662 조회, RFC 7009 회수, Back-Channel Logout.
 - **강제 RLS와 WORM 감사**: realm·테넌트 범위 테이블은 `FORCE ROW LEVEL SECURITY`이고, `audit_events`는 갱신·삭제·TRUNCATE가 트리거로 막힌다.
 - **선언형 설정**: `rustsso check | plan | drift`가 YAML 번들을 내장 가드레일 `OPA-01`~`OPA-12`로 평가한다.
-- **사람만 승인(`SEC-24`)**: `sso-mcp`의 도구 5개 중 4개는 읽기 전용, 1개는 변경 "제안"만 한다. 승인은 `diff_sha256`에 묶이고 NHI의 승인은 403이다.
-- **운영 콘솔**: Next.js 16.5.3 standalone BFF(`apps/console`)가 별도 리스너의 `/admin/v1`(기본 꺼짐)만, 허용 목록의 메서드·경로 조합 31개로 호출한다. 첫 화면은 설정 체크리스트와 모든 realm의 현황을 보여 준다(1.4). `/security`에서 운영자가 본인의 Passkey와 TOTP를 관리하며, TOTP QR은 외부 의존성 없이 브라우저 안에서 SVG로 그린다.
+- **사람만 승인(`SEC-24`)**: `sso-mcp`의 도구 8개 중 7개는 읽기 전용, 1개는 변경 "제안"만 한다. 승인은 `diff_sha256`에 묶이고 NHI의 승인은 403이다. 예외는 아래의 직접 설정뿐이고, 이것도 사람인 운영자만 쓸 수 있다.
+- **AI 온보딩**: `sso-mcp`의 프롬프트 `connect_new_service`와 리소스 7개, 온보딩 도구 3개가 새 서비스의 YAML 생성, 검증, discovery 확인을 돕는다. 승인과 실행은 사람 몫이고, 전송 계층은 호스트가 붙인다(라이브러리).
+- **콘솔에서 직접 설정(1.5, 선택 기능)**: `RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED`를 켜면 운영자가 `ecosystem` realm과 OIDC 클라이언트를 콘솔에서 만들고 고친다. 두 번째 승인자가 없으므로 보안을 완화하는 필드는 거부한다. 저장한 뒤에는 Git에 커밋할 YAML과 연동 정보(issuer, 환경 변수, PKCE 코드, AI 프롬프트)를 보여 준다. 화면의 **Setup guide** 버튼은 "가이드 다시 보기(재설명)"다. 닫은 뒤에도 언제든 1단계부터 다시 연다. → [`docs/architecture.md`](docs/architecture.md#직접-설정-15)
+- **운영 콘솔**: Next.js 16.5.3 standalone BFF(`apps/console`)가 별도 리스너의 `/admin/v1`(기본 꺼짐)만, 허용 목록의 메서드·경로 조합 40개로 호출한다. 첫 화면은 설정 체크리스트와 모든 realm의 현황을 보여 준다(1.4). `/security`에서 운영자가 본인의 Passkey와 TOTP를 관리하며, TOTP QR은 외부 의존성 없이 브라우저 안에서 SVG로 그린다.
 - **최종 사용자 포털**: Next.js 16.5.3 standalone 앱(`apps/account`)이 `/login`, `/signup`, `/mfa`, `/consent`, `/account/security` 화면을 제공한다. 짝이 되는 API와 대화형 OIDC 흐름은 `RUSTSSO_PORTAL_ENABLED=true`일 때 `serve`가 연다.
 
 ## 어디까지 연결되어 있는가
@@ -42,6 +44,7 @@ Passkey가 `localhost`에 묶이므로 `127.0.0.1`로 열지 않는다. 이미�
 | --- | --- | --- |
 | discovery, JWKS, token, introspect, revoke | `sso-oidc` | 공개 리스너에서 제공. NHI 발급과 조회는 등록 파일을 설정해야 열린다 |
 | `/admin/v1`: Passkey 세션, 설정 체크리스트와 realm별 현황, realm·클라이언트·NHI 조회, NHI 회수, 정책 요청 승인, `/me/*` Passkey·TOTP 관리 | `sso-cli` | 별도 리스너. 기본 꺼짐. TOTP는 `RUSTSSO_TOTP_ENCRYPTION_KEY`도 필요 |
+| `/admin/v1/setup*`, realm·클라이언트의 설정 조회·생성·수정, 로그인 준비 점검(1.5) | `sso-cli` | admin 리스너. 권한 `admin:realms:manage`·`admin:clients:manage`. 조회와 미리보기는 늘 되고, 쓰기는 `RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED`와 적용 롤(`RUSTSSO_APPLY_DATABASE_URL`)이 있어야 한다 |
 | 대화형 `/oauth2/authorize`: 로그인 → 동의 → 코드, `GET /oauth2/logout`(RP 주도 로그아웃) | `sso-oidc`, `serve::portal_oidc` | `RUSTSSO_PORTAL_ENABLED`. 꺼져 있으면 `authorize`는 `login_required`로 끝난다. `ecosystem` realm만 대상이다 |
 | Back-Channel Logout HTTPS 전송(SSRF 방어, 최대 3회 시도) | `sso-oidc`, `serve::portal_oidc` | 포털과 함께 켜진다 |
 | 외부 OIDC IdP 로그인(`/auth/v1/realms/{realm}/idp/{slug}/*`) | `sso-federation`, `serve::federation_broker` | `RUSTSSO_EXTERNAL_IDP_ENABLED`. 포털이 필요하다 |
@@ -76,7 +79,7 @@ rustsso 열은 이 저장소의 코드와 2026-12-27 로컬 실행에서 확인�
 | AI 에이전트 제어면 | `sso-mcp`(라이브러리 크레이트): 읽기 전용 도구 + 사람 전용 승인 게이트 | 해당 기능을 확인하지 않았다 |
 | 멀티테넌트 격리 | DB 강제 RLS(소유자 롤에도 적용) + realm별 키 | realm 단위 격리(애플리케이션 계층) |
 | 사람 인증 | Passkey/WebAuthn(사용자 검증 필수)이 1차 수단. TOTP(RFC 6238)는 2단계용이며, 로그인 단계로 요구하는 것은 포털 라우터뿐이다 | Passkey, OTP 등 다수 |
-| 관리 콘솔 | Next.js standalone, 허용 목록에 있는 경로만 전달하는 BFF. 첫 운영자의 Passkey 등록, 조회, 변경(NHI 회수, 정책 요청 승인, 초대 생성·회수, 조직 생성), 운영자 본인의 Passkey·TOTP 관리. 정책 적용·키 회전은 admin API에만 있고 콘솔 화면은 없다 | 전체 기능 Admin Console |
+| 관리 콘솔 | Next.js standalone, 허용 목록에 있는 경로만 전달하는 BFF. 첫 운영자의 Passkey 등록, 조회, 변경(NHI 회수, 정책 요청 승인, 초대 생성·회수, 조직 생성, 켰을 때 realm·클라이언트 직접 설정), 운영자 본인의 Passkey·TOTP 관리. 정책 적용·키 회전은 admin API에만 있고 콘솔 화면은 없다 | 전체 기능 Admin Console |
 | 성숙도 | 외부 감사와 운영 사례가 없다 | 오랜 운영 사례와 넓은 생태계 |
 
 Keycloak에서 옮기는 방법은 [`docs/migration-from-keycloak.md`](docs/migration-from-keycloak.md)에 있다.
@@ -89,7 +92,7 @@ Keycloak에서 옮기는 방법은 [`docs/migration-from-keycloak.md`](docs/migr
 
 | 문서 | 내용 |
 | --- | --- |
-| [`docs/quickstart.md`](docs/quickstart.md) | 60초 데모, 첫 운영자와 콘솔, 소스 빌드로 첫 NHI 토큰 |
+| [`docs/quickstart.md`](docs/quickstart.md) | 60초 데모, 첫 운영자와 콘솔, 첫 OIDC 클라이언트, 소스 빌드로 첫 NHI 토큰 |
 | [`docs/architecture.md`](docs/architecture.md) | 크레이트 구성, 강제 RLS·WORM 감사 모델, fail-closed 기본값 |
 | [`docs/ai-native-nhi.md`](docs/ai-native-nhi.md) | 에이전트 NHI, 재사용 방지, 회수, `act`·`imp_ro`, 조회 |
 | [`docs/migration-from-keycloak.md`](docs/migration-from-keycloak.md) | 개념 대응표와 단계별 병행 운영 |
@@ -108,10 +111,13 @@ Keycloak에서 옮기는 방법은 [`docs/migration-from-keycloak.md`](docs/migr
 - **SAML 암호화 assertion과 서명된 AuthnRequest**: 내장 검증기는 assertion 서명 확인만 한다. 서명을 건너뛰는 설정은 없다.
 - **SPIFFE와 새 정책 모듈의 `serve` 연결**: `client_assertion_type` `jwt-spiffe`는 토큰 엔드포인트가 받지 않고, 위임·조건부 접근·인증기 정책은 어떤 로그인이나 발급 판정에도 쓰이지 않는다.
 - **조직 기능**: 멤버십, 도메인, 조직별 로그인은 테이블과 저장소 코드만 있다. 조직은 토큰에 나타나지 않는다. SCIM 그룹도 권한을 주지 않는다.
-- **화면**: 기기 코드 입력 페이지가 없다. API만 있다.
-- **실물 인증기 검증**: 콘솔의 첫 운영자 등록(`/bootstrap`)은 가짜 인증기를 쓴 jsdom 테스트로만 확인했다. 실제 브라우저와 하드웨어 인증기로는 확인하지 않았다.
+- **클라이언트 시크릿**: 서버에 검증하는 코드가 없으므로 발급하지도 표시하지도 않는다. 사람의 로그인은 public client와 PKCE `S256`, 기계의 접근은 NHI로 한다.
+- **재시작 없는 새 realm**: realm마다 `signing.pk8`과 `mac.key`가 필요하고 설정은 기동할 때 한 번 읽는다. 콘솔에서 만든 realm은 그때까지 "Not served yet"로 표시된다. 이미 서비스 중인 realm에 만든 클라이언트는 바로 동작한다.
+- **CORS**: 토큰 엔드포인트가 CORS 헤더를 보내지 않는다. SPA는 앱과 같은 출처의 백엔드나 프록시를 거쳐야 한다.
+- **화면**: 기기 코드 입력 페이지와 NHI 등록 화면이 없다. 기기 코드는 API만 있고, NHI는 콘솔에서 회수만 할 수 있다.
+- **실물 인증기 검증**: 콘솔의 첫 운영자 등록(`/bootstrap`)과 직접 설정은 소프트웨어 인증기와 jsdom 테스트로만 확인했다. 실제 브라우저와 하드웨어 인증기로는 확인하지 않았다.
 - **외부 IdP 로그인 뒤 원래 앱으로 돌아가기**: `apps/account`의 IdP 버튼은 `next`를 넘기지 않는다. 앱의 `authorize`에서 시작했어도 외부 IdP로 로그인하면 `/account/security`에서 끝나고, 앱에서 다시 시작하면 이어진다.
-- **`apply` 명령**: CLI는 없다. 승인된 realm·클라이언트 변경은 admin API의 적용 경로로 반영한다. NHI는 이 경로로 만들어지지 않으므로 항상 SQL로 넣는다([`docs/quickstart.md`](docs/quickstart.md#4-데이터베이스와-첫-realm) 4단계). 새 realm은 키 파일을 두고 재시작해야 서비스된다. 스위치를 켜지 않은 배포에서는 필요한 행을 SQL로 넣는다([`deploy/README.md`](deploy/README.md) 3단계).
+- **`apply` 명령**: CLI는 없다. 승인된 realm·클라이언트 변경은 admin API의 적용 경로로 반영하고, 직접 설정을 켜면 콘솔에서도 쓴다. NHI는 어느 경로로도 만들어지지 않으므로 항상 SQL로 넣는다([`docs/quickstart.md`](docs/quickstart.md#4-데이터베이스와-첫-realm) 4단계). 새 realm은 키 파일을 두고 재시작해야 서비스된다. 스위치를 켜지 않은 배포에서는 필요한 행을 SQL로 넣는다([`deploy/README.md`](deploy/README.md) 3단계).
 - **MCP 전송 계층**: `sso-mcp`는 `rmcp` 서버 핸들러를 제공하는 라이브러리다. `rustsso` 바이너리는 MCP 엔드포인트를 열지 않는다.
 - **`v1.3.0` 이하의 공개 컨테이너 이미지**: [GHCR 이미지](deploy/README.md#미리-빌드한-이미지-ghcr)는 `v1.3.1` 태그부터 게시한다.
 - Helm 저장소, 외부 보안 감사.

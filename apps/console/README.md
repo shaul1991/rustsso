@@ -1,13 +1,13 @@
 # rustsso console (`apps/console`)
 
 rustsso 운영자용 웹 콘솔이다. Next.js 16 App Router standalone 빌드이며, 브라우저는 같은 출처의
-BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 메서드·경로 조합 31개만 `RUSTSSO_ADMIN_INTERNAL_URL` +
+BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 메서드·경로 조합 40개만 `RUSTSSO_ADMIN_INTERNAL_URL` +
 `/admin/v1/<경로>`로 전달한다.
 
 ## 보안 불변식 (`src/lib/bff.ts`)
 
 - 허용 목록 밖의 경로, `..`, 디코딩된 `%2f`는 `404`, 허용되지 않은 메서드는 `405`다. realm은 admin API의
-  slug(`[a-z][a-z0-9_-]{0,62}`), NHI·정책 요청 id는 UUID만 통과한다.
+  slug(`[a-z][a-z0-9_-]{0,62}`), 클라이언트 id는 `[a-z0-9_-]{1,64}`, NHI·정책 요청 id는 UUID만 통과한다. `PATCH`를 받는 경로는 없다.
 - 쿼리는 목록 경로의 `limit`·`cursor`, `audit/triage`의 `since`·`until`·`action_prefix`·`limit`만, 각각
   한 번, 128자 이하로 전달한다. 그 외 쿼리는 `404`다.
 - BFF는 자체 자격 증명이 없다. 호출자의 admin 세션 쿠키와 `X-CSRF-Token`만 전달한다. DB 접근, 공유 admin
@@ -17,7 +17,7 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 메서드·경로 �
   또는 `http://localhost[:port]`일 때만 `rustsso_admin_dev`도 허용한다(로컬 E2E 전용).
 - `Set-Cookie`는 `/session/finish`·`/session/logout`의 2xx 응답에서 위 세션 쿠키만 돌려준다. 그 외 경로와
   비 2xx 응답의 `Set-Cookie`는 모두 버린다.
-- `POST`는 `Origin`이 `CONSOLE_ALLOWED_ORIGIN`과 정확히 일치해야 하고, 세션이 없는 단계인
+- `POST`와 `PUT`은 `Origin`이 `CONSOLE_ALLOWED_ORIGIN`과 정확히 일치해야 하고, 세션이 없는 단계인
   `/session/start`·`/session/finish`·`/bootstrap/start`·`/bootstrap/finish`를 제외하면 비어 있지 않은
   `X-CSRF-Token`이 필요하다. `/bootstrap/*`에는 세션 쿠키도 전달하지 않는다.
 - `RUSTSSO_ADMIN_INTERNAL_URL`이 없거나 경로를 포함하면, 또는 `CONSOLE_ALLOWED_ORIGIN`이 없으면 `503`이다.
@@ -26,7 +26,8 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 메서드·경로 �
 - Cloudflare Access 검증(`src/lib/cf-access.ts`)은 기본 OFF다. 켜면 설정 누락, JWT 누락, `exp` 없는
   JWT, 검증 실패 시 `403`으로 닫힌다.
 - 문서 응답은 `src/proxy.ts`의 요청별 nonce CSP, 그 외 응답은 `next.config.ts`의 정적 보안 헤더를 받는다.
-- 정책 적용과 break-glass는 콘솔에 없다. 오프라인 CLI 전용이다.
+- 승인된 정책 요청의 적용(실행)과 break-glass는 콘솔에 없다. 적용은 admin API, break-glass는 오프라인 CLI에만 있다.
+  realm 하나나 클라이언트 하나를 바로 쓰는 [직접 설정](#직접-설정과-가이드-setup)은 이와 다른 기능이고 서버에서 기본 꺼짐이다.
 - `..`와 `%2e%2e`는 Next.js 서버가 라우팅 전에 정규화하므로, 정규화된 경로가 허용 목록 검사를 받는다.
 
 ## 설정 점검과 전체 realm (`/`)
@@ -43,6 +44,39 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 메서드·경로 �
 - NHI는 `nhi_principals` 행이 있어야 생긴다. `nhi/*.yaml`을 적용해도 행은 만들어지지 않으므로
   [`docs/quickstart.md`](../../docs/quickstart.md#4-데이터베이스와-첫-realm) 4단계처럼 DB에 직접 넣는다.
 - `/overview`가 `404`인 이전 버전의 admin API에서는 안내만 표시하고 나머지 화면은 그대로 동작한다.
+
+## 직접 설정과 가이드 (`/setup`)
+
+`ecosystem` realm과 그 OIDC 클라이언트를 만들고 고친다(1.5). 서버의 규칙과 트랜잭션은
+[`docs/architecture.md`](../../docs/architecture.md#직접-설정-15)에 있다. BFF 허용 경로는 아래 9개이고 모두 쿼리를 받지 않는다(있으면 `404`).
+
+- `GET /setup`, `POST /setup/preview`
+- `POST /realms`, `GET`·`PUT /realms/{realm}/config`
+- `POST /realms/{realm}/clients`, `GET`·`PUT /realms/{realm}/clients/{client}/config`
+- `GET /realms/{realm}/clients/{client}/readiness`
+
+화면 쪽 불변식(`src/components/{setup,guide}.tsx`):
+
+- **판정은 서버가 한다.** 저장 전에 `preview`로 정책 위반과 YAML을 받아 보여 주고, 바뀌는 필드를 확인받는다. 정책 위반은 `200`의
+  `valid: false`로, 값·필드·realm의 거부는 `422`·`403`·`409`로 온다. 어느 쪽이든 이유를 텍스트로 표시하고 이전 미리보기와 저장 버튼은 치운다.
+- **YAML을 만들지 않는다.** 서버가 준 `content`를 글자 그대로 보여 주고, 복사하고, 내려받는다.
+- 서버의 `RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED`가 꺼져 있으면 저장 버튼 대신 YAML 내보내기와 AI 프롬프트를 준다. `/setup`이 `404`인
+  이전 버전의 서버에서는 안내만 표시한다.
+- `workforce_admin` realm에는 폼을 그리지 않는다. 승인된 변경만 바꿀 수 있는 필드는 비활성으로 보이고, 저장된 값을 그대로 보낸다.
+- `new`는 생성 화면의 경로라 새 realm과 클라이언트의 ID로 쓸 수 없다. 입력란이 먼저 막고 서버도 `422 invalid_config`로 거부한다.
+- `served: false`인 realm은 "Not served yet"과 활성화 절차를 보여 주고, discovery 주소를 동작하는 것처럼 표시하지 않는다.
+- `403 step_up_required`면 다시 로그인하는 링크를 준다. 입력값은 어디에도 저장하지 않으므로 다시 입력해야 한다.
+
+**Integration kit**은 issuer, discovery URL, client ID, 환경 변수(`OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_REDIRECT_URI`), PKCE 코드,
+YAML, AI 프롬프트를 각각 복사 버튼과 함께 보여 준다. 클라이언트 시크릿은 없다. AI 프롬프트(`src/lib/onboarding.ts`)의 문장은 고정이고
+클라이언트의 값만 들어간다. 운영자의 `sub`, 세션, CSRF 토큰은 넣지 않는다.
+
+**Setup guide**는 다섯 단계(경로, realm, 클라이언트, 연동 정보, 로그인 확인)의 패널이다. 대화상자가 아니라 화면을 막지 않는다.
+
+- 첫 화면에서 기록이 없을 때 한 번 열린다. 헤더와 첫 화면의 `Setup guide` 버튼은 늘 있고 1단계부터 다시 연다.
+- 진행 상태만 `localStorage`의 `rustsso.console.guide.v1:<sub>`에 둔다. 값은 상태, 단계, 경로, 앱 종류, realm id, client id뿐이다.
+  형식이 틀리면 없는 것으로 보고, 저장소를 쓸 수 없으면 메모리로 동작한다. "Reset progress"는 이 키만 지운다.
+- 완료는 서버의 `readiness`가 `login_verified: true`일 때, 곧 최근 24시간에 이 클라이언트로 토큰이 발급됐을 때만 표시한다.
 
 ## 첫 운영자 등록 (`/bootstrap`)
 

@@ -2,7 +2,33 @@
 
 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따른다. 괄호 안 번호는 이 저장소의 PR이다.
 
-## [1.4.0] — 미배포
+## [1.5.0] — 미배포
+
+새 마이그레이션, 새 DB 권한, 새 외부 의존성은 없다. 새 스위치는 기본 꺼짐이다.
+
+### 추가
+
+- **콘솔에서 realm과 OIDC 클라이언트 직접 설정**: `ecosystem` realm과 그 클라이언트를 만들고 고친다. API는 `/admin/v1` 아래 9개 경로(`GET /setup`, `POST /setup/preview`, `POST /realms`, `GET`·`PUT /realms/{realm}/config`, `POST /realms/{realm}/clients`, `GET`·`PUT .../clients/{client}/config`, `GET .../clients/{client}/readiness`)이고 권한은 `admin:realms:manage`와 `admin:clients:manage`다. 쓰기에는 15분 이내의 사용자 검증이 필요하다. BFF 허용 경로는 40개가 됐고 `PUT`을 받는다.
+- **`RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED`(기본 `false`)**: 위 쓰기 4개를 연다. admin 리스너와 적용 롤(`RUSTSSO_APPLY_DATABASE_URL`)이 필요하고, 롤의 권한이 다르면 기동을 거부한다. 운영자 한 명으로 끝나므로 보안을 완화하는 필드와 운영자 realm은 거부한다. 쓰기는 행, 적용 스냅샷, 감사 이벤트를 한 트랜잭션에 남겨 GitOps가 이어진다.
+- **Setup guide**: 경로 선택, realm, 클라이언트, 연동 정보, 로그인 확인의 5단계 패널. 언제든 다시 열 수 있다. 연동 정보에는 issuer, 환경 변수, PKCE 코드, YAML, 코딩 에이전트용 프롬프트가 있다.
+- **`sso-mcp` 온보딩**: 읽기 전용 도구 `sso_generate_onboarding`, `sso_validate_onboarding`, `sso_check_discovery`, 프롬프트 `connect_new_service`, 고정 리소스 7개. 도구는 모두 8개다. 승인·실행·직접 쓰기 도구는 없다.
+- **감사 이벤트 8개**: `admin.{realm,client}.{created,updated}`, `realm.{config,client}.{create,update}`. 감사 triage가 이 이름을 안다.
+
+### 변경
+
+- 로컬 데모(`deploy/docker-compose.demo.yml`)가 적용 롤을 만들고 직접 설정을 켠다. **데모에서만 켜져 있다.** 데모에서 가입한 계정의 지역은 `US`에서 `KR`로 바뀌었다. 콘솔에서 새 클라이언트를 만들 때의 기본 지역과 같다.
+
+### 알려진 제한
+
+- **클라이언트 시크릿이 없다.** 서버에 검증하는 코드가 없어 발급하지 않는다. 웹·백엔드 로그인은 public client와 PKCE `S256`, 기계 접근은 NHI를 쓴다.
+- **`rustsso` 바이너리는 MCP 엔드포인트를 열지 않는다.** `sso-mcp`는 라이브러리다. 콘솔의 AI 프롬프트는 MCP 도구가 없으면 `rustsso schema`·`check`·`plan`을 쓰게 한다.
+- **새 realm은 재시작 전에 서비스되지 않는다.** 설정 디렉터리의 YAML과 `signing.pk8`·`mac.key`도 필요하다. 콘솔은 그때까지 "Not served yet"로 표시한다. 서비스 중인 realm의 새 클라이언트는 바로 동작한다.
+- 콘솔에서 저장한 YAML을 커밋하지 않으면 다음 `plan`이 그 리소스를 삭제하려 한다.
+- `new`는 새 realm과 클라이언트의 id로 쓸 수 없다. 삭제는 콘솔에 없다.
+- 토큰 엔드포인트가 CORS 헤더를 보내지 않으므로 SPA에는 같은 출처의 백엔드나 프록시가 필요하다.
+- 가이드와 설정 화면은 실제 브라우저와 하드웨어 인증기로 확인하지 않았다.
+
+## [1.4.0] — 2026-12-27
 
 ### 추가
 
