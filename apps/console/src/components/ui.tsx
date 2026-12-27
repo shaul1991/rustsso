@@ -116,7 +116,8 @@ export function ConfirmDialog(props: {
   busy: boolean;
   error: string | null;
   onConfirm: () => void;
-  onCancel: () => void;
+  /** Without it only the confirm button closes the dialog, and Escape does not. */
+  onCancel?: () => void;
   children: ReactNode;
 }) {
   const { title, confirmLabel, danger, busy, error, onConfirm, onCancel, children } = props;
@@ -124,7 +125,7 @@ export function ConfirmDialog(props: {
 
   useEffect(() => {
     cancelRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => event.key === "Escape" && onCancel();
+    const onKey = (event: KeyboardEvent) => event.key === "Escape" && onCancel?.();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onCancel]);
@@ -143,10 +144,12 @@ export function ConfirmDialog(props: {
         <div className="space-y-2 text-slate-700 dark:text-slate-300">{children}</div>
         {error && <Notice tone="bad">{error}</Notice>}
         <div className="flex justify-end gap-2">
-          <button ref={cancelRef} type="button" className="btn" onClick={onCancel} disabled={busy}>
-            Cancel
-          </button>
-          <button type="button" className={`btn ${danger ? "btn-danger" : "btn-primary"}`} onClick={onConfirm} disabled={busy}>
+          {onCancel && (
+            <button ref={cancelRef} type="button" className="btn" onClick={onCancel} disabled={busy}>
+              Cancel
+            </button>
+          )}
+          <button autoFocus={!onCancel} type="button" className={`btn ${danger ? "btn-danger" : "btn-primary"}`} onClick={onConfirm} disabled={busy}>
             {busy ? "Working…" : confirmLabel}
           </button>
         </div>

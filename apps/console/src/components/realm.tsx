@@ -12,6 +12,8 @@ const SECTIONS = [
   { href: "", label: "Overview" },
   { href: "/audit", label: "Audit triage" },
   { href: "/approvals", label: "Approvals" },
+  { href: "/invites", label: "Invites" },
+  { href: "/organizations", label: "Organizations" },
 ] as const;
 
 export function RealmHeader({ realm, current }: { realm: string; current: (typeof SECTIONS)[number]["label"] }) {

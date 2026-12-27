@@ -129,6 +129,31 @@ export interface PolicyApproval {
   approved_at: string;
 }
 
+/** `GET /realms/{realm}/invites` (a page), and `DELETE .../invites/{id}`. Never has the code. */
+export interface Invite {
+  id: string;
+  allowed_email: string | null;
+  max_uses: number;
+  use_count: number;
+  expires_at: string;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+/** `POST /realms/{realm}/invites`, sent `{ allowed_email, max_uses, ttl_secs }`: the only time the code is readable. */
+export interface InviteCreated extends Invite {
+  code: string;
+}
+
+/** `GET` (a page) and `POST /realms/{realm}/organizations`, sent `{ slug, display_name }`. */
+export interface Organization {
+  id: string;
+  slug: string;
+  display_name: string;
+  status: string;
+  created_at: string;
+}
+
 /** `POST /session/start`: `options` is what webauthn-rs serializes, `{ publicKey }`. */
 export interface SessionStart {
   challenge_id: string;

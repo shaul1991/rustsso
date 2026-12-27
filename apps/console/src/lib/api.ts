@@ -45,6 +45,8 @@ export function describeError(err: unknown): string {
   }
   if (err.code === "self_approval_forbidden") return "You cannot approve a request you made yourself.";
   if (err.code === "already_approved_by_caller") return "You have already approved this request.";
+  if (err.code === "realm_not_invitable") return "This realm does not take invitations. Only ecosystem realms do.";
+  if (err.code === "slug_taken") return "An organization with this slug already exists.";
   if (err.code === "invalid_request") return "The admin API rejected the request as malformed.";
   if (err.code.startsWith("csrf")) return "Session token is stale. Reload the page and retry.";
   if (err.status === 403) return "You do not have permission to do this.";

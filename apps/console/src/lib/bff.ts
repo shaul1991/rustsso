@@ -51,6 +51,11 @@ const ROUTES: readonly Route[] = [
   list(`/realms/${REALM}/audit/triage`, WINDOW),
   list(`/realms/${REALM}/policy-requests`),
   route("POST", `/realms/${REALM}/policy-requests/${UUID}/approve`),
+  list(`/realms/${REALM}/invites`),
+  route("POST", `/realms/${REALM}/invites`),
+  route("DELETE", `/realms/${REALM}/invites/${UUID}`),
+  list(`/realms/${REALM}/organizations`),
+  route("POST", `/realms/${REALM}/organizations`),
   // Self-service security (M2). No query parameters, and never a cookie in the answer.
   route("GET", "/me/security"),
   route("POST", "/me/passkeys/register/start"),

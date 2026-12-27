@@ -438,3 +438,35 @@ describe("self-service /me routes", () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 });
+
+describe("invites and organizations", () => {
+  const INVITE = `realms/acme/invites/${UUID}`;
+
+  it("forwards the five routes with CSRF, and never relays a cookie", async () => {
+    upstream.mockImplementation(async () => Response.json({ code: "once" }, { headers: { "Set-Cookie": "__Host-rustsso_admin=swapped; Path=/; Secure" } }));
+    const routes = [["GET", "realms/acme/invites"], ["POST", "realms/acme/invites"], ["DELETE", INVITE], ["GET", "realms/acme/organizations"], ["POST", "realms/acme/organizations"]] as const;
+    for (const [method, path] of routes) {
+      upstream.mockClear();
+      const init = method === "GET" ? {} : { headers: { ...POST_HEADERS, Cookie: "sid=1; __Host-rustsso_admin=tok" }, body: "{}" };
+      const res = await call(method, path, init);
+      expect([res.status, res.headers.get("cache-control"), res.headers.getSetCookie()]).toEqual([200, "no-store", []]);
+      expect([sent().init.method, sent().url]).toEqual([method, `http://admin.internal:8081/admin/v1/${path}`]);
+      if (method === "GET") continue;
+      expect([sent().headers.get("cookie"), sent().headers.get("x-csrf-token")]).toEqual(["__Host-rustsso_admin=tok", "csrf-1"]);
+      upstream.mockClear();
+      const without = await call(method, path, { headers: { Origin: ORIGIN, "Content-Type": "application/json" }, body: "{}" });
+      expect([without.status, await without.json()]).toEqual([403, { error: "csrf_required" }]);
+      expect((await call(method, path, { headers: { ...POST_HEADERS, Origin: "https://evil.test" }, body: "{}" })).status).toBe(403);
+      expect((await call(method, `${path}?limit=1`, { headers: POST_HEADERS, body: "{}" })).status).toBe(404);
+      expect(upstream).not.toHaveBeenCalled();
+    }
+  });
+
+  it("matches exact paths and methods only", () => {
+    for (const path of ["realms/acme/invites/not-a-uuid", `${INVITE}/x`, `realms/ACME/invites`, `realms/acme/organizations/${UUID}`]) {
+      for (const method of ["GET", "POST", "DELETE"]) expect(matchRoute(method, path.split("/"))).toEqual({ kind: "not_found" });
+    }
+    expect(matchRoute("DELETE", ["realms", "acme", "invites"])).toEqual({ kind: "method_not_allowed", allow: "GET, POST" });
+    expect(matchRoute("GET", INVITE.split("/"))).toEqual({ kind: "method_not_allowed", allow: "DELETE" });
+  });
+});
