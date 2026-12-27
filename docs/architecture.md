@@ -1,6 +1,6 @@
 # 아키텍처
 
-v1.3.0 준비 시점의 코드를 기준으로 하고, "1.4"와 "1.5"로 표시한 항목은 각각 v1.4.0과 v1.5.0 준비 시점의 코드를 기준으로 한다. 각 절 끝에 근거 파일을 적었다.
+v1.3.0 준비 시점의 코드를 기준으로 하고, "1.4", "1.5", "1.6"으로 표시한 항목은 각각 v1.4.0, v1.5.0, v1.6.0 준비 시점의 코드를 기준으로 한다. 각 절 끝에 근거 파일을 적었다.
 
 ## 구성 요소
 
@@ -83,7 +83,7 @@ rustsso serve      ─▶ SSF 수신자 (서명된 SET을 HTTPS로 push)
 | `sso-oidc`의 확장 | `POST /oauth2/par`(RFC 9126), `resource` 매개변수(RFC 8707), DPoP로 묶인 토큰(RFC 9449, PAR에서 정한 키는 코드 교환까지 이어진다), `POST /oauth2/device_authorization`(RFC 8628, `RUSTSSO_DEVICE_VERIFICATION_URI`가 없으면 404), `GET /.well-known/oauth-protected-resource`(RFC 9728). discovery 문서에 광고된다. RFC 8693 교환과 응답의 `iss`(RFC 9207)는 1.1부터 있던 것이고 스위치와 무관하다 | 꺼져 있으면 1.1과 같이 동작하고 새 매개변수는 무시한다. DPoP proof를 자원 서버 쪽에서 확인하는 일은 자원 서버의 몫이다. `authorization_details`(RFC 9396)는 타입만 있고 받지 않는다 |
 | `serve::portal_oidc`의 기기 승인 | `GET`·`POST /auth/v1/realms/{realm}/device`: 로그인한 사용자가 기기 코드를 확인하고 승인하거나 거부한다. 포털의 세션·`Origin`·CSRF 검사를 그대로 받고, 세션마다 5분에 20번까지만 시도할 수 있다 | 화면은 없다. `RUSTSSO_DEVICE_VERIFICATION_URI`가 가리키는 페이지를 운영자가 만든다 |
 | `serve::forward_auth` | `GET /api/authz/forward-auth`: 규칙 파일에서 처음 맞는 규칙으로 판정한다. 200(`Remote-User` 등), 302(로그인으로), 401, 403. 맞는 규칙이 없으면 거부 | 프록시가 `X-Forwarded-*`를 덮어쓰고 클라이언트가 보낸 `Remote-*`를 지워야 한다. 세션 쿠키가 호스트 전용이라 포털 호스트의 경로만 보호된다 |
-| `serve::rate_limit` | 로그인, 가입, MFA·기기 코드, 토큰, 조회, `/admin/v1`의 요청 수를 클라이언트 주소별로 센다. 넘으면 429와 `Retry-After`, 저장소가 답하지 않으면 503 | 계정별 제한은 라이브러리에 있지만 `serve`는 계정을 알려 주지 않는다. `trusted_proxies`를 적지 않으면 프록시 뒤의 모두가 한 클라이언트다. PostgreSQL에 셀 때는 고정 창이다 |
+| `serve::rate_limit` | [분류 8개](#요청-속도-제한-분류-16)의 요청 수를 클라이언트 주소별로 센다(IPv6는 /64 단위). 넘으면 429와 `Retry-After`, 저장소가 답하지 않거나 피어 주소를 모르면 503. 꺼져 있으면 기동할 때 경고를 한 번 남긴다(1.6) | 계정별 제한은 라이브러리에 있지만 `serve`는 계정을 알려 주지 않는다. `trusted_proxies`를 적지 않으면 프록시 뒤의 모두가 한 클라이언트다. PostgreSQL에 셀 때는 고정 창이다 |
 | `serve::ssf` | `audit_events`를 2초마다 읽어 `session-revoked`·`credential-change`를 서명된 SET으로 push한다(RFC 8935). `GET /realms/{realm}/.well-known/ssf-configuration`은 스트림이 있는 realm만 답한다 | 최선 노력. 켠 인스턴스마다 전부 보내므로 하나에서만 켠다. 스트림 관리 API는 없고 메타데이터에도 적지 않는다. issuer가 `https://`여야 한다 |
 | `serve::scim` | `/realms/{realm}/scim/v2/Users`·`Groups`의 목록·조회·생성·교체·부분 수정·삭제. 클라이언트는 자기 `provider`의 사용자만 본다. 사용자 `DELETE`는 계정을 정지하고 세션과 토큰을 끝낸다 | 저장하는 것은 `externalId`와 `active`다. `filter`는 `eq` 하나만 받는다. `Bulk`, `ServiceProviderConfig`, `Schemas`, 정렬, ETag는 없다. 그룹은 권한을 주지 않는다 |
 | `serve::admin::{access, bootstrap}` | 초대·조직의 `/admin/v1` 경로와 첫 운영자의 Passkey 등록. 스위치가 따로 없고 admin 리스너와 함께 열린다 | 초대와 조직은 운영자 realm이 아니라 대상 realm의 것이므로, 조회에도 이름 붙은 권한을 요구한다 |
@@ -197,7 +197,7 @@ GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 | `RUSTSSO_FORWARD_AUTH_ENABLED` | 스위치 | 포털이 필요하다 |
 | `RUSTSSO_FORWARD_AUTH_CONFIG_PATH` | Forward-Auth | 규칙 파일(아래). 규칙이 하나 이상 있어야 한다 |
 | `RUSTSSO_RATE_LIMIT_ENABLED` | 스위치 | 두 리스너 모두에 적용된다 |
-| `RUSTSSO_RATE_LIMIT_CONFIG` | 아니오 | JSON: `{"trusted_proxies": ["10.0.0.0/8"], "limits": {"auth_login": {"per_ip": {"max_requests": 20, "window_secs": 60}, "per_account": {"max_requests": 40, "window_secs": 60}}}}`. 분류는 `auth_login`, `auth_signup`, `auth_mfa`, `oauth_token`, `oauth_introspect`, `admin_api` |
+| `RUSTSSO_RATE_LIMIT_CONFIG` | 아니오 | JSON: `{"trusted_proxies": ["10.0.0.0/8"], "limits": {"auth_login": {"per_ip": {"max_requests": 20, "window_secs": 60}, "per_account": {"max_requests": 40, "window_secs": 60}}}}`. 분류는 [아래 8개](#요청-속도-제한-분류-16)이고, 적지 않은 분류는 기본값을 쓴다. `max_requests`는 1~65,536이고 벗어나면 기동을 거부한다(1.6) |
 | `RUSTSSO_HA_PG_STORE_ENABLED` | 스위치 | [여러 인스턴스](#여러-인스턴스) |
 | `RUSTSSO_SIGNING_KEY_ENCRYPTION_KEY` | 아니오 | DB 서명 키를 암호화하는 32바이트(base64url 또는 hex). 모든 인스턴스가 같은 값. 잃으면 DB의 키를 쓸 수 없다 |
 | `RUSTSSO_SSF_ENABLED`, `RUSTSSO_SSF_CONFIG_PATH` | 스위치 | 수신자 목록(아래) |
@@ -221,6 +221,27 @@ GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 실제 파일에는 주석을 넣지 않는다. nginx의 `auth_request`에는 `"target_headers": "original_url"`을 쓴다. SCIM의 `provider`를 `b2b_oidc:external:<slug>`로 두고 `externalId`를 그 IdP의 `sub`로 보내면, 프로비저닝된 계정으로 외부 로그인이 이어진다.
 
 `deploy/Caddyfile.auth.example`의 허용 목록에는 이 경로들이 없다. 켠 기능의 경로만 직접 추가한다. `/api/authz/forward-auth`는 프록시가 내부에서만 부르게 하고 외부에 열지 않는다.
+
+### 요청 속도 제한 분류 (1.6)
+
+위에서부터 처음 맞는 분류 하나로 센다. 표에 없는 요청은 세지 않는다.
+
+| 분류 | 요청 | 주소별 기본값 |
+| --- | --- | --- |
+| `admin_auth` | `POST /admin/v1/session/{start,finish}`, `POST /admin/v1/bootstrap/{start,finish}` | 60초에 20회 |
+| `admin_api` | 나머지 `/admin/v1/*` | 60초에 300회 |
+| `account_api` | `/account/v1/*` 중 `GET`·`HEAD`·`OPTIONS`가 아닌 것 | 60초에 60회 |
+| `auth_login` | 로그인과 복구(`login/`, `webauthn/login/`, `recovery/`)의 `POST`, 외부 IdP와 SAML(`idp/`, `saml/`)의 모든 메서드 | 60초에 20회 |
+| `auth_signup` | 가입(`signup/`)의 `POST` | 600초에 10회 |
+| `auth_mfa` | `POST /auth/v1/mfa/verify`, 기기 코드 승인(`device`)의 모든 메서드 | 300초에 10회 |
+| `oauth_token` | `POST`의 `oauth2/token`, `oauth2/par`, `oauth2/device_authorization` | 60초에 120회 |
+| `oauth_introspect` | `POST`의 `oauth2/introspect`, `oauth2/revoke` | 60초에 1,200회 |
+
+**메모리 저장소의 상한.** 키 16,384개와, 모든 키의 기록을 합쳐 262,144건이다. 둘 중 하나에 닿으면 창이 끝난 키를 버리고, 그래도 모자라면 가장 오래 쉰 키부터 상한의 7/8까지 버린다. 지금 판정하는 키는 버리지 않으므로 한도에 걸린 클라이언트가 자기 요청으로 풀려나지 않는다. `max_requests`의 상한 65,536은 키 하나가 저장소를 채우지 못하게 한다. PostgreSQL 저장소에는 이 상한이 없고, 오래된 행은 [운영자가 지운다](#여러-인스턴스).
+
+**클라이언트 주소.** 기본은 연결의 피어다. 피어가 `trusted_proxies`에 있을 때만 `X-Forwarded-For`를 오른쪽부터 읽어, 목록에 없는 첫 주소를 클라이언트로 본다. 목록에 없는 피어가 보낸 값은 무시한다. 콘솔과 계정 포털의 BFF는 `CONSOLE_FORWARD_CLIENT_IP`·`ACCOUNT_FORWARD_CLIENT_IP`가 정확히 `true`일 때만 이 헤더를 넘긴다. 켜는 순서는 [`deploy/README.md`](../deploy/README.md#요청-속도-제한을-켜는-순서-16)에 있다.
+
+근거: `crates/sso-cli/src/serve/rate_limit.rs`, `apps/console/src/lib/bff.ts`, `apps/account/src/lib/bff.ts`.
 
 ## 데이터 격리: 강제 RLS
 
@@ -266,12 +287,47 @@ GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 | SCIM 토큰이 없거나 틀리거나 만료됨, 또는 스코프 부족 | 401, 403 |
 | 부트스트랩 토큰이 틀리거나 만료·사용됨, 또는 운영자에게 이미 Passkey가 있음 | 401 `invalid_bootstrap_token`(이유는 말하지 않음) |
 | 공유 저장소나 속도 제한 저장소가 답하지 않음 | 요청 거부(503 등). 제한을 풀지 않는다 |
+| 속도 제한의 `max_requests`나 `window_secs`가 0이거나, `max_requests`가 65,536보다 큼(상한은 1.6부터) | 기동 거부 |
+| `trusted_proxies`에 없는 피어가 `X-Forwarded-For`를 보냄 | 헤더를 무시하고 피어 주소로 센다 |
+| BFF의 클라이언트 주소 전달이 꺼져 있거나 `X-Forwarded-For`의 형식이 틀림(1.6) | 넘기지 않는다. API는 BFF의 주소로 센다 |
+| 외부로 보내는 요청의 호스트가 공개 주소가 아닌 주소로 하나라도 해석됨 | 연결하지 않는다 |
 | 1.1~1.3 스위치를 켜지 않음(적용·키 회전을 하나만 켠 경우의 나머지 포함) | 해당 경로 404(로그인 여부를 보기 전에) |
 | 로그인한 사용자·운영자를 넘겨 줄 호스트 계층 없음 | 해당 경로 401 또는 `login_required` |
 | PDP의 무효화 리스너 heartbeat 끊김 | 캐시를 비우고 끔. 고위험 동작은 항상 DB에서 판정 |
 | 프록시 허용 목록 밖 경로, `//`·`/../`·퍼센트 인코딩·쿼리 문자열 | 프록시가 404, 업스트림에 닿지 않음 |
 
 근거: `crates/sso-cli/src/serve/mod.rs`, `crates/sso-cli/src/serve/keyfile.rs`, `crates/sso-oidc/src/introspect.rs`, `crates/sso-pdp/src/lib.rs`, `deploy/Caddyfile.auth.example`.
+
+### 외부 요청의 주소 검사 (1.6)
+
+웹훅·SSF push, Back-Channel Logout, 외부 IdP(discovery·토큰·JWKS) 요청은 호스트를 한 번만 해석하고, 나온 주소를 모두 검사하고, 검사한 주소로 접속한다. 리다이렉트는 따르지 않는다. 이 동작은 1.5와 같다. 1.6에서는 전송마다 따로 있던 주소 목록 세 벌을 `sso_domain::is_public_ip`(`crates/sso-domain/src/net.rs`) 하나로 합쳤다.
+
+- **IPv4**: 사설, 루프백, 링크 로컬(클라우드 메타데이터 포함), CGNAT, 문서용, 벤치마크, 6to4 릴레이, 멀티캐스트, 예약 대역과 Azure 플랫폼 주소 `168.63.129.16`을 거부한다.
+- **IPv6**: `2000::/3`만 허용하고 그 안의 `2001::/23`, `2001:db8::/32`, `2002::/16`, `3fff::/20`은 거부한다.
+- **IPv4를 품은 주소**: Back-Channel Logout과 외부 IdP는 IPv4-mapped 주소를 그 안의 IPv4 주소로 판정한다. NAT64(`64:ff9b::/96`)는 외부 IdP만 그렇게 판정하고 나머지는 거부한다.
+
+근거: `crates/sso-domain/src/net.rs`, `crates/sso-mcp/src/webhook.rs`, `crates/sso-oidc/src/backchannel.rs`, `crates/sso-federation/src/broker/ssrf.rs`.
+
+### 보안 헤더 (1.6)
+
+API의 두 리스너는 404·429·503을 포함한 모든 응답에, 두 웹 앱은 화면·BFF·정적 파일에 아래 헤더를 보낸다.
+
+| 헤더 | API(공개·admin 리스너) | `apps/console`, `apps/account` |
+| --- | --- | --- |
+| `X-Content-Type-Options` | `nosniff` | `nosniff` |
+| `X-Frame-Options` | `DENY` | `DENY` |
+| `Referrer-Policy` | `no-referrer` | `no-referrer` |
+| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains` | 같음 |
+| `Cross-Origin-Resource-Policy` | `same-origin` | `same-origin` |
+| `Cross-Origin-Opener-Policy` | `same-origin`. **3xx에는 없다** | `same-origin` |
+| `Content-Security-Policy` | `default-src 'none'; frame-ancestors 'none'` | 화면은 요청별 nonce CSP(`src/proxy.ts`), 나머지는 `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` |
+| `Permissions-Policy` | 없음(기능을 쓸 문서가 없다) | `camera=(), display-capture=(), geolocation=(), hid=(), microphone=(), midi=(), payment=(), serial=(), usb=(), publickey-credentials-create=(self), publickey-credentials-get=(self)` |
+| `Cache-Control` | 응답이 스스로 정하지 않으면 `no-store`. discovery와 JWKS도 `no-store`다. admin API의 응답은 항상 `no-store` | 화면과 BFF는 `no-store` |
+
+- 3xx에서 COOP를 빼는 것은 팝업으로 연 `authorize`의 리다이렉트만으로 `window.opener`가 끊기지 않게 하기 위해서다. 그래도 계정 포털의 화면을 거치면 끊긴다. 로그인은 전체 페이지 이동으로 연다.
+- CORP는 브라우저의 `no-cors` 요청만 막는다. 서버 간 호출에는 영향이 없다.
+
+근거: `crates/sso-cli/src/serve/observe.rs`, `crates/sso-cli/tests/e2e_verify.rs`, `apps/console/next.config.ts`, `apps/account/next.config.ts`.
 
 ## 변경 통제: 사람만 승인
 

@@ -6,7 +6,7 @@
 
 사람(Passkey)과 사람 아닌 주체(서비스·워크로드·AI 에이전트)를 같은 서버가 발급·조회·회수하는 OAuth 2.1 / OpenID Connect 프로바이더다. 설정은 YAML과 OPA 정책으로 선언하고, 테넌트 격리는 PostgreSQL 16의 강제 RLS가, 변경 승인은 사람만 통과하는 게이트가 맡는다.
 
-> 상태: 최신 릴리스는 `v1.4.0`이고 `main`은 `v1.5.0`을 준비한다. [`CHANGELOG.md`](CHANGELOG.md)에 들어 있는 것과 [아직 없는 것](#아직-없는-것)을 먼저 읽기 바란다.
+> 상태: 최신 릴리스는 `v1.5.0`이고 `main`은 요청 속도 제한, 외부 요청의 주소 검사, 보안 헤더, 공급망 점검을 강화하는 `v1.6.0`을 준비한다. 올리기 전에 `CHANGELOG.md`의 호환성 3건을 확인한다. 외부 보안 감사는 받지 않았다. [`CHANGELOG.md`](CHANGELOG.md)에 들어 있는 것과 [아직 없는 것](#아직-없는-것)을 먼저 읽기 바란다.
 
 ## 60초 로컬 데모
 
@@ -29,6 +29,7 @@ Passkey가 `localhost`에 묶이므로 `127.0.0.1`로 열지 않는다. 이미�
 - **머신 신원(NHI)**: `client_credentials` + `private_key_jwt`(EdDSA/ES256). assertion의 `jti`는 PostgreSQL에 한 번만 기록되어 여러 인스턴스와 재시작을 넘어 재사용이 거부된다. 신원마다 소유자와 만료일이 있고, 회수는 다음 조회부터 바로 적용된다. → [`docs/ai-native-nhi.md`](docs/ai-native-nhi.md)
 - **OIDC 코어**: realm별 issuer·서명 키, 인가 코드 + PKCE `S256` 전용, refresh token 회전과 재사용 탐지, RFC 8693 토큰 교환(`act` 체인), RFC 7662 조회, RFC 7009 회수, Back-Channel Logout.
 - **강제 RLS와 WORM 감사**: realm·테넌트 범위 테이블은 `FORCE ROW LEVEL SECURITY`이고, `audit_events`는 갱신·삭제·TRUNCATE가 트리거로 막힌다.
+- **보안 모델(1.6)**: 웹훅·SSF·Back-Channel Logout·외부 IdP 요청은 비공개 주소 차단 목록 하나(`sso_domain::is_public_ip`)로 검사하고, 검사한 주소로만 접속하며 리다이렉트를 따르지 않는다. API와 두 웹 앱은 OWASP ASVS L2를 설계 기준으로 고른 [보안 헤더](docs/architecture.md#보안-헤더-16)를 보낸다(인증을 받은 것은 아니다). CodeQL·Trivy·`npm audit`·`cargo-deny`가 PR과 `main`에서, 그리고 매주 돌고 Dependabot이 업데이트를 제안한다. 취약점은 [`SECURITY.md`](SECURITY.md)의 절차로 신고한다.
 - **선언형 설정**: `rustsso check | plan | drift`가 YAML 번들을 내장 가드레일 `OPA-01`~`OPA-12`로 평가한다.
 - **사람만 승인(`SEC-24`)**: `sso-mcp`의 도구 8개 중 7개는 읽기 전용, 1개는 변경 "제안"만 한다. 승인은 `diff_sha256`에 묶이고 NHI의 승인은 403이다. 예외는 아래의 직접 설정뿐이고, 이것도 사람인 운영자만 쓸 수 있다.
 - **AI 온보딩**: `sso-mcp`의 프롬프트 `connect_new_service`와 리소스 7개, 온보딩 도구 3개가 새 서비스의 YAML 생성, 검증, discovery 확인을 돕는다. 승인과 실행은 사람 몫이고, 전송 계층은 호스트가 붙인다(라이브러리).
@@ -57,7 +58,7 @@ Passkey가 `localhost`에 묶이므로 `127.0.0.1`로 열지 않는다. 이미�
 | 초대와 조직: `rustsso invite`, `/admin/v1/realms/{realm}/{invites,organizations}` | `sso-cli`, `sso-storage` | admin 리스너. 권한 `admin:invites:manage`·`admin:organizations:manage`. 조직은 만들고 조회하는 데까지만 연결되어 있다 |
 | MCP용 OAuth 2.1: PAR(RFC 9126), Resource Indicators(RFC 8707), DPoP(RFC 9449), Device Flow(RFC 8628), Protected Resource Metadata(RFC 9728) | `sso-oidc`, `serve::platform` | `RUSTSSO_MCP_OAUTH_ENABLED`. Device Flow는 포털과 `RUSTSSO_DEVICE_VERIFICATION_URI`도 필요하고, 코드 입력 화면은 운영자가 만들어야 한다(`apps/account`에는 없다) |
 | Forward-Auth(`GET /api/authz/forward-auth`): Caddy·Traefik·nginx용 인가 판정 | `serve::forward_auth` | `RUSTSSO_FORWARD_AUTH_ENABLED`. 포털이 필요하다. 세션 쿠키가 호스트 전용이라 포털과 같은 호스트의 경로만 보호할 수 있다 |
-| 요청 속도 제한(`429`) | `serve::rate_limit` | `RUSTSSO_RATE_LIMIT_ENABLED`. 클라이언트 주소별로만 센다 |
+| 요청 속도 제한(`429`) | `serve::rate_limit` | `RUSTSSO_RATE_LIMIT_ENABLED`(기본 `false`). 경로 분류 8개를 클라이언트 주소별로만 센다. 프록시와 웹 앱 뒤에서는 `trusted_proxies`와 `CONSOLE_FORWARD_CLIENT_IP`·`ACCOUNT_FORWARD_CLIENT_IP`(기본 꺼짐)도 필요하다. [켜는 순서](deploy/README.md#요청-속도-제한을-켜는-순서-16)를 따른다 |
 | 여러 인스턴스의 상태 공유, DB 서명 키 | `sso-storage`, `serve::shared_state`, `serve::db_keys` | `RUSTSSO_HA_PG_STORE_ENABLED`, `RUSTSSO_SIGNING_KEY_ENCRYPTION_KEY`. [공유하지 않는 것](#아직-없는-것)이 있다 |
 | SSF 1.0 / CAEP 1.0 송신(`session-revoked`, `credential-change`) | `sso-mcp`, `serve::ssf` | `RUSTSSO_SSF_ENABLED`. 수신자는 설정 파일로 정한다. 최선 노력 전송이고 인스턴스 하나에서만 켠다 |
 | SCIM 2.0 `Users`·`Groups` | `sso-storage`, `serve::scim` | `RUSTSSO_SCIM_ENABLED`. Bearer 토큰과 `scim:read`·`scim:write`. 이름·이메일은 저장하지 않는다 |

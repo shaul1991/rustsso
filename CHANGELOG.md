@@ -2,7 +2,43 @@
 
 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따른다. 괄호 안 번호는 이 저장소의 PR이다.
 
-## [1.5.0] — 미배포
+## [1.6.0] — 미배포
+
+OWASP ASVS L2를 기준으로 요청 속도 제한, 외부 요청의 주소 검사, 보안 헤더, 공급망 점검을 강화한다. 새 마이그레이션, 새 DB 권한, 새 외부 의존성은 없다. 요청 속도 제한과 BFF의 클라이언트 주소 전달은 기본 꺼짐이다.
+
+### 호환성
+
+올리기 전에 세 가지를 확인한다.
+
+- **로그인을 팝업으로 여는 다른 출처의 앱**: `apps/account`가 `Cross-Origin-Opener-Policy: same-origin`을 보낸다. 포털 화면을 거친 팝업에서는 `window.opener`가 끊겨 콜백이 연 창에 결과를 넘길 수 없다. 전체 페이지 이동으로 로그인하는 앱은 영향이 없다.
+- **`RUSTSSO_RATE_LIMIT_CONFIG`의 `max_requests`**: 65,536보다 크면 기동을 거부한다. 이전에는 받았다.
+- **운영자 로그인과 첫 운영자 등록의 한도**: `POST /admin/v1/session/{start,finish}`와 `POST /admin/v1/bootstrap/{start,finish}`가 `admin_api`(60초에 300회)에서 새 분류 `admin_auth`(60초에 20회)로 옮겨 갔다. 속도 제한을 켠 배포에만 해당한다. `limits.admin_api`를 바꿔 쓰던 배포는 `limits.admin_auth`를 따로 정한다.
+
+### 추가
+
+- **속도 제한 분류 `admin_auth`와 `account_api`**: 분류는 모두 8개다. `account_api`는 `/account/v1/*`의 변경 요청(60초에 60회)이고 조회는 세지 않는다. 이전에 세지 않던 `POST /oauth2/revoke`는 `oauth_introspect`(60초에 1,200회)에 함께 센다.
+- **`CONSOLE_FORWARD_CLIENT_IP`, `ACCOUNT_FORWARD_CLIENT_IP`(기본 꺼짐)**: 정확히 `true`일 때만 BFF가 받은 `X-Forwarded-For`를 API에 넘긴다. API의 `trusted_proxies`에 BFF의 주소가 있어야 쓰인다. 켜는 순서는 [`deploy/README.md`](deploy/README.md#요청-속도-제한을-켜는-순서-16)에 있다.
+- **보안 헤더**: API의 두 리스너가 `Cross-Origin-Resource-Policy: same-origin`과, 3xx가 아닌 응답에 `Cross-Origin-Opener-Policy: same-origin`을 보낸다. admin 리스너의 429와 503에도 전체 헤더가 붙는다. 두 웹 앱은 HSTS, COOP, CORP를 더하고 `Permissions-Policy`에서 Passkey만 같은 출처에 허용한다.
+- **공급망 점검**: CodeQL, `npm audit`, Trivy, 주간 RustSec 점검(`.github/workflows/security.yml`)과 Dependabot 버전 업데이트(`.github/dependabot.yml`). `deny.toml`은 주소 고정을 우회할 수 있는 HTTP 클라이언트 크레이트를 금지한다.
+
+### 변경
+
+- **외부 요청의 주소 검사 통합**: 웹훅·SSF push, Back-Channel Logout, 외부 IdP 요청이 공개 주소 판정 `sso_domain::is_public_ip` 하나를 쓴다. 이전에는 목록 세 벌이 조금씩 달랐다. 사설·루프백·링크 로컬·메타데이터 주소는 이전에도 세 곳 모두 막았고, 이번에는 6to4·Teredo·문서용 대역처럼 일부만 막던 대역을 맞춘 심층 방어다. 외부 IdP의 NAT64 주소는 그 안의 IPv4 주소로 판정한다.
+- **메모리 속도 카운터의 상한**: 키 65,536개에서 키 16,384개와 전체 기록 262,144건으로 바뀌었다. 넘으면 창이 끝난 키, 가장 오래 쉰 키 순으로 버린다.
+- 속도 제한이 꺼져 있으면 서버가 기동할 때 경고를 한 번 남긴다.
+- 콘솔 BFF가 `Retry-After`를 브라우저에 돌려주고, 콘솔이 429를 "Too many attempts. Wait a moment and try again."으로 알린다.
+- 계정 포털의 정적 CSP가 콘솔과 같은 `default-src 'none'`이 됐다. 화면(문서)의 요청별 nonce CSP는 그대로다.
+- 두 웹 앱의 런타임 이미지에서 npm과 yarn을 빼고 Alpine 패키지를 최신으로 올린다. 컨테이너 안에서 `npm`을 실행할 수 없다.
+- `SECURITY.md`를 영어로 다시 쓰고 지원 버전을 최신 `1.x`로 고쳤다.
+
+### 알려진 제한
+
+- **`auth_rate_limit_buckets`는 여전히 자동으로 정리되지 않는다.** `RUSTSSO_HA_PG_STORE_ENABLED`로 카운터를 PostgreSQL에 두면 오래된 행은 운영자가 지운다. 자동 정리에는 `rustsso_app`에 `DELETE`를 주는 마이그레이션이 필요한데 이번 버전에는 마이그레이션이 없다.
+- **외부 보안 감사를 받지 않았다.** ASVS L2는 설계 기준으로 썼고 인증이나 적합성 판정이 아니다.
+- **새 헤더에서 Passkey 등록과 로그인을 실제 브라우저로 확인하지 않았다.** 릴리스 전에 사람이 확인해야 한다.
+- 속도 제한은 클라이언트 주소별로만 센다. 계정별 제한은 라이브러리에만 있다.
+
+## [1.5.0] — 2026-12-28
 
 새 마이그레이션, 새 DB 권한, 새 외부 의존성은 없다. 새 스위치는 기본 꺼짐이다.
 
