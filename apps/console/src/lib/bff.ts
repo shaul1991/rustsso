@@ -30,6 +30,8 @@ const MAX_PARAMETER_CHARS = 128;
 const CREDENTIAL_ID = "[A-Za-z0-9_-]{8,256}";
 
 const SEGMENT = /^[A-Za-z0-9_-]+$/;
+// An address list as proxies write it: nothing that could carry another header or a name.
+const FORWARDED_FOR = /^[0-9A-Fa-f:., \[\]]{1,1024}$/;
 
 const route = (method: Method, path: string, csrf = method !== "GET", query: readonly string[] = []): Route => ({
   method,
@@ -193,6 +195,10 @@ async function forward(req: Request, segments: readonly string[], env: Env): Pro
   const cookieNames = sessionCookieNames(env);
   const cookies = (req.headers.get("cookie") ?? "").split(";").filter((pair) => cookieNames.includes(cookieName(pair)));
   if (cookies.length && !COOKIELESS_ROUTES.has(match.path)) headers.set("Cookie", cookies.map((pair) => pair.trim()).join("; "));
+  // Without a proxy that writes it, a client can forge this header, so forwarding it is opt-in.
+  // No other address header is ever forwarded; without this one the API counts the BFF itself.
+  const forwardedFor = req.headers.get("x-forwarded-for") ?? "";
+  if (env.CONSOLE_FORWARD_CLIENT_IP === "true" && FORWARDED_FOR.test(forwardedFor)) headers.set("X-Forwarded-For", forwardedFor);
 
   let body: Uint8Array<ArrayBuffer> | undefined;
   if (match.method !== "GET") {
@@ -240,6 +246,8 @@ async function forward(req: Request, segments: readonly string[], env: Env): Pro
   const out = new Headers({ "Cache-Control": "no-store" });
   const contentType = res.headers.get("content-type");
   if (contentType) out.set("Content-Type", contentType);
+  const retryAfter = res.headers.get("retry-after");
+  if (retryAfter && /^\d{1,6}$/.test(retryAfter)) out.set("Retry-After", retryAfter);
   if (res.ok && COOKIE_ROUTES.has(match.path)) {
     for (const setCookie of res.headers.getSetCookie()) {
       if (cookieNames.includes(cookieName(setCookie))) out.append("Set-Cookie", setCookie);

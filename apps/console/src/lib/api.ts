@@ -111,6 +111,7 @@ export function describeError(err: unknown): string {
   if (err.code.startsWith("csrf")) return "Session token is stale. Reload the page and retry.";
   if (err.status === 403) return "You do not have permission to do this.";
   if (err.code === "diff_mismatch" || err.status === 409) return "The request changed since it was loaded. Reload and review it again.";
+  if (err.status === 429) return "Too many attempts. Wait a moment and try again.";
   if (err.status >= 500) return `The service is unavailable (${err.status}). Try again shortly.`;
   return `Request failed (${err.status}).`;
 }

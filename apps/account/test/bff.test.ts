@@ -265,3 +265,30 @@ describe("request guards", () => {
     expect(sent().init.signal).toBeInstanceOf(AbortSignal);
   });
 });
+
+describe("client address", () => {
+  const CHAIN = "203.0.113.7, [2001:db8::1]:443, 10.0.0.2";
+  const OTHERS = { Forwarded: "for=203.0.113.7", "CF-Connecting-IP": "203.0.113.7", "X-Real-IP": "203.0.113.7" };
+  const forwarded = async (flag: string | undefined, value: string) => {
+    upstream.mockClear();
+    const res = await call("GET", "account/v1/session", { headers: { ...OTHERS, "X-Forwarded-For": value } }, { ...ENV, ACCOUNT_FORWARD_CLIENT_IP: flag });
+    expect(res.status).toBe(200);
+    for (const name of Object.keys(OTHERS)) expect(sent().headers.has(name)).toBe(false);
+    return sent().headers.get("x-forwarded-for");
+  };
+
+  it.each([undefined, "", "false", "TRUE", "1", " true"])("is not forwarded when ACCOUNT_FORWARD_CLIENT_IP is %j", async (flag) => {
+    expect(await forwarded(flag, CHAIN)).toBeNull();
+  });
+
+  it("is forwarded verbatim once opted in, and dropped when malformed, too long or absent", async () => {
+    expect(await forwarded("true", CHAIN)).toBe(CHAIN);
+    expect(await forwarded("true", "1".repeat(1024))).toBe("1".repeat(1024));
+    for (const value of ["1".repeat(1025), "", "unknown", "203.0.113.7;x=1", "203.0.113.7, <script>", "203.0.113.7\t10.0.0.2"]) {
+      expect(await forwarded("true", value)).toBeNull();
+    }
+    upstream.mockClear();
+    await call("GET", "account/v1/session", { headers: OTHERS }, { ...ENV, ACCOUNT_FORWARD_CLIENT_IP: "true" });
+    expect([...sent().headers.keys()]).toEqual(["accept"]);
+  });
+});

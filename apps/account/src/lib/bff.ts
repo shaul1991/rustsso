@@ -15,6 +15,8 @@ const REALM = "/auth/v1/realms/[a-z][a-z0-9_-]{0,62}";
 const CONSENT = "/auth/v1/consent/[A-Za-z0-9_-]{1,128}";
 const UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 const SEGMENT = /^[A-Za-z0-9_-]+$/;
+// An address list as proxies write it: nothing that could carry another header or a name.
+const FORWARDED_FOR = /^[0-9A-Fa-f:., \[\]]{1,1024}$/;
 
 const route = (method: Method, path: string, session = false): Route => ({
   method,
@@ -153,6 +155,10 @@ async function forward(req: Request, segments: readonly string[], env: Env): Pro
   // Printable ASCII only, as the API keeps it.
   const agent = (req.headers.get("user-agent") ?? "").replace(/[^\x20-\x7e]/g, "").slice(0, 256);
   if (match.agent && agent) headers.set("User-Agent", agent);
+  // Without a proxy that writes it, a client can forge this header, so forwarding it is opt-in.
+  // No other address header is ever forwarded; without this one the API counts the BFF itself.
+  const forwardedFor = req.headers.get("x-forwarded-for") ?? "";
+  if (env.ACCOUNT_FORWARD_CLIENT_IP === "true" && FORWARDED_FOR.test(forwardedFor)) headers.set("X-Forwarded-For", forwardedFor);
 
   let body: Uint8Array<ArrayBuffer> | undefined;
   if (match.method !== "GET") {
