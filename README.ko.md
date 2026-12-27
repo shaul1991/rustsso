@@ -60,7 +60,7 @@ Passkey가 `localhost`에 묶이므로 `127.0.0.1`로 열지 않는다. 이미�
 | SCIM 2.0 `Users`·`Groups` | `sso-storage`, `serve::scim` | `RUSTSSO_SCIM_ENABLED`. Bearer 토큰과 `scim:read`·`scim:write`. 이름·이메일은 저장하지 않는다 |
 | SPIFFE JWT-SVID 인증, 위임·조건부 접근·인증기 정책 | `sso-federation`, `sso-policy` | **연결되지 않았다.** 라이브러리 API로만 있다 |
 
-> **`RUSTSSO_ADMIN_RP_ID`는 첫 운영자를 등록하기 전에 정한다.** 콘솔의 WebAuthn RP ID를 공개 서버와 따로 두는 값이다(1.4부터, 기본은 `RUSTSSO_RP_ID`). Passkey는 등록할 때의 RP ID에서만 쓸 수 있다. 운영자가 이미 있는 배포에서 이 값을 새로 넣거나 바꾸거나 지우면 **이전 RP ID로 등록한 운영자 전원이 콘솔에 로그인할 수 없다.** 복구 코드와 TOTP로는 콘솔에 로그인할 수 없고 `bootstrap-admin`은 Passkey가 등록된 운영자가 있으면 거부하므로, 이전 값으로 되돌려야 다시 들어갈 수 있다. → [`deploy/README.md`](deploy/README.md#콘솔의-rp-id와-db-연결-수-14)
+> **`RUSTSSO_ADMIN_RP_ID`는 첫 운영자를 등록하기 전에 정한다.** 콘솔의 WebAuthn RP ID를 공개 서버와 따로 두는 값이다(1.4부터, 기본은 `RUSTSSO_RP_ID`). Passkey는 등록할 때의 RP ID에서만 쓸 수 있다. 운영자가 이미 있는 배포에서 이 값을 새로 넣거나 바꾸거나 지우면 **이전 RP ID로 등록한 운영자 전원이 콘솔에 로그인할 수 없다.** TOTP로는 콘솔에 로그인할 수 없고 운영자에게는 복구 코드가 없으며 `bootstrap-admin`은 Passkey가 등록된 운영자가 있으면 거부하므로, 이전 값으로 되돌려야 다시 들어갈 수 있다. → [`deploy/README.md`](deploy/README.md#콘솔의-rp-id와-db-연결-수-14)
 
 ## Keycloak과의 비교
 
@@ -111,7 +111,7 @@ Keycloak에서 옮기는 방법은 [`docs/migration-from-keycloak.md`](docs/migr
 - **화면**: 기기 코드 입력 페이지가 없다. API만 있다.
 - **실물 인증기 검증**: 콘솔의 첫 운영자 등록(`/bootstrap`)은 가짜 인증기를 쓴 jsdom 테스트로만 확인했다. 실제 브라우저와 하드웨어 인증기로는 확인하지 않았다.
 - **외부 IdP 로그인 뒤 원래 앱으로 돌아가기**: `apps/account`의 IdP 버튼은 `next`를 넘기지 않는다. 앱의 `authorize`에서 시작했어도 외부 IdP로 로그인하면 `/account/security`에서 끝나고, 앱에서 다시 시작하면 이어진다.
-- **`apply` 명령**: CLI는 없다. 승인된 번들은 admin API의 적용 경로로 반영한다. 새 realm은 키 파일을 두고 재시작해야 서비스된다. 스위치를 켜지 않은 배포에서는 필요한 행을 SQL로 넣는다([`deploy/README.md`](deploy/README.md) 3단계).
+- **`apply` 명령**: CLI는 없다. 승인된 realm·클라이언트 변경은 admin API의 적용 경로로 반영한다. NHI는 이 경로로 만들어지지 않으므로 항상 SQL로 넣는다([`docs/quickstart.md`](docs/quickstart.md#4-데이터베이스와-첫-realm) 4단계). 새 realm은 키 파일을 두고 재시작해야 서비스된다. 스위치를 켜지 않은 배포에서는 필요한 행을 SQL로 넣는다([`deploy/README.md`](deploy/README.md) 3단계).
 - **MCP 전송 계층**: `sso-mcp`는 `rmcp` 서버 핸들러를 제공하는 라이브러리다. `rustsso` 바이너리는 MCP 엔드포인트를 열지 않는다.
 - **`v1.3.0` 이하의 공개 컨테이너 이미지**: [GHCR 이미지](deploy/README.md#미리-빌드한-이미지-ghcr)는 `v1.3.1` 태그부터 게시한다.
 - Helm 저장소, 외부 보안 감사.

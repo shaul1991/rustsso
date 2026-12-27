@@ -35,7 +35,12 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 메서드·경로 �
 
 - BFF 경로는 `GET /overview`와 `GET /realms/{realm}/summary`이고 쿼리를 받지 않는다(있으면 `404`). summary의 realm은
   다른 경로와 같은 slug만 통과하고, 그 외는 upstream에 보내지 않고 `404 not_found`다. 선언되지 않은 realm에 admin API가 주는 답과 같다.
-- summary의 두 목록은 각각 100개까지다. NHI 목록에는 회수·만료된 것도 있지만 개수는 활성인 것만 센다. 빠진 것이 있으면 목록 아래에 표시한다.
+- summary의 두 목록은 각각 100개까지다. NHI 목록에는 회수·만료된 것도 있지만 개수는 활성인 것만 센다. 목록이 100개에
+  이르렀거나 개수보다 적게 실렸으면 목록 아래에 표시한다. 활성 NHI가 하나도 없어도 같다.
+- 운영자 realm(`workforce_admin`)은 복구 코드를 발급하지 않으므로(SEC-12) 두 번째 항목은 TOTP로만 완료된다. 서버에
+  `RUSTSSO_TOTP_ENCRYPTION_KEY`가 필요하다. 콘솔 로그인은 Passkey로만 되므로 두 번째 Passkey도 등록하도록 안내한다.
+- NHI는 `nhi_principals` 행이 있어야 생긴다. `nhi/*.yaml`을 적용해도 행은 만들어지지 않으므로
+  [`docs/quickstart.md`](../../docs/quickstart.md#4-데이터베이스와-첫-realm) 4단계처럼 DB에 직접 넣는다.
 - `/overview`가 `404`인 이전 버전의 admin API에서는 안내만 표시하고 나머지 화면은 그대로 동작한다.
 
 ## 첫 운영자 등록 (`/bootstrap`)
@@ -62,7 +67,7 @@ BFF 허용 경로는 `GET`·`POST /realms/{realm}/invites`, `DELETE /realms/{rea
 
 ## 본인 보안 설정 (`/security`)
 
-`/security`는 로그인한 운영자 본인의 Passkey, 인증 앱(TOTP), 복구 코드를 다룬다. BFF 허용 경로는 아래 9개이고
+`/security`는 로그인한 운영자 본인의 Passkey, 인증 앱(TOTP), 복구 코드를 다룬다. 운영자 realm에서 복구 코드 생성은 항상 `403`이다(아래 SEC-12). BFF 허용 경로는 아래 9개이고
 모두 쿼리를 받지 않는다(있으면 `404`). 변경 요청(`POST`·`DELETE`)은 `Origin` 일치와 `X-CSRF-Token`이 필요하며,
 `/me/*` 응답의 `Set-Cookie`는 상태 코드와 무관하게 전달하지 않는다.
 

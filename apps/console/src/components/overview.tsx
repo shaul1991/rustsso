@@ -7,6 +7,9 @@ import type { Overview, RealmSummary } from "@/lib/types";
 import { useApi } from "@/lib/use-api";
 import { Badge, Mono, Panel, ResourceView, Table, type Tone } from "./ui";
 
+/** `MAX_LISTED` of `admin/overview.rs`: most rows a summary lists of each kind. */
+const MAX_LISTED = 100;
+
 const CLIENT_HINT = (
   <>
     Declare one in <Mono>apps/*.yaml</Mono> and review the change with <Mono>rustsso plan &lt;config-dir&gt;</Mono> before applying it. The console cannot
@@ -15,8 +18,9 @@ const CLIENT_HINT = (
 );
 const NHI_HINT = (
   <>
-    Declare one in <Mono>nhi/*.yaml</Mono> with an owner, audiences and an expiry, then register its public key in <Mono>nhi-keys.json</Mono> on the server. The
-    console cannot create one.
+    Insert its row, with an owner, audiences and an expiry, into the database table <Mono>nhi_principals</Mono> as step 4 of <Mono>docs/quickstart.md</Mono>{" "}
+    shows, then register its public key in <Mono>nhi-keys.json</Mono> and restart the server. Applying <Mono>nhi/*.yaml</Mono> does not create the row, and
+    neither can the console.
   </>
 );
 
@@ -43,9 +47,15 @@ function steps({ admin_rp_id, checklist, realms }: Overview): Step[] {
     },
     {
       done: checklist.recovery_or_totp_ready,
-      label: "Recovery codes or TOTP ready",
-      detail: !checklist.recovery_or_totp_ready && "Generate recovery codes or enroll an authenticator app.",
-      action: { href: "/security", label: "Recovery and TOTP" },
+      // The operator realm is always `workforce_admin`, which issues no recovery codes (SEC-12): only TOTP completes this.
+      label: "Backup TOTP enrolled",
+      detail: !checklist.recovery_or_totp_ready && (
+        <>
+          Enroll an authenticator app. The server needs <Mono>RUSTSSO_TOTP_ENCRYPTION_KEY</Mono> for it. Add a second passkey as well: it does not complete
+          this item, but only a passkey can sign in here.
+        </>
+      ),
+      action: { href: "/security", label: "TOTP and passkeys" },
     },
     {
       done: checklist.application_realm_configured,
@@ -246,17 +256,19 @@ function nhiStatus(nhi: RealmSummary["nhis"][number]): { label: string; tone: To
   return { label: "Active", tone: "ok" };
 }
 
-/** A titled table, or `empty`. Says so when the server counted more than the `listed` ones among the `rows`. */
+/** A titled table, or `empty`. Says so when the server counted more than the `listed` ones among the `rows`, or stopped at its cap. */
 function Section(props: { title: string; rows: number; listed: number; total: number; unit?: string; empty: ReactNode; children: ReactNode }) {
   const { title, rows, listed, total, unit = "", empty, children } = props;
   const partial = listed < total;
+  const capped = rows >= MAX_LISTED;
   return (
     <section aria-label={title} className="border-b border-slate-200 last:border-b-0 dark:border-slate-800">
       <h3 className="px-4 pt-3 pb-1 font-medium">{title}</h3>
       {rows > 0 ? children : !partial && <p className="muted px-4 pb-3">{empty}</p>}
-      {partial && (
+      {(partial || capped) && (
         <p className="muted px-4 py-2 text-xs">
           {listed} {unit}listed here, {total} {unit}in the realm.
+          {capped && ` The list stops at ${MAX_LISTED} rows${unit && ", so others, revoked and expired ones included, may be missing"}.`}
         </p>
       )}
     </section>

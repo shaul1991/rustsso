@@ -78,7 +78,7 @@ agents, APIs ──▶ TLS proxy ──────▶ public listener :8080 ─
 
 - `rustsso serve` opens the public listener and, if asked to, the admin listener. TLS ends at a proxy in front.
 - The browser never talks to the admin API. The console's backend-for-frontend forwards an allowlist of 31 method and path pairs with the operator's own session.
-- `rustsso check`, `plan` and `drift` evaluate the YAML bundle against 12 built-in guardrails (`OPA-01`–`OPA-12`). There is no `apply` command: approved changes go through the admin API, or in as SQL.
+- `rustsso check`, `plan` and `drift` evaluate the YAML bundle against 12 built-in guardrails (`OPA-01`–`OPA-12`). There is no `apply` command: approved realm and client changes go through the admin API, or in as SQL. Machine identities go in as SQL only.
 - The workspace has 11 crates. [`docs/architecture.md`](docs/architecture.md) maps them and the reasons behind the defaults.
 
 ## Security model
@@ -94,14 +94,14 @@ gh attestation verify oci://ghcr.io/shaul1991/rustsso:1.3.1 --repo shaul1991/rus
 docker buildx imagetools inspect ghcr.io/shaul1991/rustsso:1.3.1 --format '{{ json .SBOM }}'
 ```
 
-> **Set `RUSTSSO_ADMIN_RP_ID` before you enrol the first operator.** It gives the Admin Console a WebAuthn relying party (RP) ID of its own (from `v1.4.0`; by default it is `RUSTSSO_RP_ID`). A passkey works only under the RP ID it was enrolled with. Setting, changing or removing this value on a deployment that already has operators **locks out every operator** whose passkeys belong to the previous RP ID. Recovery codes and TOTP do not sign in to the console, and `bootstrap-admin` refuses to run once an operator has a passkey: restore the previous value to get back in. See [`deploy/README.md`](deploy/README.md#콘솔의-rp-id와-db-연결-수-14).
+> **Set `RUSTSSO_ADMIN_RP_ID` before you enrol the first operator.** It gives the Admin Console a WebAuthn relying party (RP) ID of its own (from `v1.4.0`; by default it is `RUSTSSO_RP_ID`). A passkey works only under the RP ID it was enrolled with. Setting, changing or removing this value on a deployment that already has operators **locks out every operator** whose passkeys belong to the previous RP ID. TOTP does not sign in to the console, operators have no recovery codes, and `bootstrap-admin` refuses to run once an operator has a passkey: restore the previous value to get back in. See [`deploy/README.md`](deploy/README.md#콘솔의-rp-id와-db-연결-수-14).
 
 Row-level security contains application bugs. It does not stop an attacker who can already run arbitrary SQL as the application role, because that role chooses its own realm. The full scope and how to report a vulnerability privately are in [`SECURITY.md`](SECURITY.md).
 
 ## Not there yet
 
 - **Fully stateless instances.** Without `RUSTSSO_HA_PG_STORE_ENABLED`, run one instance: pending logins live in memory. With it, a passkey sign-up must still finish on the instance where it started, and webhook and SSF queues stay per instance.
-- **Clients from the console.** OIDC clients and machine identities are declared in YAML or SQL. The console can only revoke an NHI.
+- **Clients from the console.** OIDC clients are declared in YAML or SQL. Machine identities need a database row, [inserted with SQL](docs/quickstart.md#4-데이터베이스와-첫-realm): applying YAML does not create one. The console can only revoke an NHI.
 - **Return to the app after an external IdP login.** The user lands on `/account/security` and has to start again from the app.
 - **A check with real authenticators.** First-operator enrolment in the console was tested with a simulated authenticator, not with a browser and hardware.
 - **Also missing:** an MCP endpoint, a device-code page, signed SAML requests, a Helm repository, and an external audit.

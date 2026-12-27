@@ -65,6 +65,7 @@ export interface Overview {
   admin_rp_id: string;
   checklist: {
     operator_passkey_enrolled: boolean;
+    /** In practice an active TOTP: a `workforce_admin` realm issues no recovery codes. */
     recovery_or_totp_ready: boolean;
     application_realm_configured: boolean;
     oidc_client_registered: boolean;

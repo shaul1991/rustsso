@@ -216,7 +216,7 @@ dc run --rm --no-deps rustsso-api invite list --realm ecosystem
 | `RUSTSSO_REALM_ADMIN_DB_MAX_CONNECTIONS` | `4` | `rustsso_realm_admin` 풀의 상한, 1~16 |
 
 - 서버가 `auth.example.com`, 콘솔이 `admin.example.com`이면 `RUSTSSO_ADMIN_RP_ID=admin.example.com`으로 둔다. 두 호스트를 묶으려고 `RUSTSSO_RP_ID`를 `example.com`으로 넓힐 필요가 없다.
-- **경고: `RUSTSSO_ADMIN_RP_ID`는 첫 운영자를 등록하기 전에 정한다.** Passkey는 등록할 때의 RP ID에 묶인다. 운영자가 이미 있는 배포에서 이 값을 새로 넣거나 바꾸거나 지우면 이전 RP ID로 등록한 운영자 전원이 콘솔에 로그인할 수 없다. 서버는 이를 감지하지 못하고 정상으로 기동한다. 복구 코드와 TOTP는 콘솔 로그인 수단이 아니고 `bootstrap-admin`은 Passkey가 등록된 운영자가 있으면 거부한다. 잠겼다면 이전 값으로 되돌리고 재시작한다.
+- **경고: `RUSTSSO_ADMIN_RP_ID`는 첫 운영자를 등록하기 전에 정한다.** Passkey는 등록할 때의 RP ID에 묶인다. 운영자가 이미 있는 배포에서 이 값을 새로 넣거나 바꾸거나 지우면 이전 RP ID로 등록한 운영자 전원이 콘솔에 로그인할 수 없다. 서버는 이를 감지하지 못하고 정상으로 기동한다. TOTP는 콘솔 로그인 수단이 아니고 운영자 realm은 복구 코드를 발급하지 않으며 `bootstrap-admin`은 Passkey가 등록된 운영자가 있으면 거부한다. 잠겼다면 이전 값으로 되돌리고 재시작한다.
 - `http://` origin은 호스트가 `localhost`나 루프백 주소일 때만 허용된다. `http://admin.localhost`는 거부되므로, RP ID를 나눈 구성은 로컬에서도 `https://` origin이 필요하다.
 - 인스턴스 하나의 최대 연결 수는 두 풀의 합에 2(캐시 무효화 리스너와 그 heartbeat)를 더한 값이다. `RUSTSSO_HA_PG_STORE_ENABLED`면 8, `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`면 4를 더한다. 모든 인스턴스의 합이 PostgreSQL의 `max_connections`(이 compose는 40)보다 작아야 하고, 백업과 마이그레이션이 쓸 여유도 남긴다.
 

@@ -69,13 +69,16 @@ it("checklist counts what is done and says how to do the rest", async () => {
   const passkey = await step("Operator passkey enrolled");
   expect(passkey.textContent).toMatch(/^Done.*sso\.example\.test/);
   expect(href(passkey, "Passkeys")).toBe("/security");
-  const recovery = await step("Recovery codes or TOTP ready");
-  expect(recovery.textContent).toMatch(/^To do/);
-  expect(href(recovery, "Recovery and TOTP")).toBe("/security");
+  const recovery = await step("Backup TOTP enrolled");
+  expect(recovery.textContent).toMatch(/^To do.*RUSTSSO_TOTP_ENCRYPTION_KEY.*second passkey/);
+  expect(recovery.textContent).not.toMatch(/recovery code/i); // the operator realm answers 403 to them
+  expect(href(recovery, "TOTP and passkeys")).toBe("/security");
   expect((await step("Application realm configured")).textContent).toBe("DoneApplication realm configuredecosystem");
   expect((await step("OIDC client registered")).textContent).toMatch(/^To do.*apps\/\*\.yaml.*rustsso plan <config-dir>/);
   expect(href(await step("Signup invite created"), "Invites")).toBe("/realms/ecosystem/invites");
-  expect((await step("Non-human identity active")).textContent).toMatch(/^To do.*nhi\/\*\.yaml.*nhi-keys\.json/);
+  expect((await step("Non-human identity active")).textContent).toMatch(
+    /^To do.*nhi_principals as step 4 of docs\/quickstart\.md shows.*nhi-keys\.json.*Applying nhi\/\*\.yaml does not create the row/,
+  );
 });
 
 it("checklist folds away once all six are done", async () => {
@@ -141,6 +144,23 @@ it("says so when a realm has more clients than were listed", async () => {
 it("says so when active NHIs are missing from a list that revoked and expired ones fill", async () => {
   show({ "/overview": OVERVIEW, "/realms/ecosystem/summary": { ...ECOSYSTEM, counts: { ...ECOSYSTEM.counts, active_nhis: 3 } } });
   expect(await screen.findByText("1 active listed here, 3 active in the realm.")).toBeTruthy();
+});
+
+it("says that a list stopped at its cap, even with no active NHI to miss", async () => {
+  const expired = (count: number) => Array.from({ length: count }, (_, i) => nhi(`old-${i}`, "ai_agent", "2020-01-01T00:00:00Z", i % 2 === 0));
+  const clients = Array.from({ length: 100 }, (_, i) => ({ ...ECOSYSTEM.clients[0]!, client_id: `web-${i}` }));
+  const counts = { ...ECOSYSTEM.counts, clients: 105, active_nhis: 0 };
+  show({ "/overview": OVERVIEW, "/realms/ecosystem/summary": { ...ECOSYSTEM, counts, clients, nhis: expired(100) } });
+  const region = (name: string) => screen.findByRole("region", { name });
+  expect((await region("Non-human identities")).textContent).toContain(
+    "0 active listed here, 0 active in the realm. The list stops at 100 rows, so others, revoked and expired ones included, may be missing.",
+  );
+  expect((await region("OIDC clients")).textContent).toContain("100 listed here, 105 in the realm. The list stops at 100 rows.");
+
+  cleanup();
+  show({ "/overview": OVERVIEW, "/realms/ecosystem/summary": { ...ECOSYSTEM, counts: { ...counts, clients: 1 }, nhis: expired(99) } });
+  expect((await region("Non-human identities")).textContent).toContain("old-98");
+  expect(screen.queryByText(/listed here|stops at/)).toBeNull();
 });
 
 it("says so when no realm is configured", async () => {

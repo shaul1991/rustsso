@@ -17,7 +17,7 @@ docker compose -f deploy/docker-compose.demo.yml run --rm bootstrap-admin   # �
 
 1. 10분 안에 <http://localhost:3001/bootstrap>을 열어 토큰을 붙여 넣고 Passkey를 만든다. 시간이 지났으면 `bootstrap-admin`을 다시 실행한다. Passkey를 등록한 뒤에는 거부된다.
 2. <http://localhost:3001/login>에서 그 Passkey로 로그인한다. 등록만으로는 로그인되지 않는다.
-3. `/security`에서 복구 코드를 만들거나 TOTP를 등록한다.
+3. `/security`에서 백업용 TOTP를 등록하고, 가능하면 다른 인증기로 두 번째 Passkey도 만든다. 콘솔 로그인은 Passkey로만 된다. 운영자 realm(`workforce_admin`)은 복구 코드를 발급하지 않는다. 데모에는 TOTP에 필요한 `RUSTSSO_TOTP_ENCRYPTION_KEY`가 설정되어 있다.
 4. 콘솔 첫 화면으로 돌아간다. 1.4부터는 설정 체크리스트와 realm별 현황이 있어 남은 일을 볼 수 있다. 데모의 `ecosystem` realm에는 OIDC 클라이언트와 NHI가 없으므로 두 항목은 `To do`로 남는다. 1.3.1의 첫 화면에는 체크리스트가 없다.
 5. <http://localhost:3000/signup>에서 최종 사용자 계정을 만들고 `/account/security`를 본다.
 
@@ -121,7 +121,7 @@ COMPOSE_FILE=deploy/docker-compose.auth.yml:docs/quickstart.compose.yml deploy/a
 # ... ok: schema, roles and grants are in place
 ```
 
-저장소에는 아직 설정을 DB에 반영하는 `apply` 명령이 없다. 필요한 행은 스키마 소유자 롤로 넣는다. 강제 RLS는 소유자에게도 적용되므로 `app.realm_id`를 지정해야 한다.
+저장소에는 아직 설정을 DB에 반영하는 `apply` 명령이 없고, admin API의 적용 경로도 NHI는 쓰지 않는다. `nhi/*.yaml`만으로는 신원이 생기지 않는다. 필요한 행은 스키마 소유자 롤로 넣는다. 강제 RLS는 소유자에게도 적용되므로 `app.realm_id`를 지정해야 한다.
 
 ```sh
 dc exec -T rustsso-postgres psql -X -v ON_ERROR_STOP=1 --single-transaction -U rustsso_owner -d rustsso <<SQL
