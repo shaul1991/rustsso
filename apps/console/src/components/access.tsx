@@ -161,10 +161,15 @@ function InviteCodes({ realm }: { realm: string }) {
   );
 }
 
-// The CHECK constraints of `organizations`, in characters as the database counts them. The
-// server trims the name first, and so does the pattern.
+// What the server and the CHECK constraints of `organizations` take. A name is trimmed, counted
+// in code points and free of control characters; a `pattern` cannot say that, as its `.` leaves
+// out U+2028 and U+2029 and lets a tab through.
 const SLUG = String.raw`[a-z0-9][a-z0-9\-]{0,62}`;
-const DISPLAY_NAME = String.raw`\s*\S(.{0,198}\S)?\s*`;
+const nameError = (typed: string) => {
+  const name = typed.trim();
+  const length = [...name].length;
+  return length >= 1 && length <= 200 && !/\p{Cc}/u.test(name) ? "" : "Use 1 to 200 characters, without tabs or other control characters.";
+};
 
 export function Organizations({ realm }: { realm: string }) {
   const csrf = useSession().csrf_token;
@@ -182,7 +187,7 @@ export function Organizations({ realm }: { realm: string }) {
             <input className="input" name="slug" pattern={SLUG} title="1 to 63 lowercase letters, digits or -, not starting with -" required />
           </Field>
           <Field label="Name">
-            <input className="input" name="name" pattern={DISPLAY_NAME} title="1 to 200 characters" required />
+            <input className="input" name="name" title="1 to 200 characters" onChange={(event) => event.target.setCustomValidity(nameError(event.target.value))} required />
           </Field>
         </CreateForm>
         <ResourceView resource={organizations} empty={{ when: (d) => d.items.length === 0, message: "No organizations exist in this realm." }}>

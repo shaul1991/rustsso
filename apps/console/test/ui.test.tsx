@@ -376,10 +376,12 @@ it("takes the slugs and names of organizations that the database takes", () => {
   };
   const slugs = ["a", "0", "9-lives", "a--", "a".repeat(63), "", "-a", "a_b", "A", "a b", "é", "a".repeat(64)];
   for (const value of slugs) expect(takes("Slug", value), value).toBe(slug.test(value));
-  // Characters, not UTF-16 units: one of these takes two.
-  for (const [value, valid] of [["N", true], [" North Ltd ", true], ["북", true], ["😀".repeat(longest), true], ["", false], ["   ", false], ["n".repeat(longest + 1), false]] as const) {
-    expect(takes("Name", value), value).toBe(valid);
-  }
+  // Characters, not UTF-16 units: one of these takes two. No control characters, as in the admin API.
+  const names = [
+    ["A\u2028B", true], ["A\u2029B", true], ["A\tB", false], ["A\u007fB", false], ["A\u0085B", false], ["\tNorth\t", true],
+    ["N", true], [" North Ltd ", true], ["북", true], ["😀".repeat(longest), true], ["", false], ["   ", false], ["n".repeat(longest + 1), false], ["😀".repeat(longest + 1), false],
+  ] as const;
+  for (const [value, valid] of names) expect(takes("Name", value), JSON.stringify(value)).toBe(valid);
 });
 
 it("lists and creates organizations, and explains a taken slug", async () => {
