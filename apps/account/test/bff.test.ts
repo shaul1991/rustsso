@@ -267,7 +267,7 @@ describe("request guards", () => {
 });
 
 describe("client address", () => {
-  const CHAIN = "203.0.113.7, [2001:db8::1]:443, 10.0.0.2";
+  const CHAIN = "203.0.113.7, 2001:db8::1, 10.0.0.2";
   const OTHERS = { Forwarded: "for=203.0.113.7", "CF-Connecting-IP": "203.0.113.7", "X-Real-IP": "203.0.113.7" };
   const forwarded = async (flag: string | undefined, value: string) => {
     upstream.mockClear();
@@ -281,14 +281,38 @@ describe("client address", () => {
     expect(await forwarded(flag, CHAIN)).toBeNull();
   });
 
-  it("is forwarded verbatim once opted in, and dropped when malformed, too long or absent", async () => {
-    expect(await forwarded("true", CHAIN)).toBe(CHAIN);
-    expect(await forwarded("true", "1".repeat(1024))).toBe("1".repeat(1024));
-    for (const value of ["1".repeat(1025), "", "unknown", "203.0.113.7;x=1", "203.0.113.7, <script>", "203.0.113.7\t10.0.0.2"]) {
-      expect(await forwarded("true", value)).toBeNull();
-    }
+  it.each([
+    ["203.0.113.7", "203.0.113.7"],
+    [CHAIN, CHAIN],
+    ["2001:db8::1,::ffff:192.0.2.1", "2001:db8::1, ::ffff:192.0.2.1"],
+    ["[2001:db8::1], 10.0.0.2", "2001:db8::1, 10.0.0.2"],
+    [`203.0.113.7,${" ".repeat(1004)}10.0.0.2`, "203.0.113.7, 10.0.0.2"], // exactly 1,024 characters
+  ])("is forwarded once opted in: %j", async (value, relayed) => {
+    expect(value.length).toBeLessThanOrEqual(1024);
+    expect(await forwarded("true", value)).toBe(relayed);
+  });
+
+  it.each([
+    "1".repeat(1024), `203.0.113.7,${" ".repeat(1005)}10.0.0.2`, "", ",", "203.0.113.7,", ",203.0.113.7", "203.0.113.7,,10.0.0.2",
+    "203.0.113.7:1234", "[2001:db8::1]:443", "[203.0.113.7]", "[2001:db8::1", "2001:db8::1]", "[[2001:db8::1]]", "[]",
+    "256.0.0.1", "1.2.3", "01.2.3.4", "1::2::3", "2001:db8::12345", "fe80::1%eth0", "unknown", "203.0.113.7, unknown",
+    "203.0.113.7;x=1", "203.0.113.7, <script>", "203.0.113.7\t10.0.0.2", "203.0.113.7 10.0.0.2",
+  ])("is dropped as a whole when malformed or too long: %j", async (value) => {
+    expect(await forwarded("true", value)).toBeNull();
+  });
+
+  it("is not made up when absent", async () => {
     upstream.mockClear();
     await call("GET", "account/v1/session", { headers: OTHERS }, { ...ENV, ACCOUNT_FORWARD_CLIENT_IP: "true" });
     expect([...sent().headers.keys()]).toEqual(["accept"]);
   });
 });
+
+it.each([["0", "0"], ["300", "300"], ["1000000", "1000000"], ["18446744073709551615", "18446744073709551615"], ["18446744073709551616", null], ["99999999999999999999", null], ["1".repeat(21), null], ["-1", null], ["+1", null], ["1.5", null], ["1e3", null], ["0x10", null], ["1 0", null], ["1, 2", null], ["soon", null], ["Wed, 21 Oct 2026 07:28:00 GMT", null]])(
+  "relays Retry-After: %s of a 429 as %j",
+  async (value, relayed) => {
+    upstream.mockImplementation(async () => Response.json({ error: "rate_limited" }, { status: 429, headers: { "Retry-After": value } }));
+    const res = await call("POST", "auth/v1/mfa/verify");
+    expect([res.status, res.headers.get("retry-after"), await res.json()]).toEqual([429, relayed, { error: "rate_limited" }]);
+  },
+);

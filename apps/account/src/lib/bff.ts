@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+
 type Env = Record<string, string | undefined>;
 type Method = "GET" | "POST" | "DELETE";
 type Route = { method: Method; pattern: RegExp; cookie: boolean; session: boolean; agent: boolean };
@@ -15,8 +17,24 @@ const REALM = "/auth/v1/realms/[a-z][a-z0-9_-]{0,62}";
 const CONSENT = "/auth/v1/consent/[A-Za-z0-9_-]{1,128}";
 const UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 const SEGMENT = /^[A-Za-z0-9_-]+$/;
-// An address list as proxies write it: nothing that could carry another header or a name.
-const FORWARDED_FOR = /^[0-9A-Fa-f:., \[\]]{1,1024}$/;
+const MAX_FORWARDED_FOR_CHARS = 1024;
+// The API sends `Retry-After` as a `u64` of seconds.
+const MAX_RETRY_AFTER = 18446744073709551615n;
+
+/**
+ * The received `X-Forwarded-For` if every hop in it is an IP address, or null. A port, a name,
+ * a zone or an empty hop drops the whole list. `[IPv6]` loses its brackets, which the API
+ * reads only with a port behind them.
+ */
+function addressList(value: string | null): string | null {
+  if (!value || value.length > MAX_FORWARDED_FOR_CHARS) return null;
+  const hops = value.split(",").map((hop) => hop.trim().replace(/^\[([^\]]*:[^\]]*)\]$/, "$1"));
+  // `isIP` accepts a zone (`fe80::1%eth0`), which means nothing on another host.
+  return hops.every((hop) => isIP(hop) !== 0 && !hop.includes("%")) ? hops.join(", ") : null;
+}
+
+const isRetryAfter = (value: string | null): value is string =>
+  value !== null && /^\d{1,20}$/.test(value) && BigInt(value) <= MAX_RETRY_AFTER;
 
 const route = (method: Method, path: string, session = false): Route => ({
   method,
@@ -157,8 +175,8 @@ async function forward(req: Request, segments: readonly string[], env: Env): Pro
   if (match.agent && agent) headers.set("User-Agent", agent);
   // Without a proxy that writes it, a client can forge this header, so forwarding it is opt-in.
   // No other address header is ever forwarded; without this one the API counts the BFF itself.
-  const forwardedFor = req.headers.get("x-forwarded-for") ?? "";
-  if (env.ACCOUNT_FORWARD_CLIENT_IP === "true" && FORWARDED_FOR.test(forwardedFor)) headers.set("X-Forwarded-For", forwardedFor);
+  const forwardedFor = env.ACCOUNT_FORWARD_CLIENT_IP === "true" ? addressList(req.headers.get("x-forwarded-for")) : null;
+  if (forwardedFor) headers.set("X-Forwarded-For", forwardedFor);
 
   let body: Uint8Array<ArrayBuffer> | undefined;
   if (match.method !== "GET") {
@@ -209,7 +227,7 @@ async function forward(req: Request, segments: readonly string[], env: Env): Pro
   const contentType = res.headers.get("content-type");
   if (contentType) out.set("Content-Type", contentType);
   const retryAfter = res.headers.get("retry-after");
-  if (retryAfter && /^\d{1,6}$/.test(retryAfter)) out.set("Retry-After", retryAfter);
+  if (isRetryAfter(retryAfter)) out.set("Retry-After", retryAfter);
   if (res.ok && match.session) {
     for (const setCookie of res.headers.getSetCookie()) {
       if (cookieName(setCookie) === SESSION_COOKIE) out.append("Set-Cookie", setCookie);

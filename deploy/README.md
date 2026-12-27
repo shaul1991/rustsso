@@ -261,7 +261,7 @@ services:
 브라우저의 요청은 프록시 → BFF(`apps/console`, `apps/account`) → API로 온다. API가 보는 피어는 BFF이므로, 준비 없이 4번부터 켜면 모든 이용자가 주소 하나로 세어져 서로의 로그인을 막는다. 반드시 이 순서로 한다.
 
 1. **앞단 프록시가 `X-Forwarded-For`를 쓰는지 확인한다.** 클라이언트가 보낸 값을 덮어쓰거나 그 뒤에 실제 주소를 덧붙여야 하고, 두 앱에는 이 프록시로만 닿을 수 있어야 한다. 아니면 클라이언트가 주소를 위조할 수 있으므로 여기서 멈춘다. Caddy의 `reverse_proxy`는 기본으로 덮어쓴다. nginx는 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`가 필요하다.
-2. **BFF의 전달을 켠다.** 콘솔에 `CONSOLE_FORWARD_CLIENT_IP=true`, 계정 포털에 `ACCOUNT_FORWARD_CLIENT_IP=true`를 주고 재시작한다. 정확히 `true`만 켜짐이다. 3번 전까지 API는 이 헤더를 믿지 않는다.
+2. **BFF의 전달을 켠다.** 콘솔에 `CONSOLE_FORWARD_CLIENT_IP=true`, 계정 포털에 `ACCOUNT_FORWARD_CLIENT_IP=true`를 주고 재시작한다. 정확히 `true`만 켜짐이다. 프록시는 포트 없이 주소만 적어야 한다. `1.2.3.4:1234`처럼 IP 주소가 아닌 항목이 하나라도 있으면 BFF가 헤더 전체를 버리고, 요청은 BFF의 주소로 세어진다. 3번 전까지 API는 이 헤더를 믿지 않는다.
 3. **`trusted_proxies`에 프록시와 BFF의 대역을 적는다.** API에 직접 연결하는 프록시와 BFF, 그리고 그 앞에 프록시가 더 있으면 그 대역까지 모두 적는다. 이 대역의 모든 호스트는 클라이언트 주소를 마음대로 정할 수 있으므로 좁게 적는다. Docker 네트워크의 대역은 `docker network inspect <네트워크> --format '{{(index .IPAM.Config 0).Subnet}}'`로 본다.
 
    ```sh

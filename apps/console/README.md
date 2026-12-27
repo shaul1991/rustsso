@@ -15,11 +15,12 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 메서드·경로 �
 - 세션 쿠키 이름은 `admin/mod.rs`와 같다. 기본은 `__Host-rustsso_admin` 하나뿐이고, 그 외 쿠키는 upstream으로
   보내지 않는다. `RUSTSSO_ADMIN_DEV_LOOPBACK=true`이면서 `CONSOLE_ALLOWED_ORIGIN`이 `http://127.0.0.1[:port]`
   또는 `http://localhost[:port]`일 때만 `rustsso_admin_dev`도 허용한다(로컬 E2E 전용).
-- 클라이언트 주소는 기본으로 upstream에 보내지 않는다. `CONSOLE_FORWARD_CLIENT_IP`가 정확히 `true`이고 받은 `X-Forwarded-For`가 주소
-  목록 형식(1,024자 이하)일 때만 그대로 전달한다. 앞단 프록시가 `X-Forwarded-For`를 덮어쓰거나 덧붙이고, 앱에 그 프록시로만 닿을 수 있을
-  때만 켠다. 그렇지 않으면 클라이언트가 주소를 위조할 수 있다. API의 `trusted_proxies`에는 BFF의 주소를 넣는다. 꺼져 있거나 형식이
-  틀리면 API의 요청 제한은 BFF 주소로 센다. `Forwarded`, `CF-Connecting-IP`, `X-Real-IP`는 어느 경우에도 전달하지 않는다.
-- upstream의 `Retry-After`는 1~6자리 초 값일 때만 돌려준다.
+- 클라이언트 주소는 기본으로 upstream에 보내지 않는다. `CONSOLE_FORWARD_CLIENT_IP`가 정확히 `true`이고 받은 `X-Forwarded-For`가 1,024자
+  이하이며 쉼표로 나눈 모든 항목이 IPv4나 IPv6 주소일 때만 전달한다. 빈 항목, 포트, 이름, zone이 하나라도 있으면 헤더 전체를 버린다.
+  `[IPv6]`는 대괄호를 벗기고 항목 사이를 `, `로 맞춰 보낸다. 앞단 프록시가 `X-Forwarded-For`를 덮어쓰거나 덧붙이고, 앱에 그 프록시로만
+  닿을 수 있을 때만 켠다. 그렇지 않으면 클라이언트가 주소를 위조할 수 있다. API의 `trusted_proxies`에는 BFF의 주소를 넣는다. 꺼져 있거나
+  형식이 틀리면 API의 요청 제한은 BFF 주소로 센다. `Forwarded`, `CF-Connecting-IP`, `X-Real-IP`는 어느 경우에도 전달하지 않는다.
+- upstream의 `Retry-After`는 0 이상 18446744073709551615(`u64` 최댓값) 이하의 10진 정수(초)일 때만 돌려준다.
 - `Set-Cookie`는 `/session/finish`·`/session/logout`의 2xx 응답에서 위 세션 쿠키만 돌려준다. 그 외 경로와
   비 2xx 응답의 `Set-Cookie`는 모두 버린다.
 - `POST`와 `PUT`은 `Origin`이 `CONSOLE_ALLOWED_ORIGIN`과 정확히 일치해야 하고, 세션이 없는 단계인

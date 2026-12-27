@@ -18,10 +18,12 @@ BFF(`/api/bff/*`)만 호출하고, BFF는 허용 목록의 21개 경로만 `RUST
   CSRF 토큰은 메모리에만 두고 `X-CSRF-Token`으로 보낸다.
 - 요청 본문 64 KiB(`413`, API와 같은 한도), upstream 응답 1 MiB(`502`), upstream 제한 10초(`504`). 오류를 포함한 모든 BFF 응답과 문서 응답이
   `Cache-Control: no-store`다.
-- 클라이언트 주소는 기본으로 upstream에 보내지 않는다. `ACCOUNT_FORWARD_CLIENT_IP`가 정확히 `true`이고 받은 `X-Forwarded-For`가 주소
-  목록 형식(1,024자 이하)일 때만 그대로 전달한다. 앞단 프록시가 `X-Forwarded-For`를 덮어쓰거나 덧붙이고, 앱에 그 프록시로만 닿을 수 있을
-  때만 켠다. 그렇지 않으면 클라이언트가 주소를 위조할 수 있다. API의 `trusted_proxies`에는 BFF의 주소를 넣는다. 꺼져 있거나 형식이
-  틀리면 API의 요청 제한은 BFF 주소로 센다. `Forwarded`, `CF-Connecting-IP`, `X-Real-IP`는 어느 경우에도 전달하지 않는다.
+- 클라이언트 주소는 기본으로 upstream에 보내지 않는다. `ACCOUNT_FORWARD_CLIENT_IP`가 정확히 `true`이고 받은 `X-Forwarded-For`가 1,024자
+  이하이며 쉼표로 나눈 모든 항목이 IPv4나 IPv6 주소일 때만 전달한다. 빈 항목, 포트, 이름, zone이 하나라도 있으면 헤더 전체를 버린다.
+  `[IPv6]`는 대괄호를 벗기고 항목 사이를 `, `로 맞춰 보낸다. 앞단 프록시가 `X-Forwarded-For`를 덮어쓰거나 덧붙이고, 앱에 그 프록시로만
+  닿을 수 있을 때만 켠다. 그렇지 않으면 클라이언트가 주소를 위조할 수 있다. API의 `trusted_proxies`에는 BFF의 주소를 넣는다. 꺼져 있거나
+  형식이 틀리면 API의 요청 제한은 BFF 주소로 센다. `Forwarded`, `CF-Connecting-IP`, `X-Real-IP`는 어느 경우에도 전달하지 않는다.
+- upstream의 `Retry-After`는 0 이상 18446744073709551615(`u64` 최댓값) 이하의 10진 정수(초)일 때만 돌려준다.
 - 정적 보안 헤더(`nosniff`, `X-Frame-Options`, `Referrer-Policy`, HSTS, COOP·CORP `same-origin`, `Permissions-Policy`)는
   `next.config.ts`가 모든 응답에 붙인다. `Permissions-Policy`는 Passkey만 같은 출처에 허용한다.
   정적 CSP는 `default-src 'none'`이고, 문서 응답에서는 `src/proxy.ts`의 요청별 nonce CSP(`default-src 'self'`, 외부 출처 없음)가 이를 대신한다.

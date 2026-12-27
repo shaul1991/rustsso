@@ -239,7 +239,7 @@ GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 
 **메모리 저장소의 상한.** 키 16,384개와, 모든 키의 기록을 합쳐 262,144건이다. 둘 중 하나에 닿으면 창이 끝난 키를 버리고, 그래도 모자라면 가장 오래 쉰 키부터 상한의 7/8까지 버린다. 지금 판정하는 키는 버리지 않으므로 한도에 걸린 클라이언트가 자기 요청으로 풀려나지 않는다. `max_requests`의 상한 65,536은 키 하나가 저장소를 채우지 못하게 한다. PostgreSQL 저장소에는 이 상한이 없고, 오래된 행은 [운영자가 지운다](#여러-인스턴스).
 
-**클라이언트 주소.** 기본은 연결의 피어다. 피어가 `trusted_proxies`에 있을 때만 `X-Forwarded-For`를 오른쪽부터 읽어, 목록에 없는 첫 주소를 클라이언트로 본다. 목록에 없는 피어가 보낸 값은 무시한다. 콘솔과 계정 포털의 BFF는 `CONSOLE_FORWARD_CLIENT_IP`·`ACCOUNT_FORWARD_CLIENT_IP`가 정확히 `true`일 때만 이 헤더를 넘긴다. 켜는 순서는 [`deploy/README.md`](../deploy/README.md#요청-속도-제한을-켜는-순서-16)에 있다.
+**클라이언트 주소.** 기본은 연결의 피어다. 피어가 `trusted_proxies`에 있을 때만 `X-Forwarded-For`를 오른쪽부터 읽어, 목록에 없는 첫 주소를 클라이언트로 본다. 목록에 없는 피어가 보낸 값은 무시한다. 콘솔과 계정 포털의 BFF는 `CONSOLE_FORWARD_CLIENT_IP`·`ACCOUNT_FORWARD_CLIENT_IP`가 정확히 `true`이고, 헤더가 1,024자 이하이며 모든 항목이 포트 없는 IPv4·IPv6 주소일 때만 이 헤더를 넘긴다. BFF는 API의 `Retry-After`를 `u64` 범위의 10진 정수일 때만 브라우저에 돌려준다. 켜는 순서는 [`deploy/README.md`](../deploy/README.md#요청-속도-제한을-켜는-순서-16)에 있다.
 
 근거: `crates/sso-cli/src/serve/rate_limit.rs`, `apps/console/src/lib/bff.ts`, `apps/account/src/lib/bff.ts`.
 
@@ -289,7 +289,7 @@ GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 | 공유 저장소나 속도 제한 저장소가 답하지 않음 | 요청 거부(503 등). 제한을 풀지 않는다 |
 | 속도 제한의 `max_requests`나 `window_secs`가 0이거나, `max_requests`가 65,536보다 큼(상한은 1.6부터) | 기동 거부 |
 | `trusted_proxies`에 없는 피어가 `X-Forwarded-For`를 보냄 | 헤더를 무시하고 피어 주소로 센다 |
-| BFF의 클라이언트 주소 전달이 꺼져 있거나 `X-Forwarded-For`의 형식이 틀림(1.6) | 넘기지 않는다. API는 BFF의 주소로 센다 |
+| BFF의 클라이언트 주소 전달이 꺼져 있거나 `X-Forwarded-For`가 1,024자를 넘거나 빈 항목·포트·IP 주소가 아닌 항목이 하나라도 있음(1.6) | 넘기지 않는다. API는 BFF의 주소로 센다 |
 | 외부로 보내는 요청의 호스트가 공개 주소가 아닌 주소로 하나라도 해석됨 | 연결하지 않는다 |
 | 1.1~1.3 스위치를 켜지 않음(적용·키 회전을 하나만 켠 경우의 나머지 포함) | 해당 경로 404(로그인 여부를 보기 전에) |
 | 로그인한 사용자·운영자를 넘겨 줄 호스트 계층 없음 | 해당 경로 401 또는 `login_required` |
