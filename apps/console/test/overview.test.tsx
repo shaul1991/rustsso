@@ -74,7 +74,13 @@ it("checklist counts what is done and says how to do the rest", async () => {
   expect(recovery.textContent).not.toMatch(/recovery code/i); // the operator realm answers 403 to them
   expect(href(recovery, "TOTP and passkeys")).toBe("/security");
   expect((await step("Application realm configured")).textContent).toBe("DoneApplication realm configuredecosystem");
-  expect((await step("OIDC client registered")).textContent).toMatch(/^To do.*apps\/\*\.yaml.*rustsso plan <config-dir>/);
+  const client = await step("OIDC client registered");
+  expect(client.textContent).toMatch(/^To do.*apps\/\*\.yaml.*rustsso plan <config-dir>/);
+  expect(href(client, "Create client")).toBe("/setup/realms/ecosystem/clients/new");
+  expect(document.body.textContent).not.toContain("console cannot create one");
+  expect(screen.getByRole("button", { name: "Guide / 재설명" })).toBeTruthy(); // does nothing here, without the console shell
+  fireEvent.click(screen.getByRole("button", { name: "Guide / 재설명" }));
+  expect(screen.queryByRole("complementary")).toBeNull();
   expect(href(await step("Signup invite created"), "Invites")).toBe("/realms/ecosystem/invites");
   expect((await step("Non-human identity active")).textContent).toMatch(
     /^To do.*nhi_principals as step 4 of docs\/quickstart\.md shows.*nhi-keys\.json.*Applying nhi\/\*\.yaml does not create the row/,
@@ -104,7 +110,10 @@ it("checklist folds away once all six are done", async () => {
 it("without an application realm, explains how to add one and offers no invite link", async () => {
   const checklist = { ...CHECKLIST, application_realm_configured: false };
   show({ "/overview": { ...OVERVIEW, checklist, realms: OVERVIEW.realms.slice(0, 1) }, "/realms/admin/summary": ADMIN });
-  expect((await step("Application realm configured")).textContent).toMatch(/^To do.*realms\/<realm>\.yaml.*kind: ecosystem/);
+  const application = await step("Application realm configured");
+  expect(application.textContent).toMatch(/^To do.*realms\/<realm>\.yaml.*kind: ecosystem/);
+  expect(href(application, "Create realm")).toBe("/setup/realms/new");
+  expect(within(await step("OIDC client registered")).queryByRole("link")).toBeNull(); // no realm to create it in
   const invite = await step("Signup invite created");
   expect(invite.textContent).toContain("Needs an application realm first.");
   expect(within(invite).queryByRole("link")).toBeNull();
@@ -125,6 +134,9 @@ it("lists every realm and shows the clients and NHIs of the application realm fi
   expect(screen.queryByText(/listed here/)).toBeNull();
   const panel = screen.getByText("web-app").closest<HTMLElement>("section:has(h2)")!;
   expect(href(panel, "Organizations")).toBe("/realms/ecosystem/organizations");
+  expect(href(panel, "Set up realm")).toBe("/setup/realms/ecosystem");
+  expect(href(panel, "Create client")).toBe("/setup/realms/ecosystem/clients/new");
+  expect(href(panel, "web-app")).toBe("/setup/realms/ecosystem/clients/web-app");
   expect(within(panel).queryByRole("link", { name: "Open realm" })).toBeNull();
   expect(screen.queryByLabelText("Ecosystem realm ID")).toBeNull(); // the list names them all
 });
@@ -142,7 +154,9 @@ it("switching realms drops the old rows at once and explains empty tables", asyn
   const clients = await screen.findByRole("region", { name: "OIDC clients" });
   expect(clients.textContent).toContain("No OIDC clients in this realm. Declare one in apps/*.yaml");
   expect(screen.getByRole("region", { name: "Non-human identities" }).textContent).toContain("No non-human identities in this realm.");
-  expect(screen.getByRole("link", { name: "Open realm" }).getAttribute("href")).toBe("/realms/admin");
+  const open = screen.getByRole("link", { name: "Open realm" });
+  expect(open.getAttribute("href")).toBe("/realms/admin");
+  expect(within(open.closest("section")!).getAllByRole("link")).toHaveLength(1); // nothing to create or edit in a workforce_admin realm
   expect(calls.filter((path) => path.endsWith("/summary"))).toEqual(["/realms/ecosystem/summary", "/realms/admin/summary"]);
 });
 
