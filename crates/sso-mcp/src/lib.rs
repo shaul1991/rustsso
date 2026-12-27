@@ -9,6 +9,8 @@
 //! - [`PgChangeApplier`] is the production [`ChangeApplier`]: it writes an executed change to
 //!   the live realm and client tables inside the gate's transaction.
 //! - [`WebhookDispatcher`] sends redacted audit batches to a SIEM, signed and SSRF-guarded.
+//! - [`SsfPushTransmitter`] sends CAEP events as signed security event tokens to the push
+//!   streams of a realm, through the same guard; [`verify_set`] is the receiving side.
 //!
 //! A bundle is read from disk exactly once, without following any symbolic link, into a
 //! [`VerifiedBundleSnapshot`]; parsing, policy evaluation and digests all work on those bytes.
@@ -25,6 +27,7 @@ mod pg_applier;
 mod planner;
 mod server;
 mod snapshot;
+mod ssf_caep;
 mod triage;
 mod webhook;
 
@@ -37,13 +40,19 @@ pub use pg_applier::PgChangeApplier;
 pub use planner::{ConfigPlanner, DriftReport, MAX_APPROVAL_TTL_SEC, ProposedChange};
 pub use server::{BundleParams, ProposeChangeParams, SsoMcpServer, TriageAuditParams};
 pub use snapshot::{MAX_BUNDLE_BYTES, MAX_FILE_BYTES, MAX_FILES, VerifiedBundleSnapshot};
+pub use ssf_caep::{
+    AssuranceDirection, CredentialChangeType, CredentialType, EventType, InitiatingEntity,
+    JtiReplayCache, MAX_SET_BYTES, PushAuth, ReceivedSet, SetBuilder, SetSigner, SignedSet,
+    SsfDeliveryReceipt, SsfError, SsfEvent, SsfPushEndpoint, SsfPushTransmitter, SsfStreamConfig,
+    SsfStreamManager, SsfTransmitterMetadata, StreamStatus, Subject, verify_set,
+};
 pub use triage::{
     Anomaly, AuditQuery, AuditTriage, EventCount, KNOWN_ACTIONS, MAX_TRIAGE_EVENTS,
     MAX_TRIAGE_RESPONSE_BYTES, MAX_TRIAGE_SCAN_ROWS, MAX_TRIAGE_WINDOW, OTHER_ACTION, PseudonymKey,
     TRIAGE_STATEMENT_TIMEOUT_MS, TriageBudget, TriagedEvent, triage_audit,
 };
 pub use webhook::{
-    DeliveryReceipt, LoopbackHttpTransport, MAX_WEBHOOK_ATTEMPTS, MAX_WEBHOOK_BODY_BYTES,
-    WEBHOOK_TIMEOUT, WebhookDispatcher, WebhookEndpoint, WebhookError, WebhookRequest,
-    WebhookTransport, is_public,
+    DeliveryOutcome, DeliveryReceipt, LoopbackHttpTransport, MAX_WEBHOOK_ATTEMPTS,
+    MAX_WEBHOOK_BODY_BYTES, WEBHOOK_TIMEOUT, WebhookDispatcher, WebhookEndpoint, WebhookError,
+    WebhookRequest, WebhookTransport, is_public,
 };
