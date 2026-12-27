@@ -2,6 +2,7 @@ name: Release images
 
 # A `v*` tag builds and pushes to ghcr.io/<owner>/<image>. A manual run only builds, unless
 # `push_images` is set; it then pushes the `sha-` tag alone when started from a branch.
+# Each platform builds on a native runner; `merge` then joins the two digests under the tags.
 on:
   push:
     tags: ["v*"]
@@ -12,11 +13,9 @@ on:
         type: boolean
         default: false
 
+# Jobs that publish raise this themselves; a dry run never holds a write token.
 permissions:
   contents: read
-  packages: write
-  id-token: write
-  attestations: write
 
 concurrency:
   group: release-images-${{ github.ref }}
@@ -26,14 +25,22 @@ env:
   PUSH: ${{ github.event_name == 'push' || inputs.push_images }}
 
 jobs:
-  image:
-    name: ${{ matrix.image }} (amd64 · arm64)
-    runs-on: ubuntu-latest
-    # arm64 is emulated, and the Rust release build is slow under QEMU.
-    timeout-minutes: 350
+  build:
+    name: ${{ matrix.image }} (${{ matrix.platform.arch }})
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 45
+    if: github.event_name == 'push' || inputs.push_images
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
+        image: [rustsso, rustsso-console, rustsso-account]
+        platform:
+          - { runner: ubuntu-24.04, arch: amd64, platform: linux/amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64, platform: linux/arm64 }
+        # These add keys to the matching jobs above; they create no jobs.
         include:
           - image: rustsso
             context: .
@@ -55,20 +62,96 @@ jobs:
           IMAGE: ${{ matrix.image }}
         run: echo "name=ghcr.io/${OWNER,,}/$IMAGE" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-qemu-action@v4
-        with:
-          platforms: arm64
-
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
-        if: env.PUSH == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # `latest` follows release tags only: not a pre-release, not a branch.
+      # Labels only: a push by digest takes no tags. Keep `tags` in step with `merge`,
+      # since the version label comes from it.
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ${{ steps.name.outputs.name }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+          labels: |
+            org.opencontainers.image.title=${{ matrix.image }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      # `outputs` alone decides whether to push, so the `push` input stays at its default, false.
+      - uses: docker/build-push-action@v7
+        id: build
+        with:
+          context: ${{ matrix.context }}
+          platforms: ${{ matrix.platform.platform }}
+          outputs: type=image,name=${{ steps.name.outputs.name }},push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ matrix.build-args }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.platform.arch }}
+          cache-to: type=gha,scope=${{ matrix.image }}-${{ matrix.platform.arch }},mode=max
+
+      # The digest travels as the name of an empty file.
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.image }}-${{ matrix.platform.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  # `build` without the registry: no login, no write token. Mirror changes to the shared steps in both.
+  build-dry-run:
+    name: ${{ matrix.image }} (${{ matrix.platform.arch }}, dry run)
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 45
+    if: github.event_name == 'workflow_dispatch' && !inputs.push_images
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [rustsso, rustsso-console, rustsso-account]
+        platform:
+          - { runner: ubuntu-24.04, arch: amd64, platform: linux/amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64, platform: linux/arm64 }
+        # These add keys to the matching jobs above; they create no jobs.
+        include:
+          - image: rustsso
+            context: .
+            build-args: REVISION=${{ github.sha }}
+          - image: rustsso-console
+            context: apps/console
+          - image: rustsso-account
+            context: apps/account
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Image name
+        id: name
+        env:
+          OWNER: ${{ github.repository_owner }}
+          IMAGE: ${{ matrix.image }}
+        run: echo "name=ghcr.io/${OWNER,,}/$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
       - uses: docker/metadata-action@v6
         id: meta
         with:
@@ -85,21 +168,94 @@ jobs:
         id: build
         with:
           context: ${{ matrix.context }}
-          platforms: linux/amd64,linux/arm64
-          push: ${{ env.PUSH }}
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform.platform }}
+          outputs: type=image,name=${{ steps.name.outputs.name }},push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: ${{ matrix.build-args }}
           sbom: true
           provenance: mode=max
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,scope=${{ matrix.image }},mode=max
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.platform.arch }}
+          cache-to: type=gha,scope=${{ matrix.image }}-${{ matrix.platform.arch }},mode=max
+
+  merge:
+    name: ${{ matrix.image }} (multi-arch)
+    needs: build
+    if: github.event_name == 'push' || inputs.push_images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [rustsso, rustsso-console, rustsso-account]
+    steps:
+      - name: Image name
+        id: name
+        env:
+          OWNER: ${{ github.repository_owner }}
+          IMAGE: ${{ matrix.image }}
+        run: echo "name=ghcr.io/${OWNER,,}/$IMAGE" >> "$GITHUB_OUTPUT"
+
+      # By exact name: a `digests-rustsso-*` pattern would also match the other two images.
+      - uses: actions/download-artifact@v8
+        with:
+          name: digests-${{ matrix.image }}-amd64
+          path: ${{ runner.temp }}/digests
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: digests-${{ matrix.image }}-arm64
+          path: ${{ runner.temp }}/digests
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # `latest` follows release tags only: not a pre-release, not a branch.
+      - uses: docker/metadata-action@v6
+        id: meta
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ steps.name.outputs.name }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+          annotations: |
+            org.opencontainers.image.title=${{ matrix.image }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Publish the multi-arch index
+        id: index
+        env:
+          NAME: ${{ steps.name.outputs.name }}
+          METADATA: ${{ steps.meta.outputs.json }}
+        run: |
+          args=()
+          while IFS= read -r tag; do args+=(--tag "$tag"); done \
+            < <(jq -r '.tags[]' <<< "$METADATA")
+          while IFS= read -r annotation; do args+=(--annotation "$annotation"); done \
+            < <(jq -r '.annotations[]' <<< "$METADATA")
+          for file in "$RUNNER_TEMP"/digests/*; do args+=("$NAME@sha256:${file##*/}"); done
+          # Take the digest from the push itself: a tag may move before it could be read back.
+          docker buildx imagetools create --metadata-file "$RUNNER_TEMP/index.json" "${args[@]}"
+          digest=$(jq -r '."containerimage.descriptor".digest' "$RUNNER_TEMP/index.json")
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest: $digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - uses: actions/attest-build-provenance@v4
-        if: env.PUSH == 'true'
         with:
           subject-name: ${{ steps.name.outputs.name }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
           # Would need `artifact-metadata: write`, and serves organizations only.
           create-storage-record: false
