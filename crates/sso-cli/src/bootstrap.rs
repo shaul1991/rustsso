@@ -87,9 +87,12 @@ const CREATE_INVITE: &str = "INSERT INTO realm_signup_invites \
          (realm_id, code_hash, allowed_email, max_uses, expires_at) \
      SELECT r.realm_id, $1, $2, $3, clock_timestamp() + make_interval(secs => $4) \
      FROM realms r WHERE r.realm_id = app_realm_id() AND r.kind = 'ecosystem' RETURNING *";
+/// At most `$3` of them, after the invitation `$2` if one is named.
 const LIST_INVITES: &str = "SELECT * FROM realm_signup_invites \
      WHERE realm_id = app_realm_id() AND allowed_email IS DISTINCT FROM $1 \
-     ORDER BY created_at DESC, id DESC";
+       AND ($2::uuid IS NULL OR (created_at, id) < (SELECT i.created_at, i.id \
+            FROM realm_signup_invites i WHERE i.realm_id = app_realm_id() AND i.id = $2)) \
+     ORDER BY created_at DESC, id DESC LIMIT $3";
 const REVOKE_INVITE: &str = "UPDATE realm_signup_invites \
      SET revoked_at = COALESCE(revoked_at, clock_timestamp()) \
      WHERE realm_id = app_realm_id() AND id = $1 AND allowed_email IS DISTINCT FROM $2 \
@@ -399,8 +402,22 @@ impl InviteService {
     /// # Errors
     /// [`BootstrapError::Storage`].
     pub async fn list_invites(&self, realm: &str) -> Outcome<Vec<Invite>> {
+        self.page_of_invites(realm, None, None).await
+    }
+
+    /// At most `limit` of [`Self::list_invites`], those after the invitation `after`. An
+    /// `after` that is no invitation of the realm is followed by none.
+    /// # Errors
+    /// [`BootstrapError::Storage`].
+    pub async fn page_of_invites(
+        &self,
+        realm: &str,
+        after: Option<Uuid>,
+        limit: Option<u32>,
+    ) -> Outcome<Vec<Invite>> {
         let mut tx = begin_realm_tx(&self.pool, realm).await?;
         let list = sqlx::query_as(LIST_INVITES).bind(BOOTSTRAP_MARK);
+        let list = list.bind(after).bind(limit.map(i64::from));
         let invites = list.fetch_all(&mut *tx).await?;
         tx.commit().await?;
         Ok(invites)

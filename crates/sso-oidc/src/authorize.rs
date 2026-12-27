@@ -20,7 +20,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::client::{RegisteredClient, load_client};
-use crate::code::CodeGrant;
+use crate::code::{CodeGrant, issue};
 use crate::dpop_rar::is_sha256_base64url;
 use crate::error::{ErrorCode, OAuthError, no_store};
 use crate::mcp_oauth::authorized_resource;
@@ -123,8 +123,9 @@ async fn run(
     now: OffsetDateTime,
 ) -> Result<Response, Rejection> {
     state.realm(realm)?;
+    let params = Params::from_pairs(pairs)?.known_to(state.inner().extensions);
     // This endpoint asks nobody anything: the request ends here, so a pushed one is spent.
-    let params = resolve_pushed(state, realm, Params::from_pairs(pairs)?, true, now).await?;
+    let params = resolve_pushed(state, realm, params, true, now).await?;
     let client_id = params.require("client_id")?;
     let mut tx = begin_realm_tx(state.pool(), realm).await?;
     let client = load_client(&mut tx, client_id)
@@ -184,7 +185,9 @@ async fn run(
         client_id: client.client_id.as_str(),
     };
     let code = AuthorizationCode::mint(&store.mac_key, binding, family_id, session.sub)?;
-    store.codes.issue(
+    issue(
+        state,
+        realm,
         &code,
         CodeGrant {
             client_id: client.client_id.as_str().to_owned(),
@@ -203,7 +206,8 @@ async fn run(
             resource: request.resource.clone(),
         },
         now,
-    )?;
+    )
+    .await?;
     audit(
         &mut tx,
         record("oauth.authorize", AuditOutcome::Allow, "code_issued"),

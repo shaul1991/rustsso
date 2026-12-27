@@ -23,7 +23,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::client::{RegisteredClient, load_client, load_client_by_audience, share_client};
-use crate::code::{CodeGrant, Consumed};
+use crate::code::{CodeGrant, Consumed, consume};
 use crate::dpop_rar::{Confirmation, unproven_key};
 use crate::error::{ErrorCode, OAuthError, no_store};
 use crate::exchange::{TOKEN_EXCHANGE_GRANT, exchange, region_admits, region_refused};
@@ -123,6 +123,17 @@ async fn dispatch(
 ) -> Result<TokenResponse, OAuthError> {
     state.realm(realm)?;
     let params = Params::from_form(form)?;
+    let extensions = state.inner().extensions;
+    // Naming the target this way was always refused, not ignored.
+    if !extensions
+        && params.get("grant_type") == Some(TOKEN_EXCHANGE_GRANT)
+        && params.get("resource").is_some()
+    {
+        return Err(OAuthError::invalid_request(
+            "name the target with audience; resource is not supported",
+        ));
+    }
+    let params = params.known_to(extensions);
     let grant_type = params.require("grant_type")?;
     // The key everything issued below is bound to, if the client proves one.
     let endpoint = state.token_endpoint(realm);
@@ -132,7 +143,7 @@ async fn dispatch(
         "refresh_token" => refresh(state, realm, &params, proven, now).await,
         "client_credentials" => client_credentials(state, realm, &params, proven, now).await,
         TOKEN_EXCHANGE_GRANT => exchange(state, realm, &params, proven, now).await,
-        DEVICE_CODE_GRANT => {
+        DEVICE_CODE_GRANT if extensions => {
             redeem_device_code(state, realm, &params, proven.as_deref(), now).await
         }
         _ => Err(OAuthError::new(
@@ -167,7 +178,7 @@ async fn redeem_code(
         .ok_or(OAuthError::invalid_client())?;
 
     // For its client the code is now spent, whether or not the checks below pass.
-    let (grant, _redeeming) = match issuer.codes.consume(client_id, code, now) {
+    let (grant, _redeeming) = match consume(state, realm, client_id, code, now).await? {
         Consumed::Fresh { grant, redeeming } => (grant, redeeming),
         // Presented before, and the first redemption may still be running: wait for it, so
         // that its family is either committed, and found below, or will never exist.

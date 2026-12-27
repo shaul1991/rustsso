@@ -9,6 +9,7 @@
 //! | `/healthz`, `/readyz`, `/metrics` | [`observe`] |
 //! | `/auth/v1/*`, `/account/v1/*`, browser `/oauth2/authorize` and `/oauth2/logout` | [`portal_oidc`], off by default |
 //! | `/auth/v1/realms/{realm}/idp/{slug}/*`, `.../saml/{slug}/acs` | [`federation_broker`], off by default |
+//! | `/oauth2/par`, `/oauth2/device_authorization`, `/api/authz/forward-auth`, `/realms/{realm}/scim/v2/*`, SSF and protected-resource metadata | [`platform`], off by default |
 //!
 //! Nothing starts unless everything it needs is in place ([`VerifiedConfig::load`],
 //! [`ServeKeys::load`], [`build_services`]):
@@ -31,8 +32,8 @@
 //! `ImpersonationCaller`, `IntrospectCaller`, `sso_webauthn::Caller`, `sso_pdp::PdpCaller`).
 //! This server installs none of them by default, so every route that needs one answers 401
 //! (or `login_required`), and never guesses. Each stays closed until a host layer supplies it.
-//! There is no XML signature verifier either: a SAML provider keeps the server from starting
-//! unless an embedding program brings one ([`HostPorts::with_saml_verifier`]).
+//! XML signatures of SAML providers are checked against the certificates in the provider
+//! file, unless an embedding program brings its own ([`HostPorts::with_saml_verifier`]).
 //!
 //! # What is off unless asked for
 //!
@@ -53,23 +54,32 @@
 //!   `GET /oauth2/authorize` in place of `sso-oidc` ([`PortalSettings`]);
 //! - `RUSTSSO_EXTERNAL_IDP_ENABLED`: sign-in through external providers, on top of the portal;
 //! - `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`, `RUSTSSO_JWKS_ROTATION_ENABLED` and
-//!   `RUSTSSO_AUDIT_WEBHOOK_URL`: operations of the admin API ([`OpsSettings`]).
+//!   `RUSTSSO_AUDIT_WEBHOOK_URL`: operations of the admin API ([`OpsSettings`]);
+//! - those of [`platform`]: MCP OAuth, forward-auth, rate limits, shared state, the Shared
+//!   Signals transmitter and SCIM provisioning.
 //!
-//! What they hold between two requests (pending consents, sign-ups and external sign-ins,
-//! rotated keys, queued webhook batches) is in the memory of this process: run one instance.
+//! What they hold between two requests (authorization codes, pending consents, sign-ups and
+//! external sign-ins, rotated keys, queued webhook batches) is in the memory of this process:
+//! run one instance, or share it with `RUSTSSO_HA_PG_STORE_ENABLED` ([`shared_state`] says
+//! what stays local).
 //!
 //! The listener speaks plain HTTP and expects a TLS-terminating proxy in front of it.
 
 pub mod admin;
+pub mod db_keys;
 pub mod federation_broker;
 pub mod forward_auth;
 mod keyfile;
 pub mod nhi;
 pub mod observe;
 pub mod ops_runtime;
+pub mod platform;
 pub mod portal_oidc;
 pub mod rate_limit;
 pub mod resource;
+pub mod scim;
+pub mod shared_state;
+pub mod ssf;
 mod wiring;
 
 use std::collections::BTreeSet;
@@ -110,6 +120,7 @@ use self::federation_broker::{
 pub use self::nhi::{ENV_NHI_KEYS_DIR, NHI_KEYS_FILE, NhiKeyRegistry};
 use self::observe::{Metrics, NotReady, Observability, PoolRole, Readiness};
 use self::ops_runtime::{OpsAdminRuntime, build_ops_admin_router};
+pub use self::platform::{Platform, PlatformSettings};
 use self::portal_oidc::{PortalOidcRuntime, build_portal_oidc_router};
 pub use self::resource::{ENV_RESOURCE_SERVERS_DIR, RESOURCE_SERVERS_FILE, ResourceServerRegistry};
 pub use self::wiring::{
@@ -515,6 +526,8 @@ pub struct AppParts {
     pub external_idp: Option<FederationBrokerRuntime>,
     /// Operations of the admin API, if any is turned on: see [`HostPorts::ops`].
     pub ops: Option<OpsAdminRuntime>,
+    /// What v1.2 and v1.3 added, if anything is turned on: see [`HostPorts::platform`].
+    pub platform: Platform,
 }
 
 impl AppParts {
@@ -524,7 +537,8 @@ impl AppParts {
     pub fn admin_router(&self) -> Option<Router> {
         let ops = self.ops.clone().map(build_ops_admin_router);
         let admin = self.admin.clone();
-        admin.map(|state| build_admin_router(state, ops.unwrap_or_default()))
+        let router = admin.map(|state| build_admin_router(state, ops.unwrap_or_default()));
+        router.map(|router| self.platform.limited(router))
     }
 }
 
@@ -546,11 +560,13 @@ pub struct HostPorts {
     pub portal: Option<PortalSettings>,
     /// External identity providers. They need the portal, on the same origin.
     pub external_idp: Option<FederationBrokerConfig>,
-    /// What checks XML signatures. A SAML provider among `external_idp` needs it, and this
-    /// workspace has no implementation, so `rustsso serve` leaves it empty.
+    /// What checks XML signatures instead of `sso_federation::XmlDsigVerifier` with the
+    /// certificates of the provider file. `rustsso serve` leaves it empty.
     pub saml_verifier: Option<Arc<dyn XmlSignatureVerifier>>,
     /// Operations of the admin API and its audit webhook. They need `admin`.
     pub ops: Option<OpsSettings>,
+    /// What v1.2 and v1.3 added, each with a switch of its own.
+    pub platform: PlatformSettings,
 }
 
 /// `None` for a port that is closed; of the ports with secrets only that they are open.
@@ -564,6 +580,7 @@ impl fmt::Debug for HostPorts {
             .field("external_idp", &self.external_idp.as_ref().map(|_| ".."))
             .field("saml_verifier", &self.saml_verifier.as_ref().map(|_| ".."))
             .field("ops", &self.ops.as_ref().map(|_| ".."))
+            .field("platform", &self.platform)
             .finish()
     }
 }
@@ -577,8 +594,8 @@ impl HostPorts {
     ///
     /// A port that is asked for and cannot be opened: see [`NhiKeyRegistry::load`],
     /// [`ResourceServerRegistry::load`], [`AdminSettings::resolve`],
-    /// [`PortalSettings::from_env`], [`FederationBrokerConfig::from_vars`] and
-    /// [`OpsSettings::from_env`].
+    /// [`PortalSettings::from_env`], [`FederationBrokerConfig::from_vars`],
+    /// [`OpsSettings::from_env`] and [`PlatformSettings::resolve`].
     pub fn from_env(realms: &BTreeSet<String>, secrets_dir: &Path) -> Result<Self, ServeError> {
         Ok(Self {
             nhi_keys: NhiKeyRegistry::from_env(realms)?,
@@ -588,6 +605,11 @@ impl HostPorts {
             external_idp: wiring::external_idp_from_env()?,
             saml_verifier: None,
             ops: OpsSettings::from_env()?,
+            platform: PlatformSettings::resolve(
+                |name| std::env::var(name).ok(),
+                realms,
+                secrets_dir,
+            )?,
         })
     }
 
@@ -595,6 +617,13 @@ impl HostPorts {
     #[must_use]
     pub fn with_saml_verifier(mut self, verifier: Arc<dyn XmlSignatureVerifier>) -> Self {
         self.saml_verifier = Some(verifier);
+        self
+    }
+
+    /// With `settings` for what v1.2 and v1.3 added.
+    #[must_use]
+    pub fn with_platform(mut self, settings: PlatformSettings) -> Self {
+        self.platform = settings;
         self
     }
 
@@ -660,7 +689,7 @@ pub async fn build_services_with(
     settings: &ServeSettings,
     config: VerifiedConfig,
     pools: Pools,
-    keys: ServeKeys,
+    mut keys: ServeKeys,
     listen: Option<PgConnectOptions>,
     ports: HostPorts,
 ) -> Result<AppParts, ServeError> {
@@ -687,17 +716,16 @@ pub async fn build_services_with(
     if let Some(registry) = ports.nhi_keys {
         nhi::connect(&mut oidc_config, registry, &pools.realm_admin).await?;
     }
+    let platform = ports.platform;
+    let realm_keys = &mut keys.realms;
+    let shared = platform.share(&pools, &config, &mut oidc_config, realm_keys);
+    let shared = shared.await?;
     let rotated = wiring::key_to_rotate(ports.ops.as_ref(), &config, &keys.realms)?;
     let oidc = OidcState::new(&oidc_config, pools.app.clone(), keys.realms)
         .map_err(|_| ServeError::Component("sso-oidc"))?;
 
-    let webauthn_config = WebAuthnConfig {
-        rp_id: settings.rp_id.clone(),
-        rp_origin: settings.base_url.clone(),
-        rp_name: "rustsso".to_owned(),
-    };
-    let refused = |_| ServeError::Component("sso-webauthn");
-    let re_enrollment = ReEnrollmentKey::new(&keys.re_enrollment).map_err(refused)?;
+    let re_enrollment = ReEnrollmentKey::new(&keys.re_enrollment);
+    let re_enrollment = re_enrollment.map_err(|_| ServeError::Component("sso-webauthn"))?;
     let admin = match ports.admin {
         Some(admin) => {
             let key = re_enrollment.clone();
@@ -708,29 +736,29 @@ pub async fn build_services_with(
         None => None,
     };
     let rotated = rotated.map(|key| (key, oidc.clone()));
-    let (admin, ops) = wiring::build_ops(ports.ops, admin, settings, &pools, rotated).await?;
+    let db_keys = shared.db_keys.clone();
+    let built = wiring::build_ops(ports.ops, admin, settings, &pools, rotated, db_keys);
+    let (admin, ops, rotating) = built.await?;
     let host = wiring::PortalHost {
         settings,
         config: &config,
         pools: &pools,
         oidc: &oidc,
         re_enrollment: &re_enrollment,
+        shared: shared.state.as_ref(),
     };
     let portal = host.build(ports.portal, ports.external_idp, ports.saml_verifier)?;
     let (portal, external_idp) = portal.map_or((None, None), |(portal, idp)| (Some(portal), idp));
-    let webauthn = sso_webauthn::AppState {
-        webauthn: WebAuthnService::new(pools.app.clone(), &webauthn_config, re_enrollment.clone())
-            .map_err(refused)?,
-        recovery: RecoveryService::new(
-            pools.app.clone(),
-            pools.realm_admin.clone(),
-            settings.recovery_cooldown_hours,
-            re_enrollment,
-        )
-        .map_err(refused)?,
-        erasure: ErasureService::new(pools.app.clone()),
+    let host = platform::Host {
+        settings,
+        config: &config,
+        pools: &pools,
+        oidc: &oidc,
+        portal: portal.as_ref(),
+        rotating,
     };
-
+    let platform = host.build(platform, shared)?;
+    let webauthn = passkey_services(settings, &pools, re_enrollment)?;
     let (pdp, invalidations) = decision_services(&pools.app, &keys.subject_digest, listen)?;
 
     Ok(AppParts {
@@ -751,6 +779,30 @@ pub async fn build_services_with(
         portal,
         external_idp,
         ops,
+        platform,
+    })
+}
+
+/// Passkeys, recovery and erasure.
+fn passkey_services(
+    settings: &ServeSettings,
+    pools: &Pools,
+    re_enrollment: ReEnrollmentKey,
+) -> Result<sso_webauthn::AppState, ServeError> {
+    let config = WebAuthnConfig {
+        rp_id: settings.rp_id.clone(),
+        rp_origin: settings.base_url.clone(),
+        rp_name: "rustsso".to_owned(),
+    };
+    let (app, realm_admin) = (pools.app.clone(), pools.realm_admin.clone());
+    let refused = |_| ServeError::Component("sso-webauthn");
+    let webauthn = WebAuthnService::new(app.clone(), &config, re_enrollment.clone());
+    let hours = settings.recovery_cooldown_hours;
+    let recovery = RecoveryService::new(app.clone(), realm_admin, hours, re_enrollment);
+    Ok(sso_webauthn::AppState {
+        webauthn: webauthn.map_err(refused)?,
+        recovery: recovery.map_err(refused)?,
+        erasure: ErasureService::new(app),
     })
 }
 
@@ -813,12 +865,16 @@ pub fn build_app_router(parts: AppParts) -> Router {
         .merge(sso_webauthn::router(parts.webauthn))
         .merge(sso_pdp::router(parts.pdp))
         .merge(sso_federation::router(parts.scim))
+        .merge(parts.platform.routes())
         .merge(probes)
         .fallback(observe::not_found);
     if let Some(registry) = parts.resource_servers {
         app = app.layer(from_fn_with_state(registry, resource::layer));
     }
-    let mut app = app
+    let app = parts.platform.limited(app);
+    let mut app = parts
+        .platform
+        .attached(app)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(from_fn_with_state(observability, observe::layer));
     if let Some(listener) = parts.invalidations {
@@ -931,9 +987,12 @@ pub async fn run(settings: ServeSettings) -> Result<(), ServeError> {
         version = env!("CARGO_PKG_VERSION"),
         "rustsso is serving"
     );
+    // The rate limiter has to know who asks.
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
     let public = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
     let served = match admin {
         Some((listener, router)) => {
+            let router = router.into_make_service_with_connect_info::<SocketAddr>();
             let private = axum::serve(listener, router).with_graceful_shutdown(shutdown_signal());
             tokio::try_join!(public.into_future(), private.into_future()).map(|_| ())
         }

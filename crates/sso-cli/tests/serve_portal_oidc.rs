@@ -344,6 +344,7 @@ impl Host {
         config.signup_modes.insert(realm.clone(), SignupMode::Open);
         let registered = ((realm.clone(), client.clone()), vec![SIGNED_OUT.to_owned()]);
         let parts = PortalOidcParts {
+            shared: None,
             portal,
             oidc: oidc.clone(),
             pool: app,

@@ -74,7 +74,7 @@ const MUTATION_TIMEOUT: &str = "5s";
 
 /// Why a request was refused.
 #[derive(Debug)]
-enum Refusal {
+pub(super) enum Refusal {
     Admin(AdminError),
     Other(StatusCode, &'static str),
 }
@@ -112,10 +112,10 @@ impl IntoResponse for Refusal {
     }
 }
 
-type Answer = Result<Json<Value>, Refusal>;
+pub(super) type Answer = Result<Json<Value>, Refusal>;
 
 /// What `sso-webauthn` refused, by its own status and code; 503 for what is not the caller's.
-fn passkey_refusal(err: &sso_webauthn::Error) -> Refusal {
+pub(super) fn passkey_refusal(err: &sso_webauthn::Error) -> Refusal {
     let (status, code) = err.status_and_code();
     if status.is_server_error() {
         tracing::error!(error = %err, "a change of an operator's own credentials failed");
@@ -228,12 +228,12 @@ const ATTESTATION_MEMBERS: [&str; 6] = [
 ];
 
 /// The members of a JSON object body.
-struct Members(Map<String, Value>);
+pub(super) struct Members(pub(super) Map<String, Value>);
 
 impl Members {
     /// The members of `body`, which names none but `allowed`, and says nothing twice at any
     /// depth. An empty body has none. Not from an array, nor from anything else but an object.
-    fn of(body: &[u8], allowed: &[&str]) -> Result<Self, AdminError> {
+    pub(super) fn of(body: &[u8], allowed: &[&str]) -> Result<Self, AdminError> {
         if body.is_empty() {
             return Ok(Self(Map::new()));
         }
@@ -248,7 +248,7 @@ impl Members {
     }
 
     /// The string `key` is, or `None` if the body does not name it.
-    fn text(&mut self, key: &str) -> Result<Option<String>, AdminError> {
+    pub(super) fn text(&mut self, key: &str) -> Result<Option<String>, AdminError> {
         match self.0.remove(key) {
             None => Ok(None),
             Some(Value::String(text)) => Ok(Some(text)),
@@ -256,8 +256,25 @@ impl Members {
         }
     }
 
+    /// The `challenge_id` and the `credential` of a registration answer.
+    pub(super) fn registration(
+        &mut self,
+    ) -> Result<(Uuid, RegisterPublicKeyCredential), AdminError> {
+        let challenge_id = self.text("challenge_id")?;
+        let challenge_id = challenge_id.and_then(|id| Uuid::try_parse(&id).ok());
+        // Nothing webauthn-rs would silently pass over: its types ignore what they do not know.
+        let credential = self.0.remove("credential").filter(|credential| {
+            names_only(Some(credential), &CREDENTIAL_MEMBERS)
+                && names_only(credential.get("response"), &ATTESTATION_MEMBERS)
+        });
+        let credential = credential.and_then(|credential| serde_json::from_value(credential).ok());
+        challenge_id
+            .zip(credential)
+            .ok_or(AdminError::InvalidRequest)
+    }
+
     /// The label of a passkey: trimmed, empty if the body names none.
-    fn label(&mut self) -> Result<String, AdminError> {
+    pub(super) fn label(&mut self) -> Result<String, AdminError> {
         let label = self.text("label")?.unwrap_or_default();
         let label = label.trim();
         if label.chars().count() > MAX_LABEL_CHARS || label.chars().any(char::is_control) {
@@ -267,7 +284,7 @@ impl Members {
     }
 }
 
-fn rfc3339(at: OffsetDateTime) -> Result<String, AdminError> {
+pub(super) fn rfc3339(at: OffsetDateTime) -> Result<String, AdminError> {
     at.format(&Rfc3339).map_err(|_| AdminError::Unavailable)
 }
 
@@ -458,19 +475,7 @@ async fn register_finish(
     let session_version = step_up(&state, &principal).await?;
     let mut members = Members::of(&body, &["challenge_id", "label", "credential"])?;
     let label = members.label()?;
-    let challenge_id = members.text("challenge_id")?;
-    let challenge_id = challenge_id.and_then(|id| Uuid::try_parse(&id).ok());
-    // Nothing webauthn-rs would silently pass over: its types ignore what they do not know.
-    let credential = members.0.remove("credential").filter(|credential| {
-        names_only(Some(credential), &CREDENTIAL_MEMBERS)
-            && names_only(credential.get("response"), &ATTESTATION_MEMBERS)
-    });
-    let credential = credential.and_then(|credential| {
-        serde_json::from_value::<RegisterPublicKeyCredential>(credential).ok()
-    });
-    let (Some(challenge_id), Some(credential)) = (challenge_id, credential) else {
-        return Err(AdminError::InvalidRequest.into());
-    };
+    let (challenge_id, credential) = members.registration()?;
     let authority = EnrollmentAuthority::Session { session_version };
     let (realm, sub) = (principal.realm.as_str(), principal.sub);
     let passkeys = &state.inner.webauthn;

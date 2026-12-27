@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sso_domain::RealmId;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -22,11 +22,12 @@ use crate::state::AuthenticatedSession;
 /// The host keeps it (cookie, session table) and hands it to the engine on every request;
 /// the engine adds a relying party to [`Self::active_rp_clients`] when it issues that
 /// client a code, and the host stores the session again.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserSsoSession {
     /// Opaque and unguessable. Becomes `sid` in ID tokens and Logout Tokens.
     pub session_id: String,
     /// A session of another realm than the request path is no session (`SEC-01`).
+    #[serde(with = "realm_text")]
     pub realm_id: RealmId,
     pub subject_id: Uuid,
     /// `subjects.session_version` when the session was established. Once the stored version
@@ -39,10 +40,26 @@ pub struct BrowserSsoSession {
     /// The authentication context class reached, if the host tracks one.
     pub acr: Option<String>,
     /// When the user last actively authenticated.
+    #[serde(with = "time::serde::timestamp::microseconds")]
     pub auth_time: OffsetDateTime,
+    #[serde(with = "time::serde::timestamp::microseconds")]
     pub expires_at: OffsetDateTime,
     /// Client ids of the relying parties this session signed in to: who is told at logout.
     pub active_rp_clients: BTreeSet<String>,
+}
+
+/// A [`RealmId`] as its text, checked again when it is read.
+mod realm_text {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use sso_domain::RealmId;
+
+    pub(super) fn serialize<S: Serializer>(realm: &RealmId, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(realm.as_str())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<RealmId, D::Error> {
+        RealmId::new(String::deserialize(from)?).map_err(D::Error::custom)
+    }
 }
 
 impl BrowserSsoSession {
@@ -141,7 +158,7 @@ pub struct LoginPrompt {
 }
 
 /// What to ask the user, and the proof that it was asked for exactly this request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsentPrompt {
     pub client_id: String,
     /// Where the code goes if the user agrees: the client's registered redirect URI.
@@ -149,7 +166,7 @@ pub struct ConsentPrompt {
     /// The requested scopes, sorted.
     pub scopes: Vec<String>,
     /// The API the client wants to use them at, if it is not its own (RFC 8707).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
     /// Goes back with the approval (a hidden form field): a MAC over the session and the
     /// request, so an approval can only ever be spent on the request it was shown for.

@@ -67,6 +67,11 @@ pub struct OidcConfig {
     /// Delay before the second delivery attempt of a logout token; doubled for each
     /// further attempt.
     pub logout_retry_backoff: std::time::Duration,
+    /// Pushed authorization requests, the device flow, `resource` and `DPoP`. `false`: their
+    /// routes are not mounted, discovery does not name them, and a request that uses one of
+    /// them is answered as by a provider that never heard of it. What was bound to a key or
+    /// a resource while they were on stays bound.
+    pub extensions: bool,
     /// How far a user's authority may be delegated by token exchange.
     pub delegation: DelegationLimits,
     /// Takes `http` resource indicators (RFC 8707) that name this machine. For tests.
@@ -77,6 +82,11 @@ pub struct OidcConfig {
     pub dpop_replay_store: Option<Arc<dyn JtiReplayStore>>,
     /// Keeps pushed authorization requests. `None`: in this process.
     pub pushed_request_store: Option<Arc<dyn PushedAuthRequestStore>>,
+    /// Keeps authorization codes, besides this process. `None`: only here, so the instance
+    /// that issued a code has to redeem it. The store is given the SHA-256 of a code, as a
+    /// `request_uri` no pushed request has. Set [`Self::dpop_replay_store`] with it: a login
+    /// that answered a prompt is claimed there, so that it answers no second one.
+    pub code_store: Option<Arc<dyn PushedAuthRequestStore>>,
     /// Keeps device authorizations. `None`: in this process.
     pub device_store: Option<Arc<dyn DeviceAuthStore>>,
     /// The host's page where a user enters a device's code. `None`: no device flow.
@@ -98,10 +108,12 @@ impl OidcConfig {
             nhi_keys: None,
             logout_dispatcher: None,
             logout_retry_backoff: std::time::Duration::from_millis(500),
+            extensions: true,
             delegation: DelegationLimits::default(),
             allow_loopback_resources: false,
             dpop_replay_store: None,
             pushed_request_store: None,
+            code_store: None,
             device_store: None,
             device_verification_uri: None,
         }
@@ -241,12 +253,12 @@ pub(crate) struct Realm {
     logout_signing: RwLock<HashMap<String, SigningKey>>,
 }
 
-#[cfg(test)]
 impl Realm {
     /// A copy of the logout signing key that goes with the ring's active key.
     pub(crate) fn logout_signing_key(&self) -> Option<SigningKey> {
-        let ring = self.ring.read().unwrap();
-        let keys = self.logout_signing.read().unwrap();
+        let ring = self.ring.read().unwrap_or_else(PoisonError::into_inner);
+        let keys = self.logout_signing.read();
+        let keys = keys.unwrap_or_else(PoisonError::into_inner);
         let key = keys.get(ring.active_kid()?)?;
         SigningKey::from_pkcs8_der(key.kid(), key.algorithm(), key.expose_pkcs8_der()).ok()
     }
@@ -262,10 +274,12 @@ pub(crate) struct Inner {
     jti_replays: Option<Arc<dyn JtiReplayStore>>,
     logout_dispatcher: Option<Arc<dyn LogoutDispatcher>>,
     logout_retry_backoff: std::time::Duration,
+    pub(crate) extensions: bool,
     pub(crate) delegation: DelegationLimits,
     pub(crate) allow_loopback_resources: bool,
     pub(crate) dpop_replays: Arc<dyn JtiReplayStore>,
     pub(crate) pushed_requests: Arc<dyn PushedAuthRequestStore>,
+    pub(crate) shared_codes: Option<Arc<dyn PushedAuthRequestStore>>,
     pub(crate) device_requests: Arc<dyn DeviceAuthStore>,
     pub(crate) device_verification_uri: Option<String>,
 }
@@ -345,10 +359,12 @@ impl OidcState {
             jti_replays: config.jti_replay_store.clone(),
             logout_dispatcher: config.logout_dispatcher.clone(),
             logout_retry_backoff: config.logout_retry_backoff,
+            extensions: config.extensions,
             delegation: config.delegation,
             allow_loopback_resources: config.allow_loopback_resources,
             dpop_replays,
             pushed_requests: pushed_requests.unwrap_or_else(|| in_memory.clone()),
+            shared_codes: config.code_store.clone(),
             device_requests: device_requests.unwrap_or(in_memory),
             device_verification_uri: config.device_verification_uri.clone(),
         })))
@@ -364,6 +380,14 @@ impl OidcState {
     #[must_use]
     pub fn key_ring(&self, realm: &str) -> Option<&RwLock<JwksKeyRing>> {
         self.0.realms.get(realm).map(|realm| &realm.ring)
+    }
+
+    /// A copy of the key `realm` signs with now, for tokens this crate does not issue (a
+    /// security event token) and that the same `jwks.json` has to verify. `None` for a realm
+    /// that is not served or was given no [`RealmKeys::logout_signing`].
+    #[must_use]
+    pub fn active_signing_key(&self, realm: &str) -> Option<SigningKey> {
+        self.0.realms.get(realm)?.logout_signing_key()
     }
 
     /// Verifies an access token issued by `realm` for `audience`, without the database.

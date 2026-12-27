@@ -483,8 +483,10 @@ pub struct SsfTransmitterMetadata {
     issuer: String,
     jwks_uri: String,
     delivery_methods_supported: [&'static str; 1],
-    configuration_endpoint: String,
-    verification_endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    configuration_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_endpoint: Option<String>,
 }
 
 impl SsfTransmitterMetadata {
@@ -498,12 +500,23 @@ impl SsfTransmitterMetadata {
         configuration_endpoint: &str,
         verification_endpoint: &str,
     ) -> Result<Self, SsfError> {
-        for url in [
-            issuer,
-            jwks_uri,
-            configuration_endpoint,
-            verification_endpoint,
-        ] {
+        for url in [configuration_endpoint, verification_endpoint] {
+            require_https("metadata URLs must be plain https URLs", url)?;
+        }
+        Ok(Self {
+            configuration_endpoint: Some(configuration_endpoint.to_owned()),
+            verification_endpoint: Some(verification_endpoint.to_owned()),
+            ..Self::without_management(issuer, jwks_uri)?
+        })
+    }
+
+    /// Metadata of a transmitter whose streams its operator configures: it names no endpoint
+    /// a receiver could manage or verify a stream at.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn without_management(issuer: &str, jwks_uri: &str) -> Result<Self, SsfError> {
+        for url in [issuer, jwks_uri] {
             require_https("metadata URLs must be plain https URLs", url)?;
         }
         Ok(Self {
@@ -511,8 +524,8 @@ impl SsfTransmitterMetadata {
             issuer: issuer.to_owned(),
             jwks_uri: jwks_uri.to_owned(),
             delivery_methods_supported: ["urn:ietf:rfc:8935"],
-            configuration_endpoint: configuration_endpoint.to_owned(),
-            verification_endpoint: verification_endpoint.to_owned(),
+            configuration_endpoint: None,
+            verification_endpoint: None,
         })
     }
 

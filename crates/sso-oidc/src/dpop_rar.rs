@@ -199,6 +199,9 @@ impl OidcState {
         uri: &str,
         now: OffsetDateTime,
     ) -> Result<Option<String>, OAuthError> {
+        if !self.inner().extensions {
+            return Ok(None);
+        }
         let mut proofs = headers.get_all("dpop").iter();
         let Some(proof) = proofs.next() else {
             return Ok(None);

@@ -100,6 +100,20 @@ fn read_unless(
     Ok(content)
 }
 
+/// The configuration file at the absolute `path`, by the rules of [`read_plain`]: at most
+/// 64 KiB, mode `0600` or `0400`, and no component of its path is a symbolic link.
+///
+/// # Errors
+///
+/// As [`read`].
+pub(super) fn read_config(path: &Path) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    let path = path.to_str().and_then(|path| path.strip_prefix('/'));
+    let path = path.filter(|path| !path.split('/').any(|part| part == ".."));
+    let path = path.ok_or("it must be an absolute path without `..`")?;
+    // From the root on, each component is opened relative to the one before, following none.
+    read_plain(Path::new("/"), path)
+}
+
 /// Without a way to check who can read a key file, no key file is used.
 #[cfg(not(unix))]
 pub(super) fn read(_dir: &Path, _file: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {

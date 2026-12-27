@@ -61,14 +61,14 @@ const REQUEST_APPROVED: &str = "admin.policy_request.approved";
 
 /// Why a mutation was refused.
 #[derive(Debug)]
-enum Refusal {
+pub(super) enum Refusal {
     Admin(AdminError),
     Other(StatusCode, &'static str),
 }
 
-const NOT_FOUND: Refusal = Refusal::Other(StatusCode::NOT_FOUND, "not_found");
+pub(super) const NOT_FOUND: Refusal = Refusal::Other(StatusCode::NOT_FOUND, "not_found");
 
-const fn conflict(code: &'static str) -> Refusal {
+pub(super) const fn conflict(code: &'static str) -> Refusal {
     Refusal::Other(StatusCode::CONFLICT, code)
 }
 
@@ -87,7 +87,7 @@ impl IntoResponse for Refusal {
     }
 }
 
-type Answer = Result<Json<Value>, Refusal>;
+pub(super) type Answer = Result<Json<Value>, Refusal>;
 
 /// What the request itself must show before the database is asked: the operator's realm,
 /// `permission`, and a fresh user verification.
@@ -102,7 +102,7 @@ fn gate(principal: &AdminPrincipal, realm: &str, permission: &str) -> Result<(),
 }
 
 /// The id `text` spells the one way an answer of this API spells it: lower case, hyphenated.
-fn strict_uuid(text: &str) -> Result<Uuid, AdminError> {
+pub(super) fn strict_uuid(text: &str) -> Result<Uuid, AdminError> {
     let id = Uuid::try_parse(text).ok();
     let id = id.filter(|id| id.as_hyphenated().to_string() == text);
     id.ok_or(AdminError::InvalidRequest)
@@ -113,7 +113,7 @@ fn strict_uuid(text: &str) -> Result<Uuid, AdminError> {
 /// unrevoked, its subject active and at the session's `session_version`, the user
 /// verification fresh, and `permission` held in a live membership of an active tenant.
 /// All of those rows stay locked `FOR SHARE` until the transaction ends.
-async fn live_tx(
+pub(super) async fn live_tx(
     state: &AdminState,
     principal: &AdminPrincipal,
     permission: &str,
@@ -167,7 +167,7 @@ async fn live_tx(
 }
 
 /// Appends the event of a change `principal` made to the transaction that makes it.
-async fn audit(
+pub(super) async fn audit(
     conn: &mut PgConnection,
     principal: &AdminPrincipal,
     event_type: &str,
@@ -187,7 +187,7 @@ async fn audit(
     append_audit_event(conn, &event).await
 }
 
-fn rfc3339(at: OffsetDateTime) -> Result<String, AdminError> {
+pub(super) fn rfc3339(at: OffsetDateTime) -> Result<String, AdminError> {
     at.format(&Rfc3339).map_err(|_| AdminError::Unavailable)
 }
 

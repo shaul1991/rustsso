@@ -128,6 +128,41 @@ impl<'t> PgScimStore<'t> {
         .await?)
     }
 
+    /// How many users [`Self::list_users`] would page through.
+    pub async fn count_users(
+        &mut self,
+        id: Option<Uuid>,
+        external_id: Option<&str>,
+    ) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) \
+             FROM identities i JOIN subjects s ON s.realm_id = i.realm_id AND s.sub = i.sub \
+             WHERE i.realm_id = app_realm_id() AND i.provider = $1 AND s.status <> 'deleted' \
+               AND ($2::uuid IS NULL OR i.sub = $2) \
+               AND ($3::text IS NULL OR i.provider_sub = $3)",
+        )
+        .bind(&self.provider)
+        .bind(id)
+        .bind(external_id)
+        .fetch_one(&mut *self.conn)
+        .await?)
+    }
+
+    /// Whether every one of `ids` is a user of this provider that was not erased.
+    pub async fn has_users(&mut self, ids: &[Uuid]) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM unnest($2::uuid[]) AS wanted WHERE NOT EXISTS ( \
+                 SELECT 1 FROM identities i \
+                 JOIN subjects s ON s.realm_id = i.realm_id AND s.sub = i.sub \
+                 WHERE i.realm_id = app_realm_id() AND i.provider = $1 AND i.sub = wanted \
+                   AND s.status <> 'deleted'))",
+        )
+        .bind(&self.provider)
+        .bind(ids)
+        .fetch_one(&mut *self.conn)
+        .await?)
+    }
+
     /// Sets `active`; `DELETE` is `false`. Deactivating suspends the subject, ends all its
     /// sessions, revokes its refresh tokens and, for good, the machine identities it owns.
     /// Repeating a call changes nothing.
@@ -201,15 +236,39 @@ impl<'t> PgScimStore<'t> {
 
     /// A page of the live groups, ordered by name. `offset` is `startIndex - 1`.
     pub async fn list_groups(&mut self, offset: u32, limit: u32) -> Result<Vec<ScimGroup>> {
-        Ok(sqlx::query_as(
-            "SELECT id, external_id, display_name, active, created_at, updated_at \
-             FROM scim_groups WHERE realm_id = app_realm_id() AND active \
-             ORDER BY display_name OFFSET $1 LIMIT $2",
-        )
-        .bind(i64::from(offset))
-        .bind(i64::from(limit))
-        .fetch_all(&mut *self.conn)
-        .await?)
+        Ok(self.find_groups(None, None, offset, limit).await?.0)
+    }
+
+    /// [`Self::list_groups`] with this `displayName` or `externalId`, if one is given, and how
+    /// many there are on all pages.
+    pub async fn find_groups(
+        &mut self,
+        display_name: Option<&str>,
+        external_id: Option<&str>,
+        offset: u32,
+        limit: u32,
+    ) -> Result<(Vec<ScimGroup>, i64)> {
+        let wanted = "FROM scim_groups WHERE realm_id = app_realm_id() AND active \
+                        AND ($1::text IS NULL OR display_name = $1) \
+                        AND ($2::text IS NULL OR external_id = $2)";
+        let page = format!(
+            "SELECT id, external_id, display_name, active, created_at, updated_at {wanted} \
+             ORDER BY display_name OFFSET $3 LIMIT $4"
+        );
+        let page = sqlx::query_as(sqlx::AssertSqlSafe(page))
+            .bind(display_name)
+            .bind(external_id)
+            .bind(i64::from(offset))
+            .bind(i64::from(limit))
+            .fetch_all(&mut *self.conn)
+            .await?;
+        let total = sqlx::AssertSqlSafe(format!("SELECT count(*) {wanted}"));
+        let total = sqlx::query_scalar(total)
+            .bind(display_name)
+            .bind(external_id)
+            .fetch_one(&mut *self.conn)
+            .await?;
+        Ok((page, total))
     }
 
     /// Replaces the name and `externalId` of a live group. The name of a deleted group is a

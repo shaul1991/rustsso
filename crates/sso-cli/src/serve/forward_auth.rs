@@ -138,6 +138,14 @@ pub struct ForwardAuthConfig {
 #[error("invalid forward-auth configuration: {0}")]
 pub struct ForwardAuthConfigError(&'static str);
 
+impl ForwardAuthConfigError {
+    /// What is wrong, without the value.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        self.0
+    }
+}
+
 /// Everything the gateway works with. Cheap to clone.
 #[derive(Clone)]
 pub struct ForwardAuthState {

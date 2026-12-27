@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use sso_crypto::hash::sha256;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -68,7 +69,7 @@ pub struct SamlProviderConfig {
 }
 
 /// What a request id stands for until its response redeems it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSamlRequest {
     realm_id: String,
     provider_id: String,

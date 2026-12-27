@@ -271,7 +271,8 @@ impl PgSigningKeyStore {
         // A second active key, like a second use of the kid, violates a unique index.
         sqlx::query(
             "INSERT INTO realm_signing_keys \
-                 (realm_id, kid, algorithm, public_jwk, encrypted_pkcs8, nonce, key_version, state) \
+                 (realm_id, kid, algorithm, public_jwk, encrypted_pkcs8, nonce, \
+                  key_version, state) \
              VALUES (app_realm_id(), $1, $2, $3, $4, $5, $6, 'active')",
         )
         .bind(key.kid)
@@ -279,8 +280,9 @@ impl PgSigningKeyStore {
         .bind(key.public_jwk)
         .bind(ciphertext)
         .bind(nonce.as_slice())
-        .bind(kek.version).run(&mut tx)
-.await?;
+        .bind(kek.version)
+        .run(&mut tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }

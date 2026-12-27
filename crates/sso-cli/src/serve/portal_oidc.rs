@@ -7,7 +7,8 @@
 //! routes on the portal origin. `authorize` replaces, and cannot be merged with, the engine's.
 //!
 //! `sso_oidc` decides: a browser is only ever sent to the portal origin or to an address the
-//! engine validated. Pending consents, like the engine's codes, live in this process.
+//! engine validated. Pending consents, like the engine's codes, live in this process unless
+//! [`PortalOidcParts::shared`] keeps them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration as StdDuration;
 
 use aws_lc_rs::{hmac, rand};
-use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, COOKIE, LOCATION, REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
@@ -25,10 +26,12 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use sso_crypto::hash::{constant_time_eq, sha256};
@@ -39,7 +42,10 @@ use sso_oidc::{
     LogoutDeliveryStatus, LogoutDispatchError, LogoutPost, LogoutTarget, LogoutTransport,
     OAuthError, OidcState,
 };
-use sso_storage::{AuditOutcome, NewAuditEvent, StorageError, append_audit_event, begin_realm_tx};
+use sso_storage::{
+    AuditOutcome, EphemeralNamespace, NewAuditEvent, StorageError, append_audit_event,
+    begin_realm_tx,
+};
 use sso_webauthn::{TotpKeyring, TotpService};
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -49,10 +55,12 @@ use uuid::Uuid;
 use webauthn_rs::prelude::Url;
 
 use super::admin::ENV_TOTP_ENCRYPTION_KEY;
+use super::rate_limit::{MemoryRateLimitStore, RateDecision, RateLimit, RateLimitStore as _};
+use super::shared_state::{Name, SharedState};
 use super::{ServeError, keyfile};
 use crate::portal::{
     COOKIE_NAME, ConsentDecision, ConsentFuture, ConsentRequest, ConsentStore, PortalConfig,
-    PortalError, PortalState, SignupMode, build_portal_router,
+    PortalError, PortalState, SignupMode, behind_the_session, build_portal_router, strict,
 };
 
 /// Set to `true`, turns the portal on.
@@ -130,7 +138,7 @@ impl fmt::Debug for PortalOidcConfig {
 }
 
 /// The 32 bytes `text` spells in hex or base64url, as the admin API reads the TOTP key.
-fn key32(text: &str) -> Option<[u8; 32]> {
+pub(super) fn key32(text: &str) -> Option<[u8; 32]> {
     let bytes: Vec<u8> = if text.len() == 64 {
         let digit = |b: &u8| char::from(*b).to_digit(16);
         let byte = |pair: &[u8]| u8::try_from(digit(&pair[0])? << 4 | digit(&pair[1])?).ok();
@@ -242,6 +250,8 @@ pub struct PortalOidcParts {
     pub post_logout_redirect_uris: PostLogoutRedirectUris,
     /// [`BackchannelLogoutDispatcher::new`] over an [`HttpsLogoutTransport`].
     pub dispatcher: BackchannelLogoutDispatcher,
+    /// Keeps pending consents, if instances share them.
+    pub shared: Option<SharedState>,
 }
 
 /// Everything [`build_portal_oidc_router`] works with.
@@ -305,6 +315,7 @@ impl PortalOidcRuntime {
             oidc: parts.oidc.clone(),
             key: hmac::Key::new(hmac::HMAC_SHA256, &consent_key),
             pending: Mutex::default(),
+            shared: parts.shared,
         });
         portal.portal_origin = origin.origin().ascii_serialization();
         portal.loopback_dev = config.loopback_dev;
@@ -326,6 +337,12 @@ impl PortalOidcRuntime {
             portal: portal.map_err(|_| ServeError::Component("the portal"))?,
             inner: Arc::new(inner),
         })
+    }
+
+    /// The origin of the portal pages.
+    #[must_use]
+    pub fn origin(&self) -> String {
+        self.inner.origin.origin().ascii_serialization()
     }
 }
 
@@ -406,6 +423,7 @@ impl Live {
 }
 
 /// An authorization request that waits for the user's answer.
+#[derive(Serialize, Deserialize)]
 struct PendingConsent {
     token_hash: [u8; 32],
     pairs: Pairs,
@@ -426,6 +444,14 @@ pub struct OidcConsentStoreBridge {
     key: hmac::Key,
     /// By consent id.
     pending: Mutex<HashMap<String, PendingConsent>>,
+    /// Holds them instead, for every instance.
+    shared: Option<SharedState>,
+}
+
+/// Where the consent `id` is in the shared state.
+fn consent_name(id: &str) -> Name<'static> {
+    let digest = sha256(id.as_bytes());
+    (EphemeralNamespace::Consent, "consent", digest)
 }
 
 impl OidcConsentStoreBridge {
@@ -442,13 +468,25 @@ impl OidcConsentStoreBridge {
 
     /// Keeps `pairs` until the user answers `prompt`; returns the consent id. `None` if there
     /// is no room, or no randomness.
-    fn hold(&self, browser: &Browser, sub: Uuid, asked: (Pairs, ConsentPrompt)) -> Option<String> {
+    async fn hold(
+        &self,
+        browser: &Browser,
+        sub: Uuid,
+        asked: (Pairs, ConsentPrompt),
+    ) -> Option<String> {
         let ((pairs, prompt), now) = (asked, OffsetDateTime::now_utc());
         let mut nonce = [0_u8; 16];
         rand::fill(&mut nonce).ok()?;
         let tag = self.tag(browser, sub, &nonce);
         let id = URL_SAFE_NO_PAD.encode([nonce.as_slice(), tag.as_ref()].concat());
         let token_hash = browser.token_hash;
+        if let Some(shared) = &self.shared {
+            let expires_at = prompt.expires_at;
+            #[rustfmt::skip]
+            let consent = json!(PendingConsent { token_hash, pairs, prompt });
+            let held = shared.put(&browser.realm, consent_name(&id), &consent, expires_at);
+            return held.await.ok().filter(|stored| *stored).map(|_| id);
+        }
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.retain(|_, consent| now < consent.prompt.expires_at);
         let own = |consent: &&PendingConsent| consent.token_hash == token_hash;
@@ -472,21 +510,31 @@ impl OidcConsentStoreBridge {
         constant_time_eq(tag.as_ref(), presented).then_some(browser)
     }
 
-    fn look(&self, sub: Uuid, id: &str) -> Option<ConsentRequest> {
-        self.addressed(sub, id)?;
-        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        let prompt = &pending.get(id)?.prompt;
+    async fn look(&self, sub: Uuid, id: &str) -> Option<ConsentRequest> {
+        let browser = self.addressed(sub, id)?;
+        let prompt = if let Some(shared) = &self.shared {
+            let consent = shared.look(&browser.realm, consent_name(id)).await.ok()??;
+            let consent: PendingConsent = serde_json::from_value(consent).ok()?;
+            consent.prompt
+        } else {
+            let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            pending.get(id)?.prompt.clone()
+        };
         (OffsetDateTime::now_utc() < prompt.expires_at).then(|| ConsentRequest {
-            client_id: prompt.client_id.clone(),
             // The registry keeps no display name.
             client_name: prompt.client_id.clone(),
-            requested_scopes: prompt.scopes.clone(),
+            client_id: prompt.client_id,
+            requested_scopes: prompt.scopes,
         })
     }
 
     /// Takes the request `id` out, so that no second decision finds it.
-    fn spend(&self, sub: Uuid, id: &str) -> Option<(Browser, PendingConsent)> {
+    async fn spend(&self, sub: Uuid, id: &str) -> Option<(Browser, PendingConsent)> {
         let browser = self.addressed(sub, id)?;
+        if let Some(shared) = &self.shared {
+            let consent = shared.take(&browser.realm, consent_name(id)).await.ok()??;
+            return Some((browser, serde_json::from_value(consent).ok()?));
+        }
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         Some((browser, pending.remove(id)?))
     }
@@ -497,7 +545,7 @@ impl OidcConsentStoreBridge {
         (sub, id): (Uuid, &str),
         decision: &ConsentDecision,
     ) -> Result<Option<String>, StorageError> {
-        let Some((browser, consent)) = self.spend(sub, id) else {
+        let Some((browser, consent)) = self.spend(sub, id).await else {
             return Ok(None);
         };
         // The row stays locked until the portal commits: a sign-out waits, or came first.
@@ -557,7 +605,7 @@ impl ConsentStore for OidcConsentStoreBridge {
         sub: Uuid,
         id: &'a str,
     ) -> ConsentFuture<'a, Option<ConsentRequest>> {
-        Box::pin(async move { Ok(self.look(sub, id)) })
+        Box::pin(async move { Ok(self.look(sub, id).await) })
     }
 
     fn decide<'a>(
@@ -582,6 +630,7 @@ fn refused(error: OAuthError) -> PortalError {
 }
 
 const NOT_FOUND: PortalError = PortalError(StatusCode::NOT_FOUND, "not_found");
+const SIGNED_OUT: PortalError = PortalError(StatusCode::UNAUTHORIZED, "unauthenticated");
 const INVALID: PortalError = PortalError(StatusCode::BAD_REQUEST, "invalid_request");
 const BUSY: PortalError = PortalError(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
 
@@ -757,7 +806,7 @@ async fn authorize(State(rt): Rt, (Path(realm), headers, uri): Asked) -> Reply {
             Ok(see_other(location.as_str()))
         }
         (AuthorizeStep::RequireConsent(prompt), Some((browser, live))) => {
-            let id = rt.consents.hold(&browser, live.sub, (pairs, prompt));
+            let id = rt.consents.hold(&browser, live.sub, (pairs, prompt)).await;
             let page = rt.page("/consent", &[("consent_id", &id.ok_or(BUSY)?)]);
             Ok(see_other(page.as_str()))
         }
@@ -850,6 +899,94 @@ pub fn build_portal_oidc_router(state: PortalOidcRuntime) -> Router {
         .reset_fallback()
         .layer(from_fn_with_state(state, name_browser))
         .merge(browser)
+}
+
+/// How often one session may look up or answer a device code: a user mistypes one, and does
+/// not try out many.
+const DEVICE_TRIES: RateLimit = RateLimit::new(20, 300);
+
+type Device = State<(Arc<Inner>, Arc<MemoryRateLimitStore>)>;
+
+#[derive(Deserialize)]
+struct DeviceQuery {
+    user_code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceAnswer {
+    user_code: String,
+    approve: bool,
+}
+
+/// The session of `headers` in `realm`, if it has tries left.
+async fn may_answer(
+    State((rt, tries)): &Device,
+    realm: &str,
+    headers: &HeaderMap,
+) -> Reply<BrowserSsoSession> {
+    let realm_id = rt.realm(realm)?;
+    let (_, live) = rt.signed_in(realm, headers).await?.ok_or(SIGNED_OUT)?;
+    let counted = tries.hit(&live.id.to_string(), DEVICE_TRIES).await;
+    match counted.map_err(|_| BUSY)? {
+        RateDecision::Allowed => Ok(live.sso(realm_id)),
+        RateDecision::Limited { .. } => {
+            Err(PortalError(StatusCode::TOO_MANY_REQUESTS, "rate_limited"))
+        }
+    }
+}
+
+/// `GET /auth/v1/realms/{realm}/device?user_code=`: what the device with this code asks for.
+/// `404` for a code that is wrong, expired or answered.
+async fn device_request(
+    state: Device,
+    Path(realm): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Reply {
+    let session = may_answer(&state, &realm, &headers).await?;
+    let Query(query): Query<DeviceQuery> = Query::try_from_uri(&uri).map_err(|_| INVALID)?;
+    let now = OffsetDateTime::now_utc();
+    let oidc = &state.0.0.oidc;
+    let asked = oidc.device_request(session.realm_id.as_str(), &query.user_code, now);
+    let asked = asked.await.map_err(refused)?.ok_or(NOT_FOUND)?;
+    let scopes: Vec<&str> = asked.scope.split(' ').collect();
+    let left = (asked.expires_at - now).whole_seconds();
+    let body = json!({
+        "user_code": asked.user_code, "client_id": asked.client_id, "requested_scopes": scopes,
+        "resource": asked.resource, "expires_in": left,
+    });
+    Ok(Json(body).into_response())
+}
+
+/// `POST /auth/v1/realms/{realm}/device` with `user_code` and `approve`: the signed-in user's
+/// answer, `204`. The engine judges the session and the client as at `/authorize`.
+async fn answer_device(
+    state: Device,
+    Path(realm): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Reply {
+    let mut session = may_answer(&state, &realm, &headers).await?;
+    let answer: DeviceAnswer = strict(&body)?;
+    let (oidc, now) = (&state.0.0.oidc, OffsetDateTime::now_utc());
+    let (code, approve) = (answer.user_code.as_str(), answer.approve);
+    let decided = oidc.decide_device(&realm, code, &mut session, approve, now);
+    decided.await.map_err(refused)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// What the page behind the `verification_uri` of the device flow (RFC 8628) works with. It
+/// is behind the session of the portal, its origin and its CSRF token.
+pub fn build_device_router(state: &PortalOidcRuntime) -> Router {
+    let tries = Arc::new(MemoryRateLimitStore::default());
+    let routes = Router::new()
+        .route(
+            "/auth/v1/realms/{realm}/device",
+            get(device_request).post(answer_device),
+        )
+        .with_state((Arc::clone(&state.inner), tries));
+    behind_the_session(state.portal.clone(), routes)
 }
 
 /// Carries Logout Tokens over TLS, verified against the Mozilla roots.

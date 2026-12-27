@@ -33,6 +33,17 @@ pub enum EphemeralNamespace {
     DpopJti,
 }
 
+/// What [`PgEphemeralStore::update`] makes of an entry.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EphemeralStep {
+    /// Nothing changes.
+    Keep,
+    /// The entry has this payload from now on, until it expires as before.
+    Replace(Value),
+    /// The entry is consumed.
+    Spend,
+}
+
 /// `ephemeral_state_entries`: entries that expire and are consumed at most once.
 ///
 /// Keys are stored as they are passed: pass the digest of a secret, never the secret.
@@ -112,6 +123,50 @@ impl PgEphemeralStore {
         .await?;
         tx.commit().await?;
         Ok(payload)
+    }
+
+    /// Changes a live entry in one atomic step: `change` is given the payload, with the row
+    /// locked, and says what becomes of the entry. `None` if there is no live entry.
+    pub async fn update<T: Send>(
+        &self,
+        realm_id: &str,
+        namespace: EphemeralNamespace,
+        key: &str,
+        change: impl FnOnce(Value) -> (EphemeralStep, T) + Send,
+    ) -> Result<Option<T>> {
+        let mut tx = begin_realm_tx(&self.pool, realm_id).await?;
+        let payload: Option<Value> = sqlx::query_scalar(
+            "SELECT payload FROM ephemeral_state_entries \
+             WHERE realm_id = app_realm_id() AND namespace = $1 AND state_key = $2 \
+               AND consumed_at IS NULL AND expires_at > now() FOR UPDATE",
+        )
+        .bind(namespace)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let (step, outcome) = change(payload);
+        let (payload, spend) = match step {
+            EphemeralStep::Keep => return Ok(Some(outcome)),
+            EphemeralStep::Replace(payload) => (Some(payload), false),
+            EphemeralStep::Spend => (None, true),
+        };
+        sqlx::query(
+            "UPDATE ephemeral_state_entries \
+             SET payload = COALESCE($3, payload), \
+                 consumed_at = CASE WHEN $4 THEN now() END \
+             WHERE realm_id = app_realm_id() AND namespace = $1 AND state_key = $2",
+        )
+        .bind(namespace)
+        .bind(key)
+        .bind(payload)
+        .bind(spend)
+        .run(&mut tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(outcome))
     }
 
     /// The payload of an entry that is neither expired nor consumed. Never authorize a

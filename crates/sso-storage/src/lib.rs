@@ -30,7 +30,7 @@ use sqlx::migrate::Migrator;
 
 pub use audit::{AuditOutcome, AuditReceipt, NewAuditEvent, append_audit_event};
 pub use context::{RealmTx, begin_realm_all_tenants_tx, begin_realm_tx, begin_tenant_tx};
-pub use ephemeral::{EphemeralNamespace, PgEphemeralStore};
+pub use ephemeral::{EphemeralNamespace, EphemeralStep, PgEphemeralStore};
 pub use error::StorageError;
 pub use organizations::{
     IdpRoute, Organization, OrganizationDomain, OrganizationMember, OrganizationRole,

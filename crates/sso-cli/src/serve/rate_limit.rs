@@ -58,7 +58,9 @@ impl RouteClass {
             _ if below(&["idp/", "saml/"]) => return Some(Self::AuthLogin),
             _ if below(&["login/", "webauthn/login/", "recovery/"]) => Self::AuthLogin,
             _ if below(&["signup/"]) => Self::AuthSignup,
-            "oauth2/token" => Self::OauthToken,
+            // A user types the code of a device here, and could type others.
+            "device" => return Some(Self::AuthMfa),
+            "oauth2/token" | "oauth2/par" | "oauth2/device_authorization" => Self::OauthToken,
             "oauth2/introspect" => Self::OauthIntrospect,
             _ => return None,
         };
@@ -275,6 +277,15 @@ pub struct RateLimiter {
     store: Arc<dyn RateLimitStore>,
 }
 
+impl std::fmt::Debug for RateLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let config = &self.config;
+        f.debug_struct("RateLimiter")
+            .field("config", config)
+            .finish_non_exhaustive()
+    }
+}
+
 impl RateLimiter {
     /// # Errors
     /// A limit of no requests or no time.
@@ -448,6 +459,9 @@ mod tests {
             ("/auth/v1/realms/eco/signup/finish", "auth_signup"),
             ("/auth/v1/mfa/verify", "auth_mfa"),
             ("/realms/eco/oauth2/token", "oauth_token"),
+            ("/realms/eco/oauth2/par", "oauth_token"),
+            ("/realms/eco/oauth2/device_authorization", "oauth_token"),
+            ("/auth/v1/realms/eco/device", "auth_mfa"),
             ("/realms/eco/oauth2/introspect", "oauth_introspect"),
             ("/admin/v1/session/finish", "admin_api"),
         ] {
@@ -457,6 +471,9 @@ mod tests {
         let get = |path| RouteClass::of(&Method::GET, path);
         let callback = get("/auth/v1/realms/eco/idp/acme/callback");
         assert_eq!(callback, Some(RouteClass::AuthLogin));
+        // Looking a device code up is a guess like answering it.
+        let device = get("/auth/v1/realms/eco/device");
+        assert_eq!(device, Some(RouteClass::AuthMfa));
         assert_eq!(get("/auth/v1/realms/eco/config").or(get("/healthz")), None);
     }
 }

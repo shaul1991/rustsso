@@ -27,9 +27,9 @@
 //! GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 //! ```
 //!
-//! **Limits of a rotation.** The new key lives in the memory of this process only: a restart
-//! signs with `signing.pk8` again, and another instance never learns of it. Use it on a
-//! single instance. It signs at once, so relying parties must fetch the JWKS again when they
+//! **Limits of a rotation.** Unless the signing keys are in the database ([`super::db_keys`]),
+//! the new key lives in the memory of this process only: a restart signs with `signing.pk8`
+//! again, and another instance never learns of it. Use it on a single instance then. It signs at once, so relying parties must fetch the JWKS again when they
 //! see an unknown `kid`.
 
 use std::fmt::{self, Write as _};
@@ -64,7 +64,8 @@ use sso_mcp::{
 use sso_oidc::OidcState;
 use sso_policy::PolicyEvaluator;
 use sso_storage::{
-    AuditOutcome, NewAuditEvent, RealmTx, append_audit_event, begin_realm_all_tenants_tx,
+    AuditOutcome, NewAuditEvent, RealmTx, StorageError, append_audit_event,
+    begin_realm_all_tenants_tx,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -75,6 +76,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::admin::{AdminError, AdminPrincipal, AdminState, STEP_UP_MAX_AGE};
+use super::db_keys::{self, DbKeys};
 use super::observe::{self, PoolRole};
 use super::{MAX_ACCESS_TTL, ServeError, keyfile};
 
@@ -422,6 +424,8 @@ pub struct RotatingKeys {
     provider: OidcState,
     /// Held from the judgement of a change, over its audit event, until it is made.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// Where every instance finds the keys, if they are shared.
+    shared: Option<DbKeys>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -458,7 +462,20 @@ impl RotatingKeys {
             keys: Arc::new(RwLock::new(Keys { manager, kids })),
             provider,
             turn: Arc::default(),
+            shared: None,
         })
+    }
+
+    /// With every rotation and retirement made in `keys` first.
+    #[must_use]
+    pub fn with_shared(mut self, keys: Option<DbKeys>) -> Self {
+        self.shared = keys;
+        self
+    }
+
+    /// Waits for a change that is being made, and keeps another from being made.
+    pub(super) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turn.lock().await
     }
 
     /// What `ask` learns from the keys as they are now: it can sign with the active key,
@@ -479,14 +496,7 @@ impl RotatingKeys {
     pub fn promote(&self, key: SigningKey, now: OffsetDateTime) -> Result<(), CryptoError> {
         let mut keys = write(&self.keys);
         let kid = key.kid().to_owned();
-        let copy = || SigningKey::from_pkcs8_der(&*kid, key.algorithm(), key.expose_pkcs8_der());
-        let (signs, signs_logout) = (copy()?, copy()?);
-        let realm = keys.manager.realm();
-        let ring = self.ring(realm)?;
-        write(ring).stage(signs)?;
-        let staged = self.provider.stage_logout_signing_key(realm, signs_logout);
-        staged.map_err(|_| CryptoError::OperationFailed)?;
-        write(ring).activate(&kid, now, MAX_ACCESS_TTL)?;
+        db_keys::activate(&self.provider, keys.manager.realm(), &key, now)?;
         keys.manager.stage_next_key(key)?;
         keys.manager.promote_next_key(now)?;
         keys.kids.push(kid);
@@ -516,7 +526,7 @@ impl RotatingKeys {
     }
 
     /// Retires what [`Self::due_with`] named for the same `now`, here and in the provider.
-    fn retire_due(&self, now: OffsetDateTime) -> Result<(), CryptoError> {
+    pub(super) fn retire_due(&self, now: OffsetDateTime) -> Result<(), CryptoError> {
         let mut keys = write(&self.keys);
         let retired = keys.manager.retire_expired_keys(now)?;
         let mut ring = write(self.ring(keys.manager.realm())?);
@@ -1015,6 +1025,11 @@ async fn rotate_keys(
     let action = "admin.keys.rotated";
     let metadata = json!({ "new_active_kid": kid, "previous_kid": previous });
     let event = audit(&mut tx, &principal, action, metadata).await?;
+    if let Some(shared) = &keys.shared {
+        // Before the event is committed: if another instance was first, nothing happened.
+        let rotated = shared.rotate(&principal.realm, &key, Some(&previous)).await;
+        rotated.map_err(|err| shared_refusal(&err))?;
+    }
     tx.commit().await?;
     keys.promote(key, OffsetDateTime::now_utc())
         .map_err(|err| unavailable(&err))?;
@@ -1044,6 +1059,10 @@ async fn retire_key(
     let action = "admin.keys.retired";
     let mut events = Vec::new();
     for due in keys.due_with(&kid, now)? {
+        if let Some(shared) = &keys.shared {
+            let retired = shared.retire(&principal.realm, &due).await;
+            retired.map_err(|err| shared_refusal(&err))?;
+        }
         let metadata = json!({ "kid": due, "requested_kid": kid });
         events.push(audit(&mut tx, &principal, action, metadata).await?);
     }
@@ -1055,6 +1074,18 @@ async fn retire_key(
     let count = keys.published_count();
     let answer = json!({ "kid": kid, "state": "retired", "published_jwks_count": count });
     Ok(Json(answer))
+}
+
+/// Why the keys in the database stay as they are.
+fn shared_refusal(err: &StorageError) -> Refusal {
+    match err {
+        StorageError::Conflict => conflict("rotated_elsewhere"),
+        StorageError::SigningKeyInGrace => conflict("grace_window_open"),
+        err => {
+            tracing::error!(error = %err, "a signing key in the database could not be changed");
+            AdminError::Unavailable.into()
+        }
+    }
 }
 
 fn unavailable(err: &CryptoError) -> AdminError {

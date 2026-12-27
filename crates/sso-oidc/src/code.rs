@@ -5,7 +5,9 @@
 //! PKCE challenge, scope, ...) is kept here, in memory, for 60 seconds, keyed by the SHA-256
 //! of the code. The schema has no table for that, so every instance that serves `/authorize`
 //! must also serve the matching `/token` request (single instance or sticky routing), and a
-//! restart forgets codes that were not redeemed yet: they are refused.
+//! restart forgets codes that were not redeemed yet: they are refused. With
+//! [`OidcConfig::code_store`](crate::OidcConfig::code_store) a code is also kept in a store
+//! the instances share, which then decides who redeems it ([`issue`], [`consume`]).
 //!
 //! Replay detection (`SEC-06`) uses the family ID carried by the code. Across instances,
 //! the first transaction to lock it either issues the family (which the replay revokes)
@@ -20,6 +22,10 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sso_crypto::hash::sha256;
 use sso_domain::{Audience, Scope};
 use time::{Duration, OffsetDateTime};
@@ -27,6 +33,9 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::error::{ErrorCode, OAuthError};
+use crate::par_device::PushedRequest;
+use crate::state::OidcState;
+use crate::tokens::{parse_scope, scope_string};
 
 /// Lifetime of an authorization code.
 pub(crate) const CODE_TTL: Duration = Duration::seconds(60);
@@ -386,6 +395,131 @@ impl RealmCodes {
             inner.pending_bytes,
         )
     }
+}
+
+/// A [`CodeGrant`] as a shared store keeps it.
+#[derive(Serialize, Deserialize)]
+struct StoredGrant {
+    redirect_uri: String,
+    code_challenge: String,
+    sub: Uuid,
+    session_version: i64,
+    family_id: Uuid,
+    scope: String,
+    nonce: Option<String>,
+    #[serde(with = "time::serde::timestamp::nanoseconds")]
+    auth_time: OffsetDateTime,
+    acr: Option<String>,
+    amr: Vec<String>,
+    sid: Option<String>,
+    locale: String,
+    resource: Option<String>,
+}
+
+const GRANT: &str = "grant";
+
+/// The name of `code` in a shared store: no `request_uri` a client is ever given.
+fn shared_name(code: &str) -> String {
+    format!("code:{}", URL_SAFE_NO_PAD.encode(sha256(code.as_bytes())))
+}
+
+fn stored(name: String, realm: &str, grant: CodeGrant, now: OffsetDateTime) -> PushedRequest {
+    let stored = StoredGrant {
+        redirect_uri: grant.redirect_uri,
+        code_challenge: grant.code_challenge,
+        sub: grant.sub,
+        session_version: grant.session_version,
+        family_id: grant.family_id,
+        scope: scope_string(&grant.scope),
+        nonce: grant.nonce,
+        auth_time: grant.auth_time,
+        acr: grant.acr,
+        amr: grant.amr,
+        sid: grant.sid,
+        locale: grant.locale,
+        resource: grant.resource.map(|uri| uri.as_str().to_owned()),
+    };
+    PushedRequest {
+        request_uri: name,
+        realm: realm.to_owned(),
+        client_id: grant.client_id,
+        params: vec![(GRANT.to_owned(), json!(stored).to_string())],
+        expires_at: now + CODE_TTL,
+    }
+}
+
+/// `None` if it is not what [`stored`] made.
+fn restored(request: PushedRequest) -> Option<CodeGrant> {
+    let [(name, grant)] = request.params.as_slice() else {
+        return None;
+    };
+    let grant: StoredGrant = serde_json::from_str(grant).ok().filter(|_| name == GRANT)?;
+    Some(CodeGrant {
+        client_id: request.client_id,
+        redirect_uri: grant.redirect_uri,
+        code_challenge: grant.code_challenge,
+        sub: grant.sub,
+        session_version: grant.session_version,
+        family_id: grant.family_id,
+        scope: parse_scope(&grant.scope)?,
+        nonce: grant.nonce,
+        auth_time: grant.auth_time,
+        acr: grant.acr,
+        amr: grant.amr,
+        sid: grant.sid,
+        locale: grant.locale,
+        resource: grant.resource.map(Audience::new).transpose().ok()?,
+    })
+}
+
+/// [`RealmCodes::issue`], and the shared store if there is one. The limits are those of this
+/// process either way.
+pub(crate) async fn issue(
+    state: &OidcState,
+    realm: &str,
+    code: &str,
+    grant: CodeGrant,
+    now: OffsetDateTime,
+) -> Result<(), OAuthError> {
+    let codes = &state.realm(realm)?.codes;
+    let Some(shared) = &state.inner().shared_codes else {
+        return Ok(codes.issue(code, grant, now)?);
+    };
+    codes.issue(code, grant.clone(), now)?;
+    let request = stored(shared_name(code), realm, grant, now);
+    Ok(shared.push(request, now).await?)
+}
+
+/// [`RealmCodes::consume`]. With a shared store that store decides which of any number of
+/// instances redeems the code; this process only knows whether a first redemption still runs
+/// here.
+pub(crate) async fn consume(
+    state: &OidcState,
+    realm: &str,
+    client_id: &str,
+    code: &str,
+    now: OffsetDateTime,
+) -> Result<Consumed, OAuthError> {
+    let here = state.realm(realm)?.codes.consume(client_id, code, now);
+    let Some(shared) = &state.inner().shared_codes else {
+        return Ok(here);
+    };
+    let name = shared_name(code);
+    let held = shared.get(realm, client_id, &name, true, now).await?;
+    Ok(match (held.and_then(restored), here) {
+        (Some(grant), here) => Consumed::Fresh {
+            grant: Box::new(grant),
+            redeeming: match here {
+                Consumed::Fresh { redeeming, .. } => redeeming,
+                _ => Redeeming {
+                    _released_on_drop: watch::channel(()).0,
+                },
+            },
+        },
+        (None, here @ Consumed::Replayed { .. }) => here,
+        // Pending here, spent there: another instance redeemed it.
+        (None, _) => Consumed::Unknown,
+    })
 }
 
 #[cfg(test)]

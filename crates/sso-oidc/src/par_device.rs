@@ -28,6 +28,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sso_crypto::hash::sha256;
 use sso_domain::ClientTier;
@@ -109,7 +110,7 @@ pub trait PushedAuthRequestStore: Send + Sync + fmt::Debug {
 }
 
 /// What a device asks for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRequest {
     pub realm: String,
     pub client_id: String,
@@ -118,6 +119,7 @@ pub struct DeviceRequest {
     /// Space-separated.
     pub scope: String,
     pub resource: Option<String>,
+    #[serde(with = "time::serde::timestamp::microseconds")]
     pub expires_at: OffsetDateTime,
 }
 
