@@ -1,137 +1,138 @@
 # rustsso
 
-**AI-Native Enterprise SSO & Non-Human Identity (NHI) Server in Rust**
+[English](README.md) · [한국어](README.ko.md)
 
-사람(Passkey)과 사람 아닌 주체(서비스·워크로드·AI 에이전트)를 같은 서버가 발급·조회·회수하는 OAuth 2.1 / OpenID Connect 프로바이더다. 설정은 YAML과 OPA 정책으로 선언하고, 테넌트 격리는 PostgreSQL 16의 강제 RLS가, 변경 승인은 사람만 통과하는 게이트가 맡는다.
+**Self-hosted, single-binary SSO and OpenID Connect server in Rust, for people and for non-human identities (NHI) such as services and AI agents, with tenant isolation enforced by PostgreSQL forced row-level security.**
 
-> 상태: 최신 릴리스는 `v1.3.0`이고 `main`은 `v1.3.1`을 준비한다. [`CHANGELOG.md`](CHANGELOG.md)에 들어 있는 것과 [아직 없는 것](#아직-없는-것)을 먼저 읽기 바란다.
+People sign in with passkeys. Services, workloads and agents authenticate with their own keys, have a named owner and an expiry date, and stop passing introspection as soon as they are revoked. Configuration is YAML, checked against OPA policies before it is applied.
 
-## 무엇을 하는가
+> The latest release is `v1.3.1`; `main` is preparing `v1.4.0`. There has been no external security audit. Read [what is not there yet](#not-there-yet) before you plan around it.
 
-- **머신 신원(NHI)**: `client_credentials` + `private_key_jwt`(EdDSA/ES256). assertion의 `jti`는 PostgreSQL에 한 번만 기록되어 여러 인스턴스와 재시작을 넘어 재사용이 거부된다. 신원마다 소유자와 만료일이 있고, 회수는 다음 조회부터 바로 적용된다. → [`docs/ai-native-nhi.md`](docs/ai-native-nhi.md)
-- **OIDC 코어**: realm별 issuer·서명 키, 인가 코드 + PKCE `S256` 전용, refresh token 회전과 재사용 탐지, RFC 8693 토큰 교환(`act` 체인), RFC 7662 조회, RFC 7009 회수, Back-Channel Logout.
-- **강제 RLS와 WORM 감사**: realm·테넌트 범위 테이블은 `FORCE ROW LEVEL SECURITY`이고, `audit_events`는 갱신·삭제·TRUNCATE가 트리거로 막힌다.
-- **선언형 설정**: `rustsso check | plan | drift`가 YAML 번들을 내장 가드레일 `OPA-01`~`OPA-12`로 평가한다.
-- **사람만 승인(`SEC-24`)**: `sso-mcp`의 도구 5개 중 4개는 읽기 전용, 1개는 변경 "제안"만 한다. 승인은 `diff_sha256`에 묶이고 NHI의 승인은 403이다.
-- **운영 콘솔**: Next.js 16.5.3 standalone BFF(`apps/console`)가 별도 리스너의 `/admin/v1`(기본 꺼짐)만 호출한다. `/security`에서 운영자가 본인의 Passkey와 TOTP를 관리하며, TOTP QR은 외부 의존성 없이 브라우저 안에서 SVG로 그린다.
-- **최종 사용자 포털**: Next.js 16.5.3 standalone 앱(`apps/account`)이 `/login`, `/signup`, `/mfa`, `/consent`, `/account/security` 화면을 제공한다. 짝이 되는 API와 대화형 OIDC 흐름은 `RUSTSSO_PORTAL_ENABLED=true`일 때 `serve`가 연다.
+## Try it locally in 60 seconds
 
-## 어디까지 연결되어 있는가
-
-1.1부터 추가된 `serve`의 기능은 모두 명시적 스위치 뒤에 있고 기본은 꺼짐이다. 스위치를 켜지 않으면 해당 경로는 404이고, 켰는데 설정이 일부만 있거나 틀리면 기동을 거부한다. 예외는 admin 리스너를 켜면 함께 열리는 `/admin/v1` 경로(초대, 조직, 첫 운영자 등록)뿐이다. 환경 변수 전체는 [`docs/architecture.md`](docs/architecture.md)의 [1.1](docs/architecture.md#11-기능-스위치-기본-꺼짐)·[1.2·1.3](docs/architecture.md#1213-기능-스위치-기본-꺼짐) 스위치 절에 있다.
-
-| 기능 | 위치 | `rustsso serve`에서 |
-| --- | --- | --- |
-| discovery, JWKS, token, introspect, revoke | `sso-oidc` | 공개 리스너에서 제공. NHI 발급과 조회는 등록 파일을 설정해야 열린다 |
-| `/admin/v1`: Passkey 세션, realm·클라이언트·NHI 조회, NHI 회수, 정책 요청 승인, `/me/*` Passkey·TOTP 관리 | `sso-cli` | 별도 리스너. 기본 꺼짐. TOTP는 `RUSTSSO_TOTP_ENCRYPTION_KEY`도 필요 |
-| 대화형 `/oauth2/authorize`: 로그인 → 동의 → 코드, `GET /oauth2/logout`(RP 주도 로그아웃) | `sso-oidc`, `serve::portal_oidc` | `RUSTSSO_PORTAL_ENABLED`. 꺼져 있으면 `authorize`는 `login_required`로 끝난다. `ecosystem` realm만 대상이다 |
-| Back-Channel Logout HTTPS 전송(SSRF 방어, 최대 3회 시도) | `sso-oidc`, `serve::portal_oidc` | 포털과 함께 켜진다 |
-| 외부 OIDC IdP 로그인(`/auth/v1/realms/{realm}/idp/{slug}/*`) | `sso-federation`, `serve::federation_broker` | `RUSTSSO_EXTERNAL_IDP_ENABLED`. 포털이 필요하다 |
-| SAML 2.0 로그인(`.../saml/{slug}/acs`) | 같음 | 위와 같은 스위치. 제공자의 인증서(`certificates`)나 공개키(`public_keys`)를 등록하면 내장 XML-DSig 검증기(`XmlDsigVerifier`)가 서명을 확인한다. 둘 다 없는 SAML 제공자는 기동을 거부한다 |
-| 최종 사용자 포털 API(`/auth/v1/*`, `/account/v1/*`) | `sso-cli::portal` | `RUSTSSO_PORTAL_ENABLED` |
-| `PgChangeApplier`: 승인된 realm·클라이언트 변경을 DB에 반영 | `sso-mcp`, `serve::ops_runtime` | admin 리스너의 `.../policy-requests/{id}/apply`. `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`와 별도 DB 롤(`RUSTSSO_APPLY_DATABASE_URL`) |
-| `KeyRotationManager`: 무중단 JWKS 회전 | `sso-crypto`, `serve::ops_runtime` | admin 리스너의 `/admin/v1/keys/*`. `RUSTSSO_JWKS_ROTATION_ENABLED`. **운영자 realm의 키만** 회전한다. 새 키는 메모리에만 있고, `RUSTSSO_SIGNING_KEY_ENCRYPTION_KEY`를 함께 켜면 암호화해 DB에 둔다 |
-| `WebhookDispatcher`: 서명된 admin 감사 이벤트를 SIEM으로 HTTPS 전송(SSRF 방어) | `sso-mcp`, `serve::ops_runtime` | `RUSTSSO_AUDIT_WEBHOOK_URL`과 `RUSTSSO_AUDIT_WEBHOOK_SECRET`. 최선 노력 전송 |
-| 첫 운영자: `rustsso bootstrap-admin`, `/admin/v1/bootstrap/{start,finish}` | `sso-cli` | CLI가 10분짜리 1회용 토큰을 한 번 출력하고, 그 토큰으로 첫 Passkey를 등록한다. 경로는 admin 리스너에만 있고 유효한 토큰이 없으면 401이다. 콘솔의 `/bootstrap` 화면이 BFF(`/api/admin/bootstrap/{start,finish}`)를 거쳐 호출한다 |
-| 초대와 조직: `rustsso invite`, `/admin/v1/realms/{realm}/{invites,organizations}` | `sso-cli`, `sso-storage` | admin 리스너. 권한 `admin:invites:manage`·`admin:organizations:manage`. 조직은 만들고 조회하는 데까지만 연결되어 있다 |
-| MCP용 OAuth 2.1: PAR(RFC 9126), Resource Indicators(RFC 8707), DPoP(RFC 9449), Device Flow(RFC 8628), Protected Resource Metadata(RFC 9728) | `sso-oidc`, `serve::platform` | `RUSTSSO_MCP_OAUTH_ENABLED`. Device Flow는 포털과 `RUSTSSO_DEVICE_VERIFICATION_URI`도 필요하고, 코드 입력 화면은 운영자가 만들어야 한다(`apps/account`에는 없다) |
-| Forward-Auth(`GET /api/authz/forward-auth`): Caddy·Traefik·nginx용 인가 판정 | `serve::forward_auth` | `RUSTSSO_FORWARD_AUTH_ENABLED`. 포털이 필요하다. 세션 쿠키가 호스트 전용이라 포털과 같은 호스트의 경로만 보호할 수 있다 |
-| 요청 속도 제한(`429`) | `serve::rate_limit` | `RUSTSSO_RATE_LIMIT_ENABLED`. 클라이언트 주소별로만 센다 |
-| 여러 인스턴스의 상태 공유, DB 서명 키 | `sso-storage`, `serve::shared_state`, `serve::db_keys` | `RUSTSSO_HA_PG_STORE_ENABLED`, `RUSTSSO_SIGNING_KEY_ENCRYPTION_KEY`. [공유하지 않는 것](#아직-없는-것)이 있다 |
-| SSF 1.0 / CAEP 1.0 송신(`session-revoked`, `credential-change`) | `sso-mcp`, `serve::ssf` | `RUSTSSO_SSF_ENABLED`. 수신자는 설정 파일로 정한다. 최선 노력 전송이고 인스턴스 하나에서만 켠다 |
-| SCIM 2.0 `Users`·`Groups` | `sso-storage`, `serve::scim` | `RUSTSSO_SCIM_ENABLED`. Bearer 토큰과 `scim:read`·`scim:write`. 이름·이메일은 저장하지 않는다 |
-| SPIFFE JWT-SVID 인증, 위임·조건부 접근·인증기 정책 | `sso-federation`, `sso-policy` | **연결되지 않았다.** 라이브러리 API로만 있다 |
-
-## Keycloak과의 비교
-
-rustsso 열은 이 저장소의 코드와 2026-12-27 로컬 실행에서 확인한 내용이다. Keycloak 열은 일반적으로 알려진 구조를 적은 것으로, 이번 작업에서 공식 문서로 다시 확인하지 않았다(`unverified`). 도입 판단에는 사용하는 Keycloak 버전의 문서를 기준으로 삼기 바란다.
-
-| 항목 | rustsso | Keycloak |
-| --- | --- | --- |
-| 런타임·메모리 | 단일 Rust 바이너리. 배포 compose의 상한은 512MB / 0.5 CPU이고, 유휴 상태 컨테이너 1회 관측값은 약 3.5MiB였다(벤치마크 아님) | JVM(Quarkus) 기반. 이 저장소에서 측정하지 않았다 |
-| ARM64 | `linux/arm64`가 1차 빌드 대상(`deploy/build-arm64.sh`), `linux/amd64`도 같은 Dockerfile로 빌드 | 멀티 아키텍처 이미지 제공 |
-| 머신 신원 | `nhi_principals`가 1급 모델: 종류(`m2m_client`·`workload_oidc`·`ai_agent`), 소유자, 최대 365일 만료, 소유자 비활성 시 영구 회수 | 클라이언트의 Service Account |
-| 클라이언트 인증 | NHI는 `private_key_jwt`만. 클라이언트 시크릿이 없다 | 클라이언트 시크릿, Signed JWT 등 선택 |
-| assertion 재사용 방지 | PostgreSQL 테이블(`rustsso_oidc.nhi_jti_claims`), 요청 처리 롤이 닿지 못하는 스키마 | 버전·설정에 따라 다름 |
-| AI 에이전트 제어면 | `sso-mcp`(라이브러리 크레이트): 읽기 전용 도구 + 사람 전용 승인 게이트 | 해당 기능을 확인하지 않았다 |
-| 멀티테넌트 격리 | DB 강제 RLS(소유자 롤에도 적용) + realm별 키 | realm 단위 격리(애플리케이션 계층) |
-| 사람 인증 | Passkey/WebAuthn(사용자 검증 필수)이 1차 수단. TOTP(RFC 6238)는 2단계용이며, 로그인 단계로 요구하는 것은 포털 라우터뿐이다 | Passkey, OTP 등 다수 |
-| 관리 콘솔 | Next.js standalone, 허용 목록 29개 경로만 전달하는 BFF. 첫 운영자의 Passkey 등록, 조회, 변경(NHI 회수, 정책 요청 승인, 초대 생성·회수, 조직 생성), 운영자 본인의 Passkey·TOTP 관리. 정책 적용·키 회전은 admin API에만 있고 콘솔 화면은 없다 | 전체 기능 Admin Console |
-| 성숙도 | 릴리스 후보. 외부 감사와 운영 사례가 없다 | 오랜 운영 사례와 넓은 생태계 |
-
-Keycloak에서 옮기는 방법은 [`docs/migration-from-keycloak.md`](docs/migration-from-keycloak.md)에 있다.
-
-## 5분 Docker Quickstart
-
-서버를 띄우는 데는 Docker와 OpenSSL만 있으면 된다(토큰 요청 예제는 Python 3). 아래는 뼈대이고, 전체 절차와 각 단계의 설명은 [`docs/quickstart.md`](docs/quickstart.md)에 있다.
+You need Docker Compose and this repository. The images come prebuilt from GHCR, so nothing is compiled; most of the first start is the download.
 
 ```sh
-docker build -t rustsso:selfhost .
-docker network create rustsso_quickstart_edge
-cp deploy/.env.auth.example deploy/.env.quickstart && chmod 600 deploy/.env.quickstart   # 값 채우기 (1단계)
-dc() { docker compose --env-file deploy/.env.quickstart \
-    -f deploy/docker-compose.auth.yml -f docs/quickstart.compose.yml "$@"; }
-# 키·설정 디렉터리와 등록 파일 준비 (docs/quickstart.md 2~3단계)
-dc up -d rustsso-postgres
-RUSTSSO_ENV_FILE=deploy/.env.quickstart \
-COMPOSE_FILE=deploy/docker-compose.auth.yml:docs/quickstart.compose.yml deploy/apply-migrations.sh
-# 첫 realm과 NHI 행 추가 (4단계)
-dc up -d --build
-curl -s http://localhost:8080/readyz                                       # {"status":"ready"}
+git clone https://github.com/shaul1991/rustsso.git && cd rustsso
+docker compose -f deploy/docker-compose.demo.yml up -d
+docker compose -f deploy/docker-compose.demo.yml run --rm bootstrap-admin
 ```
 
-덮어쓰기 파일이 프로젝트·볼륨·네트워크 이름을 `rustsso-quickstart` 계열로 따로 두므로, 같은 호스트의 운영 스택과 섞이지 않는다.
+The last command prints a single-use token, valid for 10 minutes. Then open:
 
-## 문서
-
-| 문서 | 내용 |
+| | |
 | --- | --- |
-| [`docs/quickstart.md`](docs/quickstart.md) | 로컬 Docker + PostgreSQL 16, 첫 realm, 첫 NHI 토큰, 콘솔 |
-| [`docs/architecture.md`](docs/architecture.md) | 크레이트 구성, 강제 RLS·WORM 감사 모델, fail-closed 기본값 |
-| [`docs/ai-native-nhi.md`](docs/ai-native-nhi.md) | 에이전트 NHI, 재사용 방지, 회수, `act`·`imp_ro`, 조회 |
-| [`docs/migration-from-keycloak.md`](docs/migration-from-keycloak.md) | 개념 대응표와 단계별 병행 운영 |
-| [`deploy/README.md`](deploy/README.md) | ARM64 이미지, [GHCR 이미지](deploy/README.md#미리-빌드한-이미지-ghcr), compose, Caddy 허용 목록, 백업·복원, 롤백 |
-| [`deploy/helm/rustsso`](deploy/helm/rustsso/README.md) | Kubernetes용 최소 Helm 차트 |
-| [`examples/integrations`](examples/integrations) | [FastAPI 자원 서버](examples/integrations/fastapi-nhi/README.md), [Next.js OIDC](examples/integrations/nextjs-oidc/README.md), [MCP 에이전트](examples/integrations/mcp-agent/README.md) |
-| [`apps/console/README.md`](apps/console/README.md) | 운영 콘솔의 보안 불변식 |
-| [`apps/account/README.md`](apps/account/README.md) | 최종 사용자 포털의 보안 불변식과 API 계약 |
-| [`SECURITY.md`](SECURITY.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CHANGELOG.md`](CHANGELOG.md) | 취약점 신고, 기여 절차, 변경 이력 |
+| Admin Console | <http://localhost:3001/bootstrap>: paste the token, create the first operator's passkey, then sign in at `/login` |
+| Account Portal | <http://localhost:3000/login>: end-user sign-in; anyone can create an account at `/signup` |
+| API | <http://localhost:8080/realms/ecosystem/.well-known/openid-configuration> |
 
-## 아직 없는 것
+Use `localhost`, not `127.0.0.1`: passkeys are bound to the host name. The image tag defaults to `latest`; set `RUSTSSO_IMAGE_TAG=1.3.1` to pin it.
 
-과장 없이 적는다. 아래는 `main`에 없다.
+```sh
+docker compose -f deploy/docker-compose.demo.yml down -v    # removes the generated keys and data too
+```
 
-- **완전한 무상태 인스턴스**: `RUSTSSO_HA_PG_STORE_ENABLED`를 켜지 않으면 포털·외부 IdP·MCP 기능의 진행 중 상태가 프로세스 메모리에 있으므로 인스턴스 하나로 운영한다. 켜도 포털의 진행 중인 Passkey 가입은 시작한 인스턴스에서 끝나야 하고(고정 세션 필요), 웹훅·SSF 대기열은 인스턴스별 메모리에 있다. `RUSTSSO_SIGNING_KEY_ENCRYPTION_KEY`가 없으면 회전된 키는 공유되지 않고 재시작하면 `signing.pk8`로 돌아간다.
-- **SAML 암호화 assertion과 서명된 AuthnRequest**: 내장 검증기는 assertion 서명 확인만 한다. 서명을 건너뛰는 설정은 없다.
-- **SPIFFE와 새 정책 모듈의 `serve` 연결**: `client_assertion_type` `jwt-spiffe`는 토큰 엔드포인트가 받지 않고, 위임·조건부 접근·인증기 정책은 어떤 로그인이나 발급 판정에도 쓰이지 않는다.
-- **조직 기능**: 멤버십, 도메인, 조직별 로그인은 테이블과 저장소 코드만 있다. 조직은 토큰에 나타나지 않는다. SCIM 그룹도 권한을 주지 않는다.
-- **화면**: 기기 코드 입력 페이지가 없다. API만 있다.
-- **실물 인증기 검증**: 콘솔의 첫 운영자 등록(`/bootstrap`)은 가짜 인증기를 쓴 jsdom 테스트로만 확인했다. 실제 브라우저와 하드웨어 인증기로는 확인하지 않았다.
-- **외부 IdP 로그인 뒤 원래 앱으로 돌아가기**: `apps/account`의 IdP 버튼은 `next`를 넘기지 않는다. 앱의 `authorize`에서 시작했어도 외부 IdP로 로그인하면 `/account/security`에서 끝나고, 앱에서 다시 시작하면 이어진다.
-- **`apply` 명령**: CLI는 없다. 승인된 번들은 admin API의 적용 경로로 반영한다. 새 realm은 키 파일을 두고 재시작해야 서비스된다. 스위치를 켜지 않은 배포에서는 필요한 행을 SQL로 넣는다([`deploy/README.md`](deploy/README.md) 3단계).
-- **MCP 전송 계층**: `sso-mcp`는 `rmcp` 서버 핸들러를 제공하는 라이브러리다. `rustsso` 바이너리는 MCP 엔드포인트를 열지 않는다.
-- **`v1.3.0` 이하의 공개 컨테이너 이미지**: [GHCR 이미지](deploy/README.md#미리-빌드한-이미지-ghcr)는 `v1.3.1` 태그부터 게시한다.
-- Helm 저장소, 외부 보안 감사.
+**This stack is for local evaluation only.** It speaks plain HTTP on loopback and lets anyone sign up. For a real deployment, follow [`deploy/README.md`](deploy/README.md). To register a machine identity and issue, introspect and revoke its token, follow [`docs/quickstart.md`](docs/quickstart.md).
 
-## 개발
+## Why rustsso, and why not
 
-Rust 1.99 이상(edition 2024), PostgreSQL 16. 린트와 의존성 버전은 루트 `Cargo.toml`에서 한 번만 정한다(`unsafe_code = "forbid"`, `clippy::all`·`clippy::pedantic` deny).
+**One process and one database.** The server is a single Rust binary next to PostgreSQL 16. The two web apps (Next.js) are optional and hold no credentials of their own. There is no JVM or Python runtime to tune. Idle, the demo's server container showed 3.8–4.3 MiB in `docker stats` on ARM64 Linux; `VmRSS`, which also counts the mapped 46 MB binary, was about 23 MiB. These are single observations, not a benchmark.
+
+**Isolation in the database, not only in the code.** Realm- and tenant-scoped tables use `FORCE ROW LEVEL SECURITY`, which binds even the table owner. Requests run as `rustsso_app`, a role that is neither superuser nor `BYPASSRLS`; a query that names no realm sees no rows. The server refuses to start with a more powerful role. The price is that PostgreSQL is the only supported database, and that you manage four roles.
+
+**Machine identities are not client secrets.** An NHI authenticates with `private_key_jwt` (EdDSA or ES256) only. Each has an owner and lives at most 365 days. Assertions are single-use across instances and restarts, and an identity whose owner is deactivated is permanently revoked the next time it asks for a token. The price is that legacy clients that can only send a shared secret do not fit.
+
+**Off unless configured.** Every optional feature has its own switch. A switch that is on with incomplete settings stops the server from starting. The price is more explicit configuration up front.
+
+**Choose Keycloak or a hosted provider instead** if you need a long production record, a large extension ecosystem, LDAP, or an admin console that edits everything. rustsso has none of these. If you are moving, there is a [migration guide](docs/migration-from-keycloak.md).
+
+## What `rustsso serve` does today
+
+*Built in* needs no feature switch. *Opt-in* is wired into the server and off by default. *Library only* exists as a Rust API that no server decision uses. All switches are described in [`docs/architecture.md`](docs/architecture.md#11-기능-스위치-기본-꺼짐).
+
+| Capability | Status | Notes |
+| --- | --- | --- |
+| Discovery, JWKS, token, introspection and revocation endpoints; per-realm issuer and keys | Built in | Refresh token rotation with reuse detection, token exchange (RFC 8693) with an `act` chain |
+| Machine identities (`client_credentials`), resource-server introspection | Built in | Closed until `RUSTSSO_NHI_KEYS_DIR` and `RUSTSSO_RESOURCE_SERVERS_DIR` name a registry |
+| Admin API, first-operator bootstrap, invitations | Opt-in | `RUSTSSO_ADMIN_*`. A separate listener, never part of the public one |
+| End-user portal, authorization code flow (PKCE `S256` only), consent, back-channel logout | Opt-in | `RUSTSSO_PORTAL_ENABLED`. `ecosystem` realms only |
+| OAuth for MCP: PAR, resource indicators, DPoP, device flow, protected resource metadata | Opt-in | `RUSTSSO_MCP_OAUTH_ENABLED`. You supply the page where a device code is entered |
+| External OIDC and SAML 2.0 login | Opt-in | `RUSTSSO_EXTERNAL_IDP_ENABLED`. SAML signatures are verified; encrypted assertions are not supported |
+| Forward-auth for Caddy, Traefik and nginx | Opt-in | `RUSTSSO_FORWARD_AUTH_ENABLED`. Protects paths on the portal's own host only |
+| SCIM 2.0 `Users` and `Groups` | Opt-in | `RUSTSSO_SCIM_ENABLED`. Stores no names or e-mail addresses; groups grant nothing |
+| SSF 1.0 / CAEP 1.0 events, audit webhook | Opt-in | `RUSTSSO_SSF_ENABLED`, `RUSTSSO_AUDIT_WEBHOOK_URL`. Best-effort delivery |
+| Applying approved changes, signing-key rotation | Opt-in | Admin API only, no console screen. Rotation covers the operator realm's key |
+| State shared by several instances | Opt-in | `RUSTSSO_HA_PG_STORE_ENABLED`. Has [gaps](#not-there-yet) |
+| Rate limiting | Opt-in | `RUSTSSO_RATE_LIMIT_ENABLED`. Per client address |
+| Organizations | Partial | Create and list through the admin API; memberships and domains are library only |
+| MCP server tools (`sso-mcp`): four read-only, one that proposes a change | Library only | The binary opens no MCP endpoint |
+| SPIFFE JWT-SVID, delegation, conditional access and authenticator policies | Library only | |
+
+## Architecture
+
+```
+browser ──▶ apps/console (BFF) ──▶ admin listener  :8081 ─┐
+browser ──▶ apps/account (BFF) ──▶ public listener :8080 ─┼─ rustsso serve ──▶ PostgreSQL 16
+agents, APIs ──▶ TLS proxy ──────▶ public listener :8080 ─┘                    (forced RLS)
+```
+
+- `rustsso serve` opens the public listener and, if asked to, the admin listener. TLS ends at a proxy in front.
+- The browser never talks to the admin API. The console's backend-for-frontend forwards an allowlist of routes with the operator's own session.
+- `rustsso check`, `plan` and `drift` evaluate the YAML bundle against 12 built-in guardrails (`OPA-01`–`OPA-12`). There is no `apply` command: approved changes go through the admin API, or in as SQL.
+- The workspace has 11 crates. [`docs/architecture.md`](docs/architecture.md) maps them and the reasons behind the defaults.
+
+## Security model
+
+- **Audit log:** triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on `audit_events` for every role, including the owner.
+- **Human approval:** tools and agents can propose a change, not approve one. An approval is bound to the SHA-256 of the exact diff, and an NHI's approval gets a 403.
+- **Keys:** only regular files with mode `0600` or `0400` are read, and no symbolic link is followed. Signatures are EdDSA or ES256, through `aws-lc-rs`. `unsafe_code` is forbidden across the workspace.
+- **Containers:** the images run as UID `10001`. The provided Compose files add a read-only root filesystem for the server and web apps, and drop their capabilities.
+- **Supply chain:** `linux/amd64` and `linux/arm64` images are built on native runners, with an SPDX SBOM and SLSA v1 provenance:
+
+```sh
+gh attestation verify oci://ghcr.io/shaul1991/rustsso:1.3.1 --repo shaul1991/rustsso
+docker buildx imagetools inspect ghcr.io/shaul1991/rustsso:1.3.1 --format '{{ json .SBOM }}'
+```
+
+Row-level security contains application bugs. It does not stop an attacker who can already run arbitrary SQL as the application role, because that role chooses its own realm. The full scope and how to report a vulnerability privately are in [`SECURITY.md`](SECURITY.md).
+
+## Not there yet
+
+- **Fully stateless instances.** Without `RUSTSSO_HA_PG_STORE_ENABLED`, run one instance: pending logins live in memory. With it, a passkey sign-up must still finish on the instance where it started, and webhook and SSF queues stay per instance.
+- **Clients from the console.** OIDC clients and machine identities are declared in YAML or SQL. The console can only revoke an NHI.
+- **Return to the app after an external IdP login.** The user lands on `/account/security` and has to start again from the app.
+- **A check with real authenticators.** First-operator enrolment in the console was tested with a simulated authenticator, not with a browser and hardware.
+- **Also missing:** an MCP endpoint, a device-code page, signed SAML requests, a Helm repository, and an external audit.
+
+## Documentation
+
+Everything except this page is currently in Korean.
+
+| Document | Contents |
+| --- | --- |
+| [`docs/quickstart.md`](docs/quickstart.md) | The demo, console onboarding, and a first NHI token from a source build |
+| [`docs/architecture.md`](docs/architecture.md) | Crates, all settings and switches, RLS and audit design, fail-closed defaults |
+| [`docs/ai-native-nhi.md`](docs/ai-native-nhi.md) | Agent identities: replay protection, revocation, delegation, introspection |
+| [`docs/migration-from-keycloak.md`](docs/migration-from-keycloak.md) | Concept mapping and running both side by side |
+| [`deploy/README.md`](deploy/README.md) | Images, Compose, Caddy, backup and restore, rollback |
+| [`deploy/helm/rustsso`](deploy/helm/rustsso/README.md) | A minimal Helm chart |
+| Integrations | [FastAPI resource server](examples/integrations/fastapi-nhi/README.md), [Next.js OIDC](examples/integrations/nextjs-oidc/README.md), [MCP agent](examples/integrations/mcp-agent/README.md) |
+| Web apps | [Admin Console](apps/console/README.md), [Account Portal](apps/account/README.md) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Changes by version |
+
+## Development
+
+Rust 1.99 or later and a disposable PostgreSQL 16 named by `DATABASE_URL`; Node.js 22 for the web apps.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace            # DATABASE_URL이 가리키는 일회용 PostgreSQL 16 필요
+cargo test --workspace
 cargo deny check all
 ```
 
-웹 앱은 Node.js 22에서 `apps/console`과 `apps/account` 각각 다음을 통과해야 한다. CI도 같은 명령을 실행한다.
+[`CONTRIBUTING.md`](CONTRIBUTING.md) has the web app checks and the pull request process.
 
-```sh
-npm ci && npm test && npm run lint && npx tsc --noEmit && npm run build
-```
-
-자세한 절차는 [`CONTRIBUTING.md`](CONTRIBUTING.md)를 따른다.
-
-## 라이선스
+## License
 
 [Apache-2.0](LICENSE)

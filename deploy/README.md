@@ -4,6 +4,7 @@
 
 | 파일 | 역할 |
 | --- | --- |
+| `docker-compose.demo.yml` | [로컬 데모](#로컬-데모). 이 문서의 나머지와 무관하다 |
 | `../Dockerfile`, `build-arm64.sh` | `linux/arm64` 이미지 빌드와 전송용 tar 생성 |
 | `docker-compose.auth.yml`, `.env.auth.example` | `rustsso-api` + `rustsso-postgres` |
 | `Caddyfile.auth.example` | 외부에 여는 경로 allowlist |
@@ -15,6 +16,22 @@
 ```sh
 dc() { docker compose --env-file deploy/.env.auth -f deploy/docker-compose.auth.yml "$@"; }
 ```
+
+## 로컬 데모
+
+`docker-compose.demo.yml`은 GHCR 이미지로 서버, 콘솔, 포털, PostgreSQL을 이 컴퓨터에만 띄운다. **운영에 쓰지 않는다.** 평문 HTTP이고, 누구나 가입할 수 있고, 키가 Docker 볼륨에 암호화되지 않은 채 있다.
+
+```sh
+demo() { docker compose -f deploy/docker-compose.demo.yml "$@"; }
+demo up -d
+demo run --rm bootstrap-admin       # 콘솔 http://localhost:3001/bootstrap 에 넣을 토큰
+demo down -v                        # 키와 데이터까지 삭제
+```
+
+- `init`이 첫 기동에 키와 비밀번호를 만들고, `migrate`가 `apply-migrations.sh`를 그대로 실행한 뒤 realm 두 개를 넣는다. 다시 `up`해도 기존 키와 데이터를 쓴다.
+- 포트는 `127.0.0.1`의 `8080`(API), `3000`(포털), `3001`(콘솔)이다. admin 리스너(`8081`)는 컨테이너의 루프백에만 있고, 콘솔이 같은 네트워크 네임스페이스에서 부른다.
+- `RUSTSSO_IMAGE_TAG`로 세 이미지의 태그를 정한다(기본 `latest`). 마이그레이션은 체크아웃한 저장소의 것을 쓰므로 태그와 체크아웃의 버전을 맞춘다.
+- 앱의 대화형 로그인(`/oauth2/authorize`)은 포털과 API를 한 origin으로 묶는 프록시가 필요해 이 데모에 없다. NHI도 등록하지 않는다. 토큰 발급은 [`docs/quickstart.md`](../docs/quickstart.md#소스-빌드로-첫-nhi-토큰까지)에서 해 본다.
 
 ## 구성
 
@@ -187,6 +204,20 @@ DATABASE_URL="postgres://postgres:$PW@rustsso-postgres:5432/rustsso" \
 dc run --rm --no-deps rustsso-api invite create --realm ecosystem --max-uses 1     # 코드는 한 번만 출력된다
 dc run --rm --no-deps rustsso-api invite list --realm ecosystem
 ```
+
+### 콘솔의 RP ID와 DB 연결 수 (1.4)
+
+세 변수 모두 선택이고 1.3.1 이하는 읽지 않는다. `docker-compose.auth.yml`은 이 값을 넘기지 않으므로 덮어쓰기 파일의 `rustsso-api.environment`에 적는다.
+
+| 변수 | 기본 | 뜻 |
+| --- | --- | --- |
+| `RUSTSSO_ADMIN_RP_ID` | `RUSTSSO_RP_ID` | admin API의 Passkey만 묶는 RP ID. `RUSTSSO_ADMIN_RP_ORIGIN`의 호스트이거나 그 상위 도메인 |
+| `RUSTSSO_DB_MAX_CONNECTIONS` | `16` | `rustsso_app` 풀의 상한, 2~64 |
+| `RUSTSSO_REALM_ADMIN_DB_MAX_CONNECTIONS` | `4` | `rustsso_realm_admin` 풀의 상한, 1~16 |
+
+- 서버가 `auth.example.com`, 콘솔이 `admin.example.com`이면 `RUSTSSO_ADMIN_RP_ID=admin.example.com`으로 둔다. 두 호스트를 묶으려고 `RUSTSSO_RP_ID`를 `example.com`으로 넓힐 필요가 없다.
+- Passkey는 등록할 때의 RP ID에 묶인다. **운영자가 있는 배포에서 이 값을 바꾸면 기존 운영자 Passkey로 로그인할 수 없다.** 첫 운영자를 등록하기 전에 정한다.
+- 인스턴스 하나의 최대 연결 수는 두 풀의 합에 1(캐시 무효화 리스너)을 더한 값이다. `RUSTSSO_HA_PG_STORE_ENABLED`면 8, `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`면 4를 더한다. 모든 인스턴스의 합이 PostgreSQL의 `max_connections`(이 compose는 40)보다 작아야 하고, 백업과 마이그레이션이 쓸 여유도 남긴다.
 
 ### 1.2·1.3 기능
 
