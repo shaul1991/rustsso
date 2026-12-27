@@ -20,7 +20,7 @@ dc() { docker compose --env-file deploy/.env.auth -f deploy/docker-compose.auth.
 
 - **호스트 포트 없음.** Caddy는 자신의 Docker 네트워크(`CADDY_DOCKER_NETWORK`)로 `rustsso-api:8080`에 닿는다. PostgreSQL은 외부 경로가 없는 `rustsso_internal`에만 붙는다.
 - **`rustsso-api`**: uid `10001`, 읽기 전용 루트 파일시스템, `cap_drop: ALL`, `no-new-privileges`, 512MB·0.5 CPU. 설정·키는 읽기 전용 바인드 마운트로만 받는다.
-- **`rustsso-postgres`**: `postgres:16-alpine`, 볼륨 `rustsso_pg_data`, 1GB·0.25 CPU, `max_connections=40`(API는 최대 21개를 쓴다).
+- **`rustsso-postgres`**: `postgres:16-alpine`, 볼륨 `rustsso_pg_data`, 1GB·0.25 CPU, `max_connections=40`(API는 최대 21개를 쓰고, `RUSTSSO_HA_PG_STORE_ENABLED`면 인스턴스마다 8개를 더 쓴다. 인스턴스를 늘리면 이 값도 올린다).
 - **DB 롤 분리**
 
   | 롤 | 용도 | 접속 |
@@ -105,9 +105,11 @@ dc up -d rustsso-postgres
 deploy/apply-migrations.sh
 ```
 
-`apply-migrations.sh`는 다시 실행해도 안전하다. `migrations/*.sql`을 `rustsso_owner`로, 파일마다 한 트랜잭션(`ON_ERROR_STOP`, `lock_timeout=5s`)으로 적용하고, `sso_storage::run_migrations`(sqlx)와 같은 `_sqlx_migrations` 기록(SHA-384 체크섬)을 남긴다. 이어서 `jti` 저장소를 만들고, 두 런타임 롤의 로그인 비밀번호를 `.env.auth` 값으로 맞춘 뒤, 결과를 검사한다. `assert_legal_hold_vault_isolated()`를 실행하고, 세 그룹 롤의 테이블 단위 권한과 컬럼 단위 권한(`audit_events`의 `INSERT` 9개 컬럼 포함)이 마이그레이션 `0001`~`0006`이 준 것과 정확히 같은지, RLS 대상 테이블이 모두 활성(`relrowsecurity`)이면서 강제(`relforcerowsecurity`)인지, 롤 속성·멤버십·소유자가 맞는지 본다. 권한이 하나 많아도 하나 적어도 어긋난 항목을 출력하고 0이 아닌 값으로 끝난다. 테이블이나 권한을 더하는 마이그레이션을 추가할 때는 이 검사도 함께 고친다.
+`apply-migrations.sh`는 다시 실행해도 안전하다. `migrations/*.sql`을 `rustsso_owner`로, 파일마다 한 트랜잭션(`ON_ERROR_STOP`, `lock_timeout=5s`)으로 적용하고, `sso_storage::run_migrations`(sqlx)와 같은 `_sqlx_migrations` 기록(SHA-384 체크섬)을 남긴다. 이어서 `jti` 저장소를 만들고, 두 런타임 롤의 로그인 비밀번호를 `.env.auth` 값으로 맞춘 뒤, 결과를 검사한다. `assert_legal_hold_vault_isolated()`를 실행하고, 세 그룹 롤의 테이블 단위 권한과 컬럼 단위 권한(`audit_events`의 `INSERT` 9개 컬럼 포함)이 마이그레이션 `0001`~`0007`이 준 것과 정확히 같은지, RLS 대상 테이블이 모두 활성(`relrowsecurity`)이면서 강제(`relforcerowsecurity`)인지, 롤 속성·멤버십·소유자가 맞는지 본다. 권한이 하나 많아도 하나 적어도 어긋난 항목을 출력하고 0이 아닌 값으로 끝난다. 테이블이나 권한을 더하는 마이그레이션을 추가할 때는 이 검사도 함께 고친다.
 
-`0005_totp_mfa.sql`은 TOTP 2단계 인증 등록 테이블(`totp_enrollments`)을, `0006_user_portal_sessions.sql`은 최종 사용자 포털 세션과 가입 초대 테이블(`user_portal_sessions`, `realm_signup_invites`)을 더한다. 셋 다 강제 RLS이고 `rustsso_app`만 `SELECT`·`INSERT`·`UPDATE`할 수 있다. 테이블이 있다고 기능이 켜지는 것은 아니다. 운영자 TOTP에는 admin 리스너와 `RUSTSSO_TOTP_ENCRYPTION_KEY`가 필요하고, 포털 라우터는 `serve`가 아직 마운트하지 않는다. 이 디렉터리의 compose는 둘 다 설정하지 않는다.
+`0005_totp_mfa.sql`은 TOTP 2단계 인증 등록 테이블(`totp_enrollments`)을, `0006_user_portal_sessions.sql`은 최종 사용자 포털 세션과 가입 초대 테이블(`user_portal_sessions`, `realm_signup_invites`)을 더한다. 셋 다 강제 RLS이고 `rustsso_app`만 `SELECT`·`INSERT`·`UPDATE`할 수 있다. 테이블이 있다고 기능이 켜지는 것은 아니다. 운영자 TOTP에는 admin 리스너와 `RUSTSSO_TOTP_ENCRYPTION_KEY`가 필요하고, 포털에는 `RUSTSSO_PORTAL_ENABLED`가 필요하다. 이 디렉터리의 compose는 둘 다 설정하지 않는다.
+
+`0007_v12_v13_enterprise.sql`은 테이블 8개를 더한다: 여러 인스턴스의 공유 상태(`ephemeral_state_entries`), 암호화된 서명 키(`realm_signing_keys`), 조직(`organizations`, `organization_domains`, `organization_memberships`), SCIM 그룹(`scim_groups`, `scim_group_members`), 속도 카운터(`auth_rate_limit_buckets`). 모두 강제 RLS이고 `rustsso_app`만 쓰며, 스위치를 켜지 않은 서버는 조직 테이블(admin 리스너의 조직 화면) 말고는 쓰지 않는다. `0001`~`0007`을 모두 적용하면 테이블은 40개다(`_sqlx_migrations`와 `rustsso_oidc.nhi_jti_claims` 포함).
 
 저장소에는 아직 설정을 DB에 반영하는 `apply` 명령이 없다. Phase 1에 필요한 행은 `rustsso_owner`로 직접 넣는다. 강제 RLS는 소유자에게도 적용되므로 realm을 지정한다.
 
@@ -135,6 +137,29 @@ dc up -d
 dc ps                                               # 둘 다 healthy
 dc logs rustsso-api | grep 'rustsso is serving'     # machine_identities=true resource_servers=true
 ```
+
+### 첫 운영자
+
+admin 리스너(`RUSTSSO_ADMIN_*` 3개)를 켠 배포에서만 필요하다. 이 디렉터리의 compose는 켜지 않는다. `bootstrap-admin`은 `realms`에 쓰므로 `rustsso_app`이 아니라 부트스트랩 슈퍼유저로 접속한다. 접속 문자열은 인자가 아니라 환경 변수로 넘긴다.
+
+```sh
+PW=$(sed -n 's/^RUSTSSO_PG_SUPERUSER_PASSWORD=//p' deploy/.env.auth)
+DATABASE_URL="postgres://postgres:$PW@rustsso-postgres:5432/rustsso" \
+    dc run --rm --no-deps -e DATABASE_URL rustsso-api bootstrap-admin --home-region KR --country KR
+```
+
+`admin` realm이 없으면 만들고, 운영자 한 명과 10분 동안 유효한 1회용 토큰을 만들어 토큰을 화면에 한 번만 출력한다. 로그에는 남지 않는다. 그 토큰으로 admin 리스너의 `POST /admin/v1/bootstrap/start`와 `/finish`를 콘솔 origin의 페이지에서 불러 첫 Passkey를 등록한다. **등록 화면은 `apps/console`에 없다.** Passkey를 등록하기 전에는 명령을 다시 실행해 새 토큰을 받을 수 있고(이전 토큰은 무효), 등록한 뒤에는 명령이 거부된다.
+
+`invite_only` realm의 초대는 콘솔이나 CLI로 만든다. CLI는 `rustsso_app` 접속으로 충분하다.
+
+```sh
+dc run --rm --no-deps rustsso-api invite create --realm ecosystem --max-uses 1     # 코드는 한 번만 출력된다
+dc run --rm --no-deps rustsso-api invite list --realm ecosystem
+```
+
+### 1.2·1.3 기능
+
+모두 기본 꺼짐이고 이 디렉터리의 compose는 어느 것도 켜지 않는다. 환경 변수와 설정 파일 형식은 [`docs/architecture.md`](../docs/architecture.md#1213-기능-스위치-기본-꺼짐)에 있다. 설정 파일(`forward-auth`, SSF, SCIM, 외부 IdP)은 `registry/`처럼 `0600`, `10001:10001`로 두고 읽기 전용으로 마운트한다. `RUSTSSO_RATE_LIMIT_ENABLED`를 켜면 `RUSTSSO_RATE_LIMIT_CONFIG`의 `trusted_proxies`에 Caddy 네트워크의 대역을 적는다. 적지 않으면 모든 요청이 Caddy 주소 하나로 세어진다. 여러 인스턴스에서 속도 카운터를 PostgreSQL에 두면 오래된 행은 운영자가 지운다.
 
 ## 4. Caddy
 
