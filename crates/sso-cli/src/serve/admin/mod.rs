@@ -14,6 +14,7 @@
 //! | `POST /admin/v1/session/logout` | revokes the session and clears the cookie |
 //! | `GET /admin/v1/status`, `/realms`, `/realms/{realm}/...` | read-only inventory ([`read`]) |
 //! | `POST /admin/v1/realms/{realm}/nhi/{uuid}/revoke`, `.../policy-requests/{id}/approve` | the two mutations ([`mutate`]) |
+//! | `GET /admin/v1/overview`, `/realms/{realm}/summary` | how far the setup is, and what each realm served here holds ([`overview`]) |
 //! | `/admin/v1/realms/{realm}/invites`, `.../organizations` | invitations and organizations of any realm served here ([`access`]) |
 //! | `/admin/v1/me/*` | the operator's own passkeys, recovery codes and TOTP ([`me`]) |
 //! | `POST /admin/v1/bootstrap/start`, `/finish` | the first operator's passkey, for whoever holds the bootstrap token ([`bootstrap`]) |
@@ -36,6 +37,7 @@ mod auth;
 mod bootstrap;
 mod me;
 mod mutate;
+mod overview;
 mod read;
 mod session;
 
@@ -77,8 +79,15 @@ use super::{
 pub const ENV_ADMIN_LISTEN_ADDR: &str = "RUSTSSO_ADMIN_LISTEN_ADDR";
 /// Environment variable of the origin the admin console is served from, exactly as a
 /// browser sends it in `Origin`, e.g. `https://admin.example.com`. It must belong to the
-/// relying party id (`RUSTSSO_RP_ID`), or no enrolled passkey could sign in there.
+/// relying party id ([`ENV_ADMIN_RP_ID`]), or no enrolled passkey could sign in there.
 pub const ENV_ADMIN_RP_ORIGIN: &str = "RUSTSSO_ADMIN_RP_ORIGIN";
+/// Environment variable of the WebAuthn relying party id of the admin API alone, e.g.
+/// `admin.example.com`: the host of [`ENV_ADMIN_RP_ORIGIN`] or a parent domain of it. Unset
+/// or empty, it is that of the public server, `RUSTSSO_RP_ID`.
+///
+/// A passkey belongs to the relying party id it was enrolled under for good. Changing this
+/// for a deployment that has operators locks out every one whose passkeys are of the old id.
+pub const ENV_ADMIN_RP_ID: &str = "RUSTSSO_ADMIN_RP_ID";
 /// Environment variable of the key CSRF tokens are derived with: at least 32 bytes of text
 /// that is not a placeholder, e.g. the output of `openssl rand -base64 48`. The same on
 /// every instance.
@@ -109,6 +118,8 @@ pub const SESSION_TTL: Duration = Duration::hours(8);
 pub struct AdminSettings {
     listen_addr: SocketAddr,
     origin: String,
+    /// `None`: that of the public server.
+    rp_id: Option<String>,
     cookie_secret: SecretBytes,
     loopback_dev: bool,
     totp: Option<TotpKeyring>,
@@ -146,6 +157,26 @@ fn totp_keyring(text: &str) -> Option<TotpKeyring> {
     TotpKeyring::new(&URL_SAFE_NO_PAD.encode(&id.as_ref()[..12]), key.expose()).ok()
 }
 
+/// Whether `rp_id` is a relying party id a page on `host` may use: `host` itself, or a
+/// domain above it with a dot in it. A browser also refuses a public suffix such as `co.uk`,
+/// which nothing here knows the list of. Only a lower-case DNS name is one: no address, no
+/// port, no scheme.
+fn is_rp_id_of(rp_id: &str, host: &str) -> bool {
+    let label = |label: &str| {
+        let allowed = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-';
+        (1..=63).contains(&label.len())
+            && label.bytes().all(allowed)
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    let numeric = |label: &str| label.bytes().all(|c| c.is_ascii_digit());
+    let above = |parent: &str| parent.ends_with('.') && rp_id.contains('.');
+    rp_id.len() <= 253
+        && rp_id.split('.').all(label)
+        && !rp_id.rsplit('.').next().is_some_and(numeric)
+        && (rp_id == host || host.strip_suffix(rp_id).is_some_and(above))
+}
+
 impl AdminSettings {
     /// The settings in the environment, or `None` if it names none of them.
     ///
@@ -157,7 +188,7 @@ impl AdminSettings {
     }
 
     /// The settings `var` gives, by the name of the environment variable. `None` if all
-    /// four are unset or empty: the admin API stays off.
+    /// five are unset or empty: the admin API stays off.
     ///
     /// # Errors
     ///
@@ -165,8 +196,8 @@ impl AdminSettings {
     /// [`ServeError::InvalidSetting`] for an address that is not `address:port`, an origin
     /// that is not a lower-case `https://host[:port]` (or, only with
     /// [`ENV_ADMIN_DEV_LOOPBACK`], `http://` on a loopback host), that switch with an address
-    /// that is not a loopback one, and a secret shorter than 32 bytes or made of a repeated
-    /// pattern; and, whatever else is set, for an [`ENV_TOTP_ENCRYPTION_KEY`] that is not
+    /// that is not a loopback one, an [`ENV_ADMIN_RP_ID`] that is not a host name the origin
+    /// belongs to, and a secret shorter than 32 bytes or made of a repeated pattern; and, whatever else is set, for an [`ENV_TOTP_ENCRYPTION_KEY`] that is not
     /// 32 random bytes.
     pub fn resolve(
         var: impl Fn(&'static str) -> Option<String>,
@@ -188,6 +219,7 @@ impl AdminSettings {
             ENV_ADMIN_RP_ORIGIN,
             ENV_ADMIN_COOKIE_SECRET,
             ENV_ADMIN_DEV_LOOPBACK,
+            ENV_ADMIN_RP_ID,
         ];
         if names.into_iter().all(|name| var(name).is_none()) {
             return Ok(None);
@@ -213,6 +245,15 @@ impl AdminSettings {
                  host only together with RUSTSSO_ADMIN_DEV_LOOPBACK=true)",
             );
         }
+        let rp_id = var(ENV_ADMIN_RP_ID);
+        let host = super::origin_host(&origin).unwrap_or_default();
+        if rp_id.as_deref().is_some_and(|id| !is_rp_id_of(id, host)) {
+            return invalid(
+                ENV_ADMIN_RP_ID,
+                "it must be the lower-case host name of RUSTSSO_ADMIN_RP_ORIGIN or a parent \
+                 domain of it",
+            );
+        }
         // A cookie without `Secure` is for this machine: nothing else may reach the listener.
         if loopback_dev && !listen_addr.ip().is_loopback() {
             return invalid(
@@ -230,6 +271,7 @@ impl AdminSettings {
         Ok(Some(Self {
             listen_addr,
             origin,
+            rp_id,
             cookie_secret: secret,
             loopback_dev,
             totp,
@@ -279,9 +321,11 @@ pub struct AdminState {
 struct Inner {
     listen_addr: SocketAddr,
     origin: String,
+    /// The relying party id of every passkey ceremony of this API.
+    rp_id: String,
     realm: String,
     /// The realms the configuration declares, the operators' own among them.
-    realms: BTreeSet<String>,
+    realms: BTreeMap<String, RealmKind>,
     cookie_name: &'static str,
     secure_cookie: bool,
     csrf_key: hmac::Key,
@@ -322,7 +366,8 @@ impl AdminState {
     /// # Errors
     ///
     /// [`ServeError::InvalidSetting`] unless `config` declares exactly one `workforce_admin`
-    /// realm, the admin origin belongs to the relying party id of `serve`, and the admin
+    /// realm, the admin origin belongs to the relying party id of `admin` or, if it names
+    /// none, of `serve`, and the admin
     /// listener is not the public one.
     pub fn new(
         admin: AdminSettings,
@@ -347,8 +392,9 @@ impl AdminState {
         if port != 0 && port == serve.listen_addr.port() {
             return invalid(ENV_ADMIN_LISTEN_ADDR, "it is the public listener's port");
         }
+        let rp_id = admin.rp_id.unwrap_or_else(|| serve.rp_id.clone());
         let webauthn_config = WebAuthnConfig {
-            rp_id: serve.rp_id.clone(),
+            rp_id: rp_id.clone(),
             rp_origin: admin.origin.clone(),
             rp_name: "rustsso admin".to_owned(),
         };
@@ -374,13 +420,17 @@ impl AdminState {
         let totp = admin
             .totp
             .map(|keyring| TotpService::new(pools.app.clone(), keyring));
+        let declared = config.bundle().realms.iter();
         Ok(Self {
             webhook: None,
             inner: Arc::new(Inner {
                 listen_addr: admin.listen_addr,
                 origin: admin.origin,
+                rp_id,
                 realm: realm.realm_id.clone(),
-                realms: config.realms(),
+                realms: declared
+                    .map(|(id, realm)| (id.clone(), realm.kind))
+                    .collect(),
                 cookie_name: if admin.loopback_dev {
                     DEV_COOKIE_NAME
                 } else {
@@ -477,8 +527,8 @@ impl AdminState {
 }
 
 /// The router of the admin listener: the session routes and, behind the session, the
-/// read-only routes of [`read`], the mutations of [`mutate`], the operator's own security
-/// settings ([`me`]) and `resources`.
+/// read-only routes of [`read`] and [`overview`], the mutations of [`mutate`], the operator's
+/// own security settings ([`me`]) and `resources`.
 ///
 /// Every route of `resources` (which must be under `/admin/v1/`) is reached only by a
 /// request [`auth::authorize`] let through, and finds its caller as an [`AdminPrincipal`].
@@ -488,6 +538,7 @@ pub fn build_admin_router(state: AdminState, resources: Router) -> Router {
         .route("/admin/v1/session/logout", post(session::logout))
         .with_state(state.clone())
         .merge(read::router(state.clone()))
+        .merge(overview::router(state.clone()))
         .merge(mutate::router(state.clone()))
         .merge(access::router(state.clone()))
         .merge(me::router(state.clone()))
@@ -509,7 +560,38 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-    use super::totp_keyring;
+    use super::{is_rp_id_of, totp_keyring};
+
+    #[test]
+    fn a_relying_party_id_is_the_host_or_a_domain_above_it() {
+        let host = "console.admin.example.com";
+        for good in [host, "admin.example.com", "example.com"] {
+            assert!(is_rp_id_of(good, host), "{good}");
+        }
+        assert!(is_rp_id_of("localhost", "localhost"));
+        let long = "a".repeat(64);
+        for (bad, host) in [
+            ("", host),
+            ("com", host),
+            ("ample.com", host),
+            (".example.com", host),
+            ("example.com.", host),
+            ("Example.com", host),
+            ("example.com:443", host),
+            ("https://example.com", host),
+            ("other.example.com", host),
+            ("a.console.admin.example.com", host),
+            ("localhost", "admin.localhost"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("0.0.1", "127.0.0.1"),
+            ("::1", "::1"),
+            ("-a.example.com", "-a.example.com"),
+            ("exam_ple.com", "exam_ple.com"),
+            (&long, &long),
+        ] {
+            assert!(!is_rp_id_of(bad, host), "{bad} of {host}");
+        }
+    }
 
     #[test]
     fn a_totp_key_is_spelled_one_way_in_hex_and_one_in_base64url() {

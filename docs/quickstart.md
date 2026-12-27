@@ -1,12 +1,43 @@
-# Quickstart: 로컬 Docker로 첫 NHI 토큰까지
+# Quickstart
 
-이 문서의 명령은 커밋 `97f768e`에서 빌드한 이미지로 2026-12-27에 macOS(arm64) Docker에서 끝까지 실행해 확인했다(6단계의 첫 운영자 등록은 예외이며, 확인 범위를 그 절에 적었다). 운영 배포는 [`deploy/README.md`](../deploy/README.md)를 따른다. 여기서는 그 compose 파일에 로컬용 덮어쓰기([`quickstart.compose.yml`](quickstart.compose.yml))를 얹는다.
+- [60초 데모](#60초-데모): 게시된 이미지로 콘솔과 포털을 열어 본다. 컴파일과 설정이 없다.
+- [소스 빌드로 첫 NHI 토큰까지](#소스-빌드로-첫-nhi-토큰까지): 직접 빌드한 이미지에 머신 신원을 등록하고 토큰을 발급·조회·회수한다.
+
+둘은 포트 `3000`과 `8080`을 함께 쓰므로 하나씩 실행한다.
+
+## 60초 데모
+
+필요한 것은 Docker Compose와 이 저장소뿐이다. 명령은 저장소 루트에서 실행한다. **로컬 데모 전용이며 운영에 쓰지 않는다.**
+
+```sh
+docker compose -f deploy/docker-compose.demo.yml up -d
+curl -s http://localhost:8080/readyz                                        # {"status":"ready"}
+docker compose -f deploy/docker-compose.demo.yml run --rm bootstrap-admin   # 토큰을 한 번만 출력한다
+```
+
+1. 10분 안에 <http://localhost:3001/bootstrap>을 열어 토큰을 붙여 넣고 Passkey를 만든다. 시간이 지났으면 `bootstrap-admin`을 다시 실행한다. Passkey를 등록한 뒤에는 거부된다.
+2. <http://localhost:3001/login>에서 그 Passkey로 로그인한다. 등록만으로는 로그인되지 않는다.
+3. `/security`에서 백업용 TOTP를 등록하고, 가능하면 다른 인증기로 두 번째 Passkey도 만든다. 콘솔 로그인은 Passkey로만 된다. 운영자 realm(`workforce_admin`)은 복구 코드를 발급하지 않는다. 데모에는 TOTP에 필요한 `RUSTSSO_TOTP_ENCRYPTION_KEY`가 설정되어 있다.
+4. 콘솔 첫 화면으로 돌아간다. 1.4부터는 설정 체크리스트와 realm별 현황이 있어 남은 일을 볼 수 있다. 데모의 `ecosystem` realm에는 OIDC 클라이언트와 NHI가 없으므로 두 항목은 `To do`로 남는다. 1.3.1의 첫 화면에는 체크리스트가 없다.
+5. <http://localhost:3000/signup>에서 최종 사용자 계정을 만들고 `/account/security`를 본다.
+
+주소는 `localhost`로 연다. Passkey의 RP ID가 `localhost`라 `127.0.0.1`에서는 등록할 수 없다. 이미지 버전을 고정하려면 명령 앞에 `RUSTSSO_IMAGE_TAG=1.3.1`을 붙인다. 구성과 제한은 [`deploy/README.md`](../deploy/README.md#로컬-데모)에 있다.
+
+2026-12-27에 macOS(arm64) Docker에서 `1.3.1` 이미지로 기동, 재기동, 토큰 발급, 두 웹 앱의 화면과 등록 시작 응답까지 확인했다. **실제 브라우저와 인증기로 Passkey를 만드는 단계(1~5의 화면 조작)는 확인하지 않았다.**
+
+```sh
+docker compose -f deploy/docker-compose.demo.yml down -v    # 키와 데이터까지 삭제
+```
+
+## 소스 빌드로 첫 NHI 토큰까지
+
+이 절차의 명령은 커밋 `97f768e`에서 빌드한 이미지로 2026-12-27에 macOS(arm64) Docker에서 끝까지 실행해 확인했다(6단계의 첫 운영자 등록은 예외이며, 확인 범위를 그 절에 적었다). 운영 배포는 [`deploy/README.md`](../deploy/README.md)를 따른다. 여기서는 그 compose 파일에 로컬용 덮어쓰기([`quickstart.compose.yml`](quickstart.compose.yml))를 얹는다.
 
 로컬 구성이 운영과 다른 점은 세 가지다. API를 `http://localhost:8080`으로 열고, TLS가 없으며, admin API를 루프백 개발 모드로 켠다. 셋 다 운영에서 쓰면 안 된다.
 
 필요한 것: Docker(compose 포함), OpenSSL 3 이상, Python 3과 `cryptography`(토큰 요청 스크립트용). 명령은 저장소 루트에서 실행한다.
 
-## 1. 이미지와 환경 파일
+### 1. 이미지와 환경 파일
 
 ```sh
 docker build -t rustsso:selfhost .
@@ -36,7 +67,7 @@ dc config --format json | grep -E '"name": "rustsso'    # 모두 rustsso-quickst
 
 이름에 `rustsso-auth`나 `rustsso_pg_data`가 보이면 `-f docs/quickstart.compose.yml`이 빠진 것이다. 멈추고 `dc` 정의를 고친다.
 
-## 2. 설정과 키
+### 2. 설정과 키
 
 `serve`는 설정 번들이 가드레일을 통과하고, 번들이 선언한 realm마다 키가 있어야 기동한다. 예제 번들(`examples/config`)은 realm 두 개를 선언한다: 운영자용 `admin`(`workforce_admin`)과 서비스용 `ecosystem`.
 
@@ -57,7 +88,7 @@ docker run --rm -v $S/config:/c:ro rustsso:selfhost check /c
 
 `check`가 `OPA-08`로 실패하면 `nhi/agent-triage.yaml`의 `expires_at`이 지났거나 365일보다 멀다. 오늘부터 1년 이내 날짜로 고친다.
 
-## 3. 첫 머신 신원과 자원 서버 등록
+### 3. 첫 머신 신원과 자원 서버 등록
 
 에이전트의 Ed25519 키를 만든다. 서버에는 공개키만 준다.
 
@@ -81,7 +112,7 @@ find $S/secrets $S/registry -type f -exec chmod 0600 {} +
 
 Linux에서는 컨테이너의 uid `10001`이 읽을 수 있도록 `sudo chown -R 10001:10001 $S/secrets $S/registry`도 실행한다. 파일이 `0600`/`0400`이 아니거나 경로에 심볼릭 링크가 있으면 `serve`가 기동을 거부한다.
 
-## 4. 데이터베이스와 첫 realm
+### 4. 데이터베이스와 첫 realm
 
 ```sh
 dc up -d rustsso-postgres
@@ -90,7 +121,7 @@ COMPOSE_FILE=deploy/docker-compose.auth.yml:docs/quickstart.compose.yml deploy/a
 # ... ok: schema, roles and grants are in place
 ```
 
-저장소에는 아직 설정을 DB에 반영하는 `apply` 명령이 없다. 필요한 행은 스키마 소유자 롤로 넣는다. 강제 RLS는 소유자에게도 적용되므로 `app.realm_id`를 지정해야 한다.
+저장소에는 아직 설정을 DB에 반영하는 `apply` 명령이 없고, admin API의 적용 경로도 NHI는 쓰지 않는다. `nhi/*.yaml`만으로는 신원이 생기지 않는다. 필요한 행은 스키마 소유자 롤로 넣는다. 강제 RLS는 소유자에게도 적용되므로 `app.realm_id`를 지정해야 한다.
 
 ```sh
 dc exec -T rustsso-postgres psql -X -v ON_ERROR_STOP=1 --single-transaction -U rustsso_owner -d rustsso <<SQL
@@ -114,7 +145,7 @@ VALUES ('$NHI_ID', 'ecosystem', 'ai_agent', 'orders-agent', '$OWNER',
 SQL
 ```
 
-## 5. 기동과 첫 토큰
+### 5. 기동과 첫 토큰
 
 ```sh
 dc up -d --build
@@ -158,7 +189,7 @@ curl -s http://localhost:8080/realms/ecosystem/oauth2/introspect \
 
 회수는 되돌릴 수 없다. 계속하려면 새 `nhi_id`로 3~4단계의 신원 부분을 다시 한다. 개념과 보증은 [`ai-native-nhi.md`](ai-native-nhi.md)에 있다.
 
-## 6. 콘솔
+### 6. 콘솔
 
 덮어쓰기 파일은 `apps/console`을 빌드해 API 컨테이너와 같은 네트워크 네임스페이스에 띄운다. 루프백 개발 모드에서는 admin 리스너가 `127.0.0.1:8081`에만 묶이기 때문이다.
 
@@ -181,7 +212,7 @@ DATABASE_URL="postgres://postgres:$PW@rustsso-postgres:5432/rustsso" \
 
 이 절차는 커밋 `c4ca8ae`에서 토큰 발급과 콘솔 BFF의 `/api/admin/bootstrap/start` 응답까지 실행해 확인했다. **실제 브라우저와 인증기로 Passkey를 만드는 단계는 확인하지 않았다.** 콘솔이 하는 일은 [`apps/console/README.md`](../apps/console/README.md)와 [`architecture.md`](architecture.md)에 있다.
 
-## 정리
+### 정리
 
 ```sh
 dc down -v --rmi local                      # rustsso-quickstart 프로젝트와 rustsso_quickstart_pg_data만 지운다
@@ -191,7 +222,7 @@ rm -rf $S agent.pem /tmp/rustsso-venv deploy/.env.quickstart
 
 `dc`는 반드시 1단계에서 정의한 것(덮어쓰기 파일 포함)을 쓴다. `-f deploy/docker-compose.auth.yml`만으로 `down -v`를 실행하면 운영용 `rustsso_pg_data` 볼륨이 대상이 된다.
 
-## 다음 단계
+### 다음 단계
 
 - 자원 서버에 검증 붙이기: [`examples/integrations/fastapi-nhi`](../examples/integrations/fastapi-nhi/README.md)
 - 에이전트에 NHI 토큰과 MCP 연결하기: [`examples/integrations/mcp-agent`](../examples/integrations/mcp-agent/README.md)

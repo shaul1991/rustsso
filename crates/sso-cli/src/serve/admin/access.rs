@@ -66,7 +66,7 @@ fn may(
     permission: &str,
 ) -> Result<(), AdminError> {
     realm_slug(realm)?;
-    if !state.inner.realms.contains(realm) {
+    if !state.inner.realms.contains_key(realm) {
         return Err(AdminError::Forbidden);
     }
     principal.require(permission)

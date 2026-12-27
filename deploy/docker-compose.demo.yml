@@ -1,0 +1,198 @@
+# LOCAL DEMO ONLY - NOT FOR PRODUCTION. Prebuilt images, nothing to compile or fill in:
+#
+#   docker compose -f deploy/docker-compose.demo.yml up -d
+#   docker compose -f deploy/docker-compose.demo.yml run --rm bootstrap-admin
+#   docker compose -f deploy/docker-compose.demo.yml down -v      # removes keys and data too
+#
+# Account Portal http://localhost:3000/login, Admin Console http://localhost:3001/bootstrap,
+# API http://localhost:8080. Use `localhost`, not 127.0.0.1: passkeys are bound to that name.
+#
+# Every port is published on this machine's loopback only, over plain HTTP, and anybody who
+# can reach the portal may sign up. Keys and passwords are random, made on the first start and
+# kept unencrypted in the `state` volume. deploy/README.md describes a real deployment.
+name: rustsso-demo
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-rustsso-image: &rustsso-image ghcr.io/shaul1991/rustsso:${RUSTSSO_IMAGE_TAG:-latest}
+x-postgres-image: &postgres-image postgres:16.16
+
+services:
+  # Generates the signing keys, MAC keys and passwords once; does nothing on later starts.
+  init:
+    <<: *hardened
+    image: *rustsso-image
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    network_mode: none
+    volumes: ["state:/demo"]
+    entrypoint: ["/bin/bash", "-euc"]
+    command:
+      - |
+        [ -e /demo/ready ] && exit 0
+        umask 077
+        chmod 0755 /demo
+        for realm in admin ecosystem; do
+          dir=/demo/secrets/realms/$$realm
+          mkdir -p $$dir
+          openssl genpkey -algorithm ed25519 -outform DER -out $$dir/signing.pk8
+          openssl rand -out $$dir/mac.key 32
+        done
+        for key in re-enrollment subject-digest pii-kek email-hash; do
+          openssl rand -out /demo/secrets/$$key.key 32
+        done
+        superuser=$$(openssl rand -hex 32) app=$$(openssl rand -hex 32) realm_admin=$$(openssl rand -hex 32)
+        printf %s "$$superuser" >/demo/pg-superuser
+        echo "DATABASE_URL=postgres://postgres:$$superuser@postgres:5432/rustsso" >/demo/bootstrap.env
+        cat >/demo/serve.env <<EOT
+        RUSTSSO_APP_DB_PASSWORD=$$app
+        RUSTSSO_REALM_ADMIN_DB_PASSWORD=$$realm_admin
+        DATABASE_URL=postgres://rustsso_app:$$app@postgres:5432/rustsso
+        RUSTSSO_REALM_ADMIN_DATABASE_URL=postgres://rustsso_realm_admin:$$realm_admin@postgres:5432/rustsso
+        RUSTSSO_ADMIN_COOKIE_SECRET=$$(openssl rand -hex 32)
+        RUSTSSO_OIDC_CONSENT_HMAC_KEY=$$(openssl rand -hex 32)
+        RUSTSSO_TOTP_ENCRYPTION_KEY=$$(openssl rand -hex 32)
+        EOT
+        chown -R 10001:10001 /demo/secrets /demo/serve.env /demo/bootstrap.env
+        chown 999:999 /demo/pg-superuser      # `postgres` in the Debian image
+        touch /demo/ready
+
+  postgres:
+    image: *postgres-image
+    depends_on:
+      init: { condition: service_completed_successfully }
+    environment:
+      POSTGRES_PASSWORD_FILE: /demo/pg-superuser
+      POSTGRES_DB: rustsso
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - state:/demo:ro
+    networks: [internal]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "rustsso"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Runs deploy/apply-migrations.sh unchanged, then adds the rows of the two demo realms.
+  # The script reaches PostgreSQL with `docker compose exec`; here the function `docker` runs
+  # the same command from inside the database's network namespace instead.
+  migrate:
+    <<: *hardened
+    image: *postgres-image
+    user: "10001:10001"
+    depends_on:
+      postgres: { condition: service_healthy }
+    network_mode: service:postgres
+    environment:
+      PGHOST: 127.0.0.1
+      RUSTSSO_ENV_FILE: /demo/serve.env
+    tmpfs: [/tmp]     # here-documents
+    volumes:
+      - state:/demo:ro
+      - ./apply-migrations.sh:/repo/deploy/apply-migrations.sh:ro
+      - ../migrations:/repo/migrations:ro
+    entrypoint: ["/bin/bash", "-euc"]
+    command:
+      - |
+        docker() {
+          while [ "$$1" != rustsso-postgres ]; do shift; done
+          shift
+          PGOPTIONS='-c lock_timeout=5s -c client_min_messages=warning' "$$@"
+        }
+        export -f docker
+        bash /repo/deploy/apply-migrations.sh
+        psql -X -q -v ON_ERROR_STOP=1 -U rustsso_owner -d rustsso <<'SQL'
+        INSERT INTO realms (realm_id, kind, mfa_policy, session_idle_sec, allow_self_recovery)
+        VALUES ('admin', 'workforce_admin', 'required_passkey', 900, FALSE),
+               ('ecosystem', 'ecosystem', 'optional_step_up', 1800, TRUE)
+        ON CONFLICT (realm_id) DO NOTHING;
+        SQL
+
+  rustsso:
+    <<: *hardened
+    image: *rustsso-image
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    environment:
+      RUSTSSO_BASE_URL: http://localhost:8080
+      RUSTSSO_RP_ID: localhost
+      RUSTSSO_CONFIG_DIR: /etc/rustsso/config
+      RUSTSSO_SECRETS_DIR: /demo/secrets
+      # The admin listener stays on this container's own loopback. It is never published.
+      RUSTSSO_ADMIN_LISTEN_ADDR: 127.0.0.1:8081
+      RUSTSSO_ADMIN_RP_ORIGIN: http://localhost:3001
+      RUSTSSO_ADMIN_RP_ID: localhost     # read from 1.4.0 on
+      RUSTSSO_ADMIN_DEV_LOOPBACK: "true"
+      RUSTSSO_PORTAL_ENABLED: "true"
+      RUSTSSO_PORTAL_ORIGIN: http://localhost:3000
+      RUSTSSO_PORTAL_DEV_LOOPBACK: "true"
+      RUSTSSO_PORTAL_SIGNUP_MODES: '{"ecosystem": "open"}'
+      RUSTSSO_PORTAL_HOME_REGION: US
+      RUSTSSO_PORTAL_DECLARED_COUNTRY: US
+    volumes:
+      - state:/demo:ro
+      # Without nhi/: the example identity there has a fixed expiry date.
+      - ../examples/config/realms:/etc/rustsso/config/realms:ro
+      - ../examples/config/apps:/etc/rustsso/config/apps:ro
+      - ../examples/config/partners:/etc/rustsso/config/partners:ro
+    networks: [internal, edge]
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:3001:3001"     # the console, which shares this network namespace
+    entrypoint: ["/bin/bash", "-euc"]
+    command: ["set -a; . /demo/serve.env; exec rustsso serve"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rustsso-probe", "/readyz"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  console:
+    <<: *hardened
+    image: ghcr.io/shaul1991/rustsso-console:${RUSTSSO_IMAGE_TAG:-latest}
+    depends_on:
+      rustsso: { condition: service_healthy }
+    network_mode: service:rustsso     # the only way to the admin listener
+    tmpfs: [/tmp, /app/.next/cache]
+    environment:
+      PORT: "3001"
+      RUSTSSO_ADMIN_INTERNAL_URL: http://127.0.0.1:8081
+      CONSOLE_ALLOWED_ORIGIN: http://localhost:3001
+      RUSTSSO_ADMIN_DEV_LOOPBACK: "true"
+
+  account:
+    <<: *hardened
+    image: ghcr.io/shaul1991/rustsso-account:${RUSTSSO_IMAGE_TAG:-latest}
+    depends_on:
+      rustsso: { condition: service_healthy }
+    networks: [edge]
+    ports: ["127.0.0.1:3000:3000"]
+    tmpfs: [/tmp, /app/.next/cache]
+    environment:
+      RUSTSSO_PORTAL_INTERNAL_URL: http://rustsso:8080
+      ACCOUNT_ALLOWED_ORIGIN: http://localhost:3000
+
+  # Not started by `up`. Prints a single-use token, valid for 10 minutes, for /bootstrap.
+  bootstrap-admin:
+    <<: *hardened
+    image: *rustsso-image
+    profiles: [bootstrap]
+    networks: [internal]
+    volumes: ["state:/demo:ro"]
+    entrypoint: ["/bin/bash", "-euc"]
+    command: ["set -a; . /demo/bootstrap.env; exec rustsso bootstrap-admin --home-region US --country US"]
+
+volumes:
+  state:
+  pg_data:
+
+networks:
+  internal: { internal: true }
+  edge:

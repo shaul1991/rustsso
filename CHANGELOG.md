@@ -2,7 +2,17 @@
 
 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따른다. 괄호 안 번호는 이 저장소의 PR이다.
 
-## [1.3.1] — 미배포
+## [1.4.0] — 미배포
+
+### 추가
+
+- **60초 로컬 데모** (`deploy/docker-compose.demo.yml`): GHCR 이미지로 서버, 콘솔, 포털, PostgreSQL을 띄운다. 키 생성과 마이그레이션이 자동이고 포트는 루프백에만 연다. `bootstrap-admin` 서비스가 첫 운영자의 토큰을 출력한다. 로컬 데모 전용이다.
+- **콘솔 첫 화면의 설정 체크리스트와 전체 realm 현황**: 운영자 Passkey, 백업 수단(TOTP 또는 남은 복구 코드), 애플리케이션 realm, OIDC 클라이언트, 초대, NHI의 준비 상태와 realm별 개수를 보여 준다. API는 `GET /admin/v1/overview`와 `GET /admin/v1/realms/{realm}/summary`이고 읽기 전용이다. BFF 허용 경로에도 더해져 31개가 됐다.
+- **`RUSTSSO_ADMIN_RP_ID`**: admin API의 WebAuthn RP ID를 공개 서버와 따로 정한다. 없으면 이전처럼 `RUSTSSO_RP_ID`를 쓴다. **운영자가 이미 있는 배포에서 바꾸면 이전 RP ID로 등록한 Passkey로는 로그인할 수 없다.**
+- **`RUSTSSO_DB_MAX_CONNECTIONS`(2~64, 기본 16), `RUSTSSO_REALM_ADMIN_DB_MAX_CONNECTIONS`(1~16, 기본 4)**: 두 DB 풀의 상한. 기본값은 이전의 고정값과 같고, 범위를 벗어나면 기동을 거부한다.
+- **영문 README**: `README.md`는 영어이고 한국어판은 `README.ko.md`로 옮겼다.
+
+## [1.3.1] — 2026-12-27
 
 ### 추가
 
@@ -79,7 +89,7 @@ v1.0의 라이브러리 모듈을 `rustsso serve`에 연결했다. **모두 기�
 
 ## v1.0.0-rc.1 — 미배포
 
-첫 릴리스 후보다. 태그를 찍기 전까지 크레이트 버전은 `0.1.0`이고 `rustsso --version`도 그렇게 답한다. 아직 없는 기능은 [`README.md`](README.md#아직-없는-것)에 있다.
+첫 릴리스 후보다. 태그를 찍기 전까지 크레이트 버전은 `0.1.0`이고 `rustsso --version`도 그렇게 답한다. 아직 없는 기능은 [`README.ko.md`](README.ko.md#아직-없는-것)에 있다.
 
 ### Wave 0 — 뼈대
 
