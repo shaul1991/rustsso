@@ -3597,12 +3597,14 @@ dependencies = [
 name = "sso-storage"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "serde_json",
  "sqlx",
  "thiserror 2.0.24",
  "time",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
