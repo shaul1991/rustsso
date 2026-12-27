@@ -15,7 +15,7 @@
 
 ## 미리 준비할 것
 
-1. **이미지.** 공개 레지스트리가 없다. 저장소의 `Dockerfile`과 `apps/console/Dockerfile`로 빌드해 자신의 레지스트리에 올리고 `image.repository`·`image.tag`를 지정한다.
+1. **이미지.** `v1.3.1`부터 게시하는 [GHCR 이미지](../../README.md#미리-빌드한-이미지-ghcr)를 쓰거나, 저장소의 `Dockerfile`과 `apps/console/Dockerfile`로 빌드해 자신의 레지스트리에 올린다. 어느 쪽이든 `image.repository`·`image.tag`(콘솔은 `console.image.*`)를 지정한다.
 2. **PostgreSQL 16.** `migrations/*.sql`을 적용하고 롤 4개와 `jti` 저장소를 만든다. 기준은 [`deploy/apply-migrations.sh`](../../apply-migrations.sh)가 하는 일과 그 검증 쿼리다(이 스크립트 자체는 compose용이다).
 3. **Secret과 ConfigMap.**
 

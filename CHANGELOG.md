@@ -2,7 +2,14 @@
 
 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따른다. 괄호 안 번호는 이 저장소의 PR이다.
 
-## [1.3.0] — 미배포
+## [1.3.1] — 미배포
+
+### 추가
+
+- **콘솔의 첫 운영자 등록 화면** (`/bootstrap`): `rustsso bootstrap-admin`의 1회용 토큰으로 첫 Passkey를 등록한다. BFF 허용 경로에 `POST /bootstrap/start`·`/bootstrap/finish`가 더해져 29개가 됐다. 실제 브라우저와 하드웨어 인증기로는 확인하지 않았다. (#3)
+- **컨테이너 이미지 게시**: `v*` 태그를 push하면 `rustsso`, `rustsso-console`, `rustsso-account`의 `linux/amd64`·`linux/arm64` 이미지를 SBOM·provenance와 함께 GHCR에 올린다.
+
+## [1.3.0] — 2026-12-27
 
 v1.2(AI 네이티브 OAuth, 여러 인스턴스, 엣지, 첫 운영자)와 v1.3(XML-DSig, SPIFFE, SSF/CAEP, 조직, SCIM 2.0)을 함께 담는다. 새 스위치는 **모두 기본 꺼짐**이다. 켜지 않은 배포에서 공개 리스너의 경로는 v1.1과 같다. 켰는데 설정이 일부만 있거나 틀리면 기동을 거부한다. 새 마이그레이션은 `0007` 하나이고 테이블 8개를 더해 40개가 된다.
 

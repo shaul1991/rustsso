@@ -42,7 +42,7 @@ rustsso serve      ─▶ SSF 수신자 (서명된 SET을 HTTPS로 push)
 | `sso-gateway` | `Authorization: Bearer`와 `X-Legacy-Api-Key`를 하나의 principal로 정규화, `act` 가드, outbound 키 브로커 | 호스트가 주입 |
 | `sso-mcp` | `rmcp` 도구 표면(읽기 4 + 제안 1), 감사 triage, 사람 승인 게이트, `PgChangeApplier`, `WebhookDispatcher`, SSF/CAEP 송신기. 라이브러리이며 전송 계층은 호스트 몫 | DB, 파일 |
 | `sso-cli` | `rustsso` 바이너리: `serve`와 운영 CLI, `/admin/v1`, `/healthz`·`/readyz`·`/metrics`. 1.1 기능(포털, 외부 IdP, 적용·키 회전·웹훅)과 1.2·1.3 기능은 스위치 뒤에 있다 | 전부 |
-| `apps/console` | Next.js 16.5.3 standalone 운영 콘솔. 자체 자격 증명과 DB 접근이 없는 BFF. `/security`는 운영자 본인의 Passkey·TOTP 관리 | HTTP |
+| `apps/console` | Next.js 16.5.3 standalone 운영 콘솔. 자체 자격 증명과 DB 접근이 없는 BFF. `/bootstrap`은 첫 운영자의 Passkey 등록, `/security`는 운영자 본인의 Passkey·TOTP 관리 | HTTP |
 | `apps/account` | Next.js 16.5.3 standalone 최종 사용자 인증(`/login`, `/signup`, `/mfa`, `/consent`)과 계정 포털(`/account/security`). 허용 목록 21개 경로의 BFF | HTTP |
 
 근거: 각 크레이트의 `src/lib.rs` 머리말, `crates/sso-cli/src/serve/mod.rs`.

@@ -1,6 +1,6 @@
 # Quickstart: 로컬 Docker로 첫 NHI 토큰까지
 
-이 문서의 명령은 커밋 `97f768e`에서 빌드한 이미지로 2026-12-27에 macOS(arm64) Docker에서 끝까지 실행해 확인했다. 운영 배포는 [`deploy/README.md`](../deploy/README.md)를 따른다. 여기서는 그 compose 파일에 로컬용 덮어쓰기([`quickstart.compose.yml`](quickstart.compose.yml))를 얹는다.
+이 문서의 명령은 커밋 `97f768e`에서 빌드한 이미지로 2026-12-27에 macOS(arm64) Docker에서 끝까지 실행해 확인했다(6단계의 첫 운영자 등록은 예외이며, 확인 범위를 그 절에 적었다). 운영 배포는 [`deploy/README.md`](../deploy/README.md)를 따른다. 여기서는 그 compose 파일에 로컬용 덮어쓰기([`quickstart.compose.yml`](quickstart.compose.yml))를 얹는다.
 
 로컬 구성이 운영과 다른 점은 세 가지다. API를 `http://localhost:8080`으로 열고, TLS가 없으며, admin API를 루프백 개발 모드로 켠다. 셋 다 운영에서 쓰면 안 된다.
 
@@ -168,7 +168,18 @@ curl -s http://localhost:3000/api/admin/session                               # 
 curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/admin/v1/status   # 404: 공개 리스너에는 admin 라우트가 없다
 ```
 
-브라우저에서 `http://localhost:3000/login`을 열면 Passkey 로그인 화면이 나온다. **실제 로그인까지는 이 Quickstart로 되지 않는다.** 로그인하려면 `admin` realm에 `localhost` RP ID로 Passkey를 등록한 운영자가 있어야 한다. `rustsso bootstrap-admin`이 운영자와 1회용 토큰을 만들고 `/admin/v1/bootstrap/{start,finish}`가 그 토큰으로 Passkey를 등록하지만([`deploy/README.md`](../deploy/README.md#첫-운영자) 참고), 콘솔에는 등록 화면이 없고 BFF도 이 경로를 전달하지 않는다. 등록 요청을 보낼 페이지는 직접 만들어야 한다. 운영자와 Passkey를 준비한 환경에서 콘솔이 하는 일은 [`apps/console/README.md`](../apps/console/README.md)와 [`architecture.md`](architecture.md)에 있다.
+브라우저에서 `http://localhost:3000/login`을 열면 Passkey 로그인 화면이 나온다. 로그인하려면 먼저 첫 운영자의 Passkey를 등록한다.
+
+```sh
+PW=$(sed -n 's/^RUSTSSO_PG_SUPERUSER_PASSWORD=//p' deploy/.env.quickstart)
+DATABASE_URL="postgres://postgres:$PW@rustsso-postgres:5432/rustsso" \
+    dc run --rm --no-deps -e DATABASE_URL rustsso-api bootstrap-admin --home-region KR --country KR
+# bootstrap token, shown once, valid until ...
+```
+
+10분 안에 `http://localhost:3000/bootstrap`을 열어 토큰을 붙여 넣고 Passkey를 만든다. 등록은 로그인이 아니므로 이어서 `/login`에서 그 Passkey로 로그인한다. 토큰의 재사용과 재발급은 [`deploy/README.md`](../deploy/README.md#첫-운영자)에 있다.
+
+이 절차는 커밋 `c4ca8ae`에서 토큰 발급과 콘솔 BFF의 `/api/admin/bootstrap/start` 응답까지 실행해 확인했다. **실제 브라우저와 인증기로 Passkey를 만드는 단계는 확인하지 않았다.** 콘솔이 하는 일은 [`apps/console/README.md`](../apps/console/README.md)와 [`architecture.md`](architecture.md)에 있다.
 
 ## 정리
 

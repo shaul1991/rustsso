@@ -43,9 +43,36 @@ ssh <target-host> 'cd /tmp && sha256sum -c rustsso-<tag>-arm64.tar.gz.sha256 \
 
 이미지에는 바이너리와 정책 파일만 있다. 설정·키·접속 문자열은 들어 있지 않다.
 
+### 미리 빌드한 이미지 (GHCR)
+
+`v*` 태그를 push하면 [`release-images.yml`](../.github/workflows/release-images.yml)이 `linux/amd64`·`linux/arm64` 이미지를 게시한다. `v1.3.0` 이하의 태그에는 이미지가 없다.
+
+| 이미지 | Dockerfile |
+| --- | --- |
+| `ghcr.io/shaul1991/rustsso` | `Dockerfile` |
+| `ghcr.io/shaul1991/rustsso-console` | `apps/console/Dockerfile` |
+| `ghcr.io/shaul1991/rustsso-account` | `apps/account/Dockerfile` |
+
+| 태그 | 예 | 바뀌는가 |
+| --- | --- | --- |
+| 버전 | `1.3.1`(`v` 없음) | 릴리스마다 하나 |
+| 마이너 | `1.3` | 다음 패치 릴리스로 옮겨 간다 |
+| 커밋 | `sha-<커밋 7자>` | 커밋마다 하나 |
+| `latest` | | 마지막으로 게시한 정식 버전 |
+
+`v1.4.0-rc.1` 같은 사전 릴리스는 버전 태그와 커밋 태그만 받는다. 운영에서는 버전이나 다이제스트로 고정한다. 이미지에는 SBOM과 빌드 출처(provenance)가 붙고, 출처는 GitHub 서명으로도 확인할 수 있다.
+
+```sh
+docker pull ghcr.io/shaul1991/rustsso:1.3.1         # .env.auth의 RUSTSSO_IMAGE에도 이 이름을 적는다
+docker buildx imagetools inspect ghcr.io/shaul1991/rustsso:1.3.1 --format '{{ json .SBOM }}'
+gh attestation verify oci://ghcr.io/shaul1991/rustsso:1.3.1 --repo shaul1991/rustsso
+```
+
+Actions에서 수동으로 실행하면 빌드만 한다. `push_images`를 켜야 게시하고, 브랜치에서 실행했다면 커밋 태그만 붙는다. 포크에서는 `ghcr.io/<포크 소유자>/` 아래에 게시한다. 처음 게시한 뒤에는 GitHub의 패키지 설정에서 공개 여부를 확인한다.
+
 ## 2. 서버 준비
 
-`deploy/.env.auth.example`을 `deploy/.env.auth`로 복사하고(`chmod 600`) 값을 채운다. 비밀번호 세 개는 각각 `openssl rand -hex 32`로 만든다. `RUSTSSO_IMAGE`에는 1단계에서 올린 태그를 적는다.
+`deploy/.env.auth.example`을 `deploy/.env.auth`로 복사하고(`chmod 600`) 값을 채운다. 비밀번호 세 개는 각각 `openssl rand -hex 32`로 만든다. `RUSTSSO_IMAGE`에는 1단계에서 올린 태그나 GHCR 이미지 이름을 적는다.
 
 `RUSTSSO_STATE_DIR`(기본 `/opt/rustsso`) 아래 세 디렉터리를 만든다.
 
@@ -148,7 +175,11 @@ DATABASE_URL="postgres://postgres:$PW@rustsso-postgres:5432/rustsso" \
     dc run --rm --no-deps -e DATABASE_URL rustsso-api bootstrap-admin --home-region KR --country KR
 ```
 
-`admin` realm이 없으면 만들고, 운영자 한 명과 10분 동안 유효한 1회용 토큰을 만들어 토큰을 화면에 한 번만 출력한다. 로그에는 남지 않는다. 그 토큰으로 admin 리스너의 `POST /admin/v1/bootstrap/start`와 `/finish`를 콘솔 origin의 페이지에서 불러 첫 Passkey를 등록한다. **등록 화면은 `apps/console`에 없다.** Passkey를 등록하기 전에는 명령을 다시 실행해 새 토큰을 받을 수 있고(이전 토큰은 무효), 등록한 뒤에는 명령이 거부된다.
+`admin` realm이 없으면 만들고, 운영자 한 명과 10분 동안 유효한 1회용 토큰을 만들어 토큰을 화면에 한 번만 출력한다. 로그에는 남지 않는다. 콘솔(`apps/console`)의 `/bootstrap`을 열어 토큰을 붙여 넣으면 첫 Passkey가 등록되고, 이어서 `/login`에서 그 Passkey로 로그인한다.
+
+브라우저는 콘솔의 `/api/admin/bootstrap/{start,finish}`만 부르고, BFF가 이를 admin 리스너로 전달한다. `/admin/v1`은 계속 외부에 열지 않는다. 이 화면은 실제 브라우저와 하드웨어 인증기로 확인하지 않았다.
+
+등록 도중 프롬프트를 닫았으면 10분 안에 같은 토큰을 다시 쓸 수 있다. 인증기의 응답이 검증에서 거부되면 토큰은 이미 소모된 뒤라 새로 받아야 한다. Passkey를 등록하기 전에는 명령을 다시 실행해 새 토큰을 받을 수 있고(이전 토큰은 무효), 등록한 뒤에는 명령이 거부된다.
 
 `invite_only` realm의 초대는 콘솔이나 CLI로 만든다. CLI는 `rustsso_app` 접속으로 충분하다.
 
