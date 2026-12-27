@@ -85,6 +85,11 @@ impl ConfigPlanner {
         })
     }
 
+    /// The deployment's guardrails, for documents that are not in a bundle directory.
+    pub(crate) fn evaluator(&self) -> &PolicyEvaluator {
+        &self.evaluator
+    }
+
     /// Compares the bundle in `bundle_dir` with the latest applied snapshot. Read-only.
     ///
     /// # Errors
