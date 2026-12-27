@@ -1,6 +1,6 @@
 # 아키텍처
 
-v1.3.0 준비 시점의 코드를 기준으로 한다. 각 절 끝에 근거 파일을 적었다.
+v1.3.0 준비 시점의 코드를 기준으로 하고, "1.4"로 표시한 항목은 v1.4.0 준비 시점의 코드를 기준으로 한다. 각 절 끝에 근거 파일을 적었다.
 
 ## 구성 요소
 
@@ -42,7 +42,7 @@ rustsso serve      ─▶ SSF 수신자 (서명된 SET을 HTTPS로 push)
 | `sso-gateway` | `Authorization: Bearer`와 `X-Legacy-Api-Key`를 하나의 principal로 정규화, `act` 가드, outbound 키 브로커 | 호스트가 주입 |
 | `sso-mcp` | `rmcp` 도구 표면(읽기 4 + 제안 1), 감사 triage, 사람 승인 게이트, `PgChangeApplier`, `WebhookDispatcher`, SSF/CAEP 송신기. 라이브러리이며 전송 계층은 호스트 몫 | DB, 파일 |
 | `sso-cli` | `rustsso` 바이너리: `serve`와 운영 CLI, `/admin/v1`, `/healthz`·`/readyz`·`/metrics`. 1.1 기능(포털, 외부 IdP, 적용·키 회전·웹훅)과 1.2·1.3 기능은 스위치 뒤에 있다 | 전부 |
-| `apps/console` | Next.js 16.5.3 standalone 운영 콘솔. 자체 자격 증명과 DB 접근이 없는 BFF. `/bootstrap`은 첫 운영자의 Passkey 등록, `/security`는 운영자 본인의 Passkey·TOTP 관리 | HTTP |
+| `apps/console` | Next.js 16.5.3 standalone 운영 콘솔. 자체 자격 증명과 DB 접근이 없는, 허용 목록의 메서드·경로 조합 31개짜리 BFF. 첫 화면은 설정 체크리스트와 realm별 현황(1.4), `/bootstrap`은 첫 운영자의 Passkey 등록, `/security`는 운영자 본인의 Passkey·TOTP 관리 | HTTP |
 | `apps/account` | Next.js 16.5.3 standalone 최종 사용자 인증(`/login`, `/signup`, `/mfa`, `/consent`)과 계정 포털(`/account/security`). 허용 목록 21개 경로의 BFF | HTTP |
 
 근거: 각 크레이트의 `src/lib.rs` 머리말, `crates/sso-cli/src/serve/mod.rs`.
@@ -105,7 +105,7 @@ rustsso serve      ─▶ SSF 수신자 (서명된 SET을 HTTPS로 push)
 
 DB 서명 키를 켜면 키가 없는 realm은 처음 한 번 `signing.pk8`을 가져오고, 그 뒤로는 DB가 기준이다. 파일을 바꿔도 서명 키는 바뀌지 않는다. 다른 인스턴스는 3초마다 확인하므로, 회전 직후 그동안은 새 `kid`로 서명된 토큰을 거부할 수 있다. 회전·폐기와 그 감사 이벤트는 한 트랜잭션이라 감사를 남기지 못하면 키도 바뀌지 않는다. 만료된 항목은 60초마다 지운다. 속도 카운터의 클라이언트 주소와 기기 흐름의 `user_code`는 원문 대신 `subject-digest.key`로 만든 HMAC으로 저장하므로, 모든 인스턴스가 같은 파일을 써야 한다. `auth_rate_limit_buckets`의 행은 `rustsso_app`에 `DELETE` 권한이 없어 서버가 지우지 않는다. 운영자가 주기적으로 지운다.
 
-이 스위치는 연결 8개짜리 풀을 하나 더 쓴다. 인스턴스마다 최대 29개를 기준으로 `max_connections`를 정한다.
+이 스위치는 연결 8개짜리 풀을 하나 더 쓴다. 풀 상한이 기본값(16과 4)이면 무효화 리스너와 그 heartbeat가 쓰는 2개를 더해 인스턴스마다 최대 30개다. `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`도 켜면 4개가 더 든다. 이를 기준으로 `max_connections`를 정하거나, 1.4부터는 `RUSTSSO_DB_MAX_CONNECTIONS`와 `RUSTSSO_REALM_ADMIN_DB_MAX_CONNECTIONS`로 상한을 바꾼다.
 
 근거: `crates/sso-cli/src/serve/shared_state.rs`, `crates/sso-cli/src/serve/db_keys.rs`, `crates/sso-storage/src/ephemeral.rs`.
 
@@ -140,6 +140,9 @@ DB URL은 인자로 받지 않는다. 프로세스 목록에 보이기 때문이
 | `RUSTSSO_NHI_KEYS_DIR` | 아니오 | `nhi-keys.json` 위치. 없으면 `client_credentials` 전부 거부 |
 | `RUSTSSO_RESOURCE_SERVERS_DIR` | 아니오 | `resource-servers.json` 위치. 없으면 조회 호출자 없음 |
 | `RUSTSSO_ADMIN_LISTEN_ADDR`, `RUSTSSO_ADMIN_RP_ORIGIN`, `RUSTSSO_ADMIN_COOKIE_SECRET` | 아니오 | 셋 다 있어야 admin 리스너가 열린다 |
+| `RUSTSSO_ADMIN_RP_ID` (1.4) | 아니오 | admin API만의 WebAuthn RP ID. `RUSTSSO_ADMIN_RP_ORIGIN`의 호스트이거나 그 상위 도메인. 기본은 `RUSTSSO_RP_ID`. 운영자가 있는 배포에서 바꾸면 기존 운영자 Passkey로 로그인할 수 없다([`deploy/README.md`](../deploy/README.md#콘솔의-rp-id와-db-연결-수-14)) |
+| `RUSTSSO_DB_MAX_CONNECTIONS` (1.4) | 아니오 | `rustsso_app` 풀의 연결 상한, 2~64. 기본 16 |
+| `RUSTSSO_REALM_ADMIN_DB_MAX_CONNECTIONS` (1.4) | 아니오 | `rustsso_realm_admin` 풀의 연결 상한, 1~16. 기본 4 |
 | `RUSTSSO_ADMIN_DEV_LOOPBACK` | 아니오 | `true`면 루프백 `http://` origin 허용(로컬 개발 전용) |
 | `RUSTSSO_TOTP_ENCRYPTION_KEY` | 아니오 | TOTP 비밀값을 암호화하는 32바이트 키(base64url 또는 hex). 없으면 `/admin/v1/me/totp/*`는 503, 형식이 틀리면 기동 거부 |
 
@@ -253,6 +256,7 @@ GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 | `RUSTSSO_RESOURCE_SERVERS_DIR` 없음, 또는 조회 요청에 자격 증명 없음·불일치 | 401 |
 | 조회 대상 토큰이 호출자 `audience`의 것이 아님 | 이유와 무관하게 `{"active": false}` |
 | `RUSTSSO_ADMIN_*` 일부만 설정 | 기동 거부 |
+| `RUSTSSO_ADMIN_RP_ID`가 admin origin의 호스트나 그 상위 도메인이 아님, 또는 DB 풀 상한이 범위 밖(1.4) | DB에 연결하기 전에 기동 거부 |
 | 1.1 스위치를 켜고 필요한 값이 없거나 서로 맞지 않음(포털 없는 외부 IdP, admin 리스너 없는 적용·회전·웹훅, 키 없는 SAML) | 기동 거부 |
 | 1.2·1.3 스위치를 켜고 필요한 값이 없거나 서로 맞지 않음(포털 없는 Forward-Auth·Device Flow, 규칙 없는 Forward-Auth, 권한이 넓은 설정 파일) | 기동 거부 |
 | Forward-Auth에 맞는 규칙이 없음 | 403 |

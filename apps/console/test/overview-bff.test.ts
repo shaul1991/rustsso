@@ -70,17 +70,17 @@ it.each(ROUTES)("%s takes neither a query nor another method", async (_path, get
   expect(upstream).not.toHaveBeenCalled();
 });
 
-it.each(["", "..", ".", "a/b", "../status", "a%2fb", "%2e%2e", "a b", "a?x=1", "a#b", "a;b", "a\n", "é", "a".repeat(65)])(
-  "summary answers 400 to the realm %j without contacting the upstream",
+it.each(["", "..", ".", "a/b", "../status", "a%2fb", "%2e%2e", "a b", "a?x=1", "a#b", "a;b", "a\n", "é", "ACME", "9", "-a", "a".repeat(64)])(
+  "summary answers 404 to the malformed realm %j, as the upstream does, without contacting it",
   async (realm) => {
     const res = await getSummary(realm);
-    expect([res.status, await res.json()]).toEqual([400, { error: "invalid_realm" }]);
+    expect([res.status, await res.json()]).toEqual([404, { error: "not_found" }]);
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(upstream).not.toHaveBeenCalled();
   },
 );
 
-it.each(["ecosystem", "Shop_KR-2", "9", "a".repeat(64)])("summary forwards the realm %s", async (realm) => {
+it.each(["ecosystem", "shop_kr-2", "a".repeat(63)])("summary forwards the realm %s", async (realm) => {
   expect((await getSummary(realm)).status).toBe(200);
   expect(upstream.mock.calls[0]![0]).toBe(`http://admin.internal:8081/admin/v1/realms/${realm}/summary`);
 });

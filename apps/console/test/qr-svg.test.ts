@@ -40,7 +40,7 @@ it("builds a decodable symbol at full capacity for every version from 1 to 40", 
     expect(scan(text)).toEqual({ version, data: text });
   }
   expect(() => qrModules("x".repeat(2332))).toThrow(RangeError);
-});
+}, 30_000); // all CPU: over the default 5 s on a busy machine
 
 it("draws the fixed patterns of the standard and is deterministic", () => {
   const modules = qrModules(URI);

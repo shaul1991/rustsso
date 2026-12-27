@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/dashboard";
-import type { Overview, RealmSummary } from "@/lib/types";
+import type { NhiKind, Overview, RealmSummary } from "@/lib/types";
 
 const NONE = { subjects: 0, clients: 0, active_nhis: 0, open_invites: 0, organizations: 0 };
 const CHECKLIST = {
@@ -23,13 +23,13 @@ const OVERVIEW: Overview = {
     { realm_id: "ecosystem", kind: "ecosystem", subjects: 12, clients: 1, active_nhis: 1, open_invites: 3, organizations: 4 },
   ],
 };
-const nhi = (nhi_id: string, expires_at: string, revoked: boolean) => ({ nhi_id, kind: "ai_agent", owner_subject: "o", audiences: ["api:example"], scopes: ["read"], expires_at, revoked });
+const nhi = (nhi_id: string, kind: NhiKind, expires_at: string, revoked: boolean) => ({ nhi_id, kind, owner_subject: "o", audiences: ["api:example"], scopes: ["read"], expires_at, revoked });
 const ECOSYSTEM: RealmSummary = {
   realm_id: "ecosystem",
   kind: "ecosystem",
   counts: { subjects: 12, clients: 1, active_nhis: 1, open_invites: 3, organizations: 4 },
   clients: [{ client_id: "web-app", tier: "first_party", allowed_scopes: ["openid", "orders:read"], redirect_uri_count: 2 }],
-  nhis: [nhi("live", "2999-01-01T00:00:00Z", false), nhi("gone", "2999-01-01T00:00:00Z", true), nhi("old", "2020-01-01T00:00:00Z", false)],
+  nhis: [nhi("live", "ai_agent", "2999-01-01T00:00:00Z", false), nhi("gone", "m2m_client", "2999-01-01T00:00:00Z", true), nhi("old", "workload_oidc", "2020-01-01T00:00:00Z", false)],
 };
 const ADMIN: RealmSummary = { realm_id: "admin", kind: "workforce_admin", counts: { ...NONE, subjects: 1 }, clients: [], nhis: [] };
 
@@ -107,8 +107,9 @@ it("lists every realm and shows the clients and NHIs of the application realm fi
   await screen.findByText("web-app");
   expect(cells("web-app")).toEqual(["web-app", "first_party", "openid orders:read", "2"]);
   expect(cells("live")).toEqual(["live", "ai_agent", "api:example", "read", "2999-01-01 00:00 UTC", "Active"]);
-  expect(cells("gone").at(-1)).toBe("Revoked");
-  expect(cells("old").at(-1)).toBe("Expired");
+  expect([cells("gone")[1], cells("gone").at(-1)]).toEqual(["m2m_client", "Revoked"]);
+  expect([cells("old")[1], cells("old").at(-1)]).toEqual(["workload_oidc", "Expired"]);
+  expect(screen.queryByText(/listed here/)).toBeNull();
   const panel = screen.getByText("web-app").closest<HTMLElement>("section:has(h2)")!;
   expect(href(panel, "Organizations")).toBe("/realms/ecosystem/organizations");
   expect(within(panel).queryByRole("link", { name: "Open realm" })).toBeNull();
@@ -135,6 +136,11 @@ it("switching realms drops the old rows at once and explains empty tables", asyn
 it("says so when a realm has more clients than were listed", async () => {
   show({ "/overview": OVERVIEW, "/realms/ecosystem/summary": { ...ECOSYSTEM, counts: { ...ECOSYSTEM.counts, clients: 80 } } });
   expect(await screen.findByText("1 listed here, 80 in the realm.")).toBeTruthy();
+});
+
+it("says so when active NHIs are missing from a list that revoked and expired ones fill", async () => {
+  show({ "/overview": OVERVIEW, "/realms/ecosystem/summary": { ...ECOSYSTEM, counts: { ...ECOSYSTEM.counts, active_nhis: 3 } } });
+  expect(await screen.findByText("1 active listed here, 3 active in the realm.")).toBeTruthy();
 });
 
 it("says so when no realm is configured", async () => {

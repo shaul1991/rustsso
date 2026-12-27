@@ -186,7 +186,7 @@ function RealmDetail({ realm, own }: { realm: string; own: boolean }) {
       <ResourceView resource={summary}>
         {({ counts, clients, nhis }) => (
           <>
-            <Section title="OIDC clients" shown={clients.length} total={counts.clients} empty={<>No OIDC clients in this realm. {CLIENT_HINT}</>}>
+            <Section title="OIDC clients" rows={clients.length} listed={clients.length} total={counts.clients} empty={<>No OIDC clients in this realm. {CLIENT_HINT}</>}>
               <Table head={["Client ID", "Tier", "Allowed scopes", "Redirect URIs"]}>
                 {clients.map((client) => (
                   <tr key={client.client_id}>
@@ -204,8 +204,11 @@ function RealmDetail({ realm, own }: { realm: string; own: boolean }) {
             </Section>
             <Section
               title="Non-human identities"
-              shown={nhis.length}
+              rows={nhis.length}
+              // The server counts active ones only, but lists revoked and expired ones as well.
+              listed={nhis.filter((nhi) => nhiStatus(nhi).label === "Active").length}
               total={counts.active_nhis}
+              unit="active "
               empty={<>No non-human identities in this realm. {NHI_HINT}</>}
             >
               <Table head={["NHI ID", "Kind", "Audiences", "Scopes", "Expires", "Status"]}>
@@ -243,17 +246,17 @@ function nhiStatus(nhi: RealmSummary["nhis"][number]): { label: string; tone: To
   return { label: "Active", tone: "ok" };
 }
 
-/** A titled table, or `empty`. Says so when the server counted more rows than it listed. */
-function Section(props: { title: string; shown: number; total: number; empty: ReactNode; children: ReactNode }) {
-  const { title, shown, total, empty, children } = props;
-  const partial = shown < total;
+/** A titled table, or `empty`. Says so when the server counted more than the `listed` ones among the `rows`. */
+function Section(props: { title: string; rows: number; listed: number; total: number; unit?: string; empty: ReactNode; children: ReactNode }) {
+  const { title, rows, listed, total, unit = "", empty, children } = props;
+  const partial = listed < total;
   return (
     <section aria-label={title} className="border-b border-slate-200 last:border-b-0 dark:border-slate-800">
       <h3 className="px-4 pt-3 pb-1 font-medium">{title}</h3>
-      {shown > 0 ? children : !partial && <p className="muted px-4 pb-3">{empty}</p>}
+      {rows > 0 ? children : !partial && <p className="muted px-4 pb-3">{empty}</p>}
       {partial && (
         <p className="muted px-4 py-2 text-xs">
-          {shown} listed here, {total} in the realm.
+          {listed} {unit}listed here, {total} {unit}in the realm.
         </p>
       )}
     </section>

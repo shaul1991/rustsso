@@ -54,7 +54,7 @@ docker compose -f deploy/docker-compose.demo.yml down -v    # removes the genera
 | --- | --- | --- |
 | Discovery, JWKS, token, introspection and revocation endpoints; per-realm issuer and keys | Built in | Refresh token rotation with reuse detection, token exchange (RFC 8693) with an `act` chain |
 | Machine identities (`client_credentials`), resource-server introspection | Built in | Closed until `RUSTSSO_NHI_KEYS_DIR` and `RUSTSSO_RESOURCE_SERVERS_DIR` name a registry |
-| Admin API, first-operator bootstrap, invitations | Opt-in | `RUSTSSO_ADMIN_*`. A separate listener, never part of the public one |
+| Admin API, first-operator bootstrap, invitations, setup checklist and per-realm overview | Opt-in | `RUSTSSO_ADMIN_*`. A separate listener, never part of the public one |
 | End-user portal, authorization code flow (PKCE `S256` only), consent, back-channel logout | Opt-in | `RUSTSSO_PORTAL_ENABLED`. `ecosystem` realms only |
 | OAuth for MCP: PAR, resource indicators, DPoP, device flow, protected resource metadata | Opt-in | `RUSTSSO_MCP_OAUTH_ENABLED`. You supply the page where a device code is entered |
 | External OIDC and SAML 2.0 login | Opt-in | `RUSTSSO_EXTERNAL_IDP_ENABLED`. SAML signatures are verified; encrypted assertions are not supported |
@@ -77,7 +77,7 @@ agents, APIs ──▶ TLS proxy ──────▶ public listener :8080 ─
 ```
 
 - `rustsso serve` opens the public listener and, if asked to, the admin listener. TLS ends at a proxy in front.
-- The browser never talks to the admin API. The console's backend-for-frontend forwards an allowlist of routes with the operator's own session.
+- The browser never talks to the admin API. The console's backend-for-frontend forwards an allowlist of 31 method and path pairs with the operator's own session.
 - `rustsso check`, `plan` and `drift` evaluate the YAML bundle against 12 built-in guardrails (`OPA-01`–`OPA-12`). There is no `apply` command: approved changes go through the admin API, or in as SQL.
 - The workspace has 11 crates. [`docs/architecture.md`](docs/architecture.md) maps them and the reasons behind the defaults.
 
@@ -93,6 +93,8 @@ agents, APIs ──▶ TLS proxy ──────▶ public listener :8080 ─
 gh attestation verify oci://ghcr.io/shaul1991/rustsso:1.3.1 --repo shaul1991/rustsso
 docker buildx imagetools inspect ghcr.io/shaul1991/rustsso:1.3.1 --format '{{ json .SBOM }}'
 ```
+
+> **Set `RUSTSSO_ADMIN_RP_ID` before you enrol the first operator.** It gives the Admin Console a WebAuthn relying party (RP) ID of its own (from `v1.4.0`; by default it is `RUSTSSO_RP_ID`). A passkey works only under the RP ID it was enrolled with. Setting, changing or removing this value on a deployment that already has operators **locks out every operator** whose passkeys belong to the previous RP ID. Recovery codes and TOTP do not sign in to the console, and `bootstrap-admin` refuses to run once an operator has a passkey: restore the previous value to get back in. See [`deploy/README.md`](deploy/README.md#콘솔의-rp-id와-db-연결-수-14).
 
 Row-level security contains application bugs. It does not stop an attacker who can already run arbitrary SQL as the application role, because that role chooses its own realm. The full scope and how to report a vulnerability privately are in [`SECURITY.md`](SECURITY.md).
 

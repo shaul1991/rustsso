@@ -1,7 +1,7 @@
 # rustsso console (`apps/console`)
 
 rustsso 운영자용 웹 콘솔이다. Next.js 16 App Router standalone 빌드이며, 브라우저는 같은 출처의
-BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 31개 경로만 `RUSTSSO_ADMIN_INTERNAL_URL` +
+BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 메서드·경로 조합 31개만 `RUSTSSO_ADMIN_INTERNAL_URL` +
 `/admin/v1/<경로>`로 전달한다.
 
 ## 보안 불변식 (`src/lib/bff.ts`)
@@ -34,7 +34,8 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 31개 경로만 `RU
 첫 화면은 설정 6항목의 완료 여부와 설정된 모든 realm을 보여준다. realm을 고르면 OIDC 클라이언트와 NHI 목록을 읽기 전용으로 표시한다.
 
 - BFF 경로는 `GET /overview`와 `GET /realms/{realm}/summary`이고 쿼리를 받지 않는다(있으면 `404`). summary의 realm은
-  `[A-Za-z0-9_-]{1,64}`만 통과하고, 그 외는 upstream에 보내지 않고 `400 invalid_realm`이다.
+  다른 경로와 같은 slug만 통과하고, 그 외는 upstream에 보내지 않고 `404 not_found`다. 선언되지 않은 realm에 admin API가 주는 답과 같다.
+- summary의 두 목록은 각각 100개까지다. NHI 목록에는 회수·만료된 것도 있지만 개수는 활성인 것만 센다. 빠진 것이 있으면 목록 아래에 표시한다.
 - `/overview`가 `404`인 이전 버전의 admin API에서는 안내만 표시하고 나머지 화면은 그대로 동작한다.
 
 ## 첫 운영자 등록 (`/bootstrap`)

@@ -52,7 +52,7 @@ afterEach(cleanup);
 it("dashboard shows health, realms, resource-server summary, and the pending approvals banner", async () => {
   mockApi({
     "GET /status": STATUS,
-    "GET /realms": page([realm("acme", "workforce_admin"), realm("lab", "customer")]),
+    "GET /realms": page([realm("acme", "workforce_admin"), realm("lab", "ecosystem")]),
     "GET /realms/acme/resource-servers": { enabled: true, count: 2, items: [{ resource_id: "api://billing", allowed_audiences: ["api://billing"] }, { resource_id: "api://ledger", allowed_audiences: ["api://ledger"] }], secret_digest: "DO-NOT-RENDER" },
     "GET /realms/acme/policy-requests": page([{ id: "a", status: "pending" }, { id: "b", status: "pending" }, { id: "c", status: "executed" }]),
     "GET /realms/lab/resource-servers": fail(403),
@@ -75,7 +75,7 @@ it("dashboard shows health, realms, resource-server summary, and the pending app
   expect(acme.textContent).toContain("2 registered");
   expect(acme.textContent).toContain("api://billing, api://ledger");
   expect(acme.textContent).toContain("2 pending");
-  expect(screen.getByText("customer").closest("tr")!.textContent).toContain("Forbidden—None");
+  expect(screen.getByText("ecosystem").closest("tr")!.textContent).toContain("Forbidden—None");
   expect(document.body.textContent).not.toContain("DO-NOT-RENDER");
 });
 
@@ -142,7 +142,7 @@ it("network failures surface as an error, not a blank page", async () => {
   expect(await screen.findByText("Network error. The console could not be reached.")).toBeTruthy();
 });
 
-const nhi = (nhi_id: string, name: string, status: string, last_used_at: string | null) => ({ nhi_id, name, kind: "service", status, owner_subject_id: SUB, allowed_scopes: ["deploy:write"], allowed_audiences: ["api://deploy"], expires_at: "2027-06-01T00:00:00Z", last_used_at, revoked_at: null, created_at: "2026-11-01T00:00:00Z" });
+const nhi = (nhi_id: string, name: string, status: string, last_used_at: string | null) => ({ nhi_id, name, kind: "m2m_client", status, owner_subject_id: SUB, allowed_scopes: ["deploy:write"], allowed_audiences: ["api://deploy"], expires_at: "2027-06-01T00:00:00Z", last_used_at, revoked_at: null, created_at: "2026-11-01T00:00:00Z" });
 const NHI = { ...page([nhi(UUID, "ci-deployer", "active", "2026-12-01T10:30:00Z"), nhi("11111111-2222-4333-8444-555555555555", "old-bot", "revoked", null)]), source: "database" };
 const REVOKED = { nhi_id: UUID, realm_id: "acme", status: "revoked", revoked_at: "2026-12-27T00:00:00Z", already_revoked: false };
 

@@ -31,7 +31,7 @@ Passkey가 `localhost`에 묶이므로 `127.0.0.1`로 열지 않는다. 이미�
 - **강제 RLS와 WORM 감사**: realm·테넌트 범위 테이블은 `FORCE ROW LEVEL SECURITY`이고, `audit_events`는 갱신·삭제·TRUNCATE가 트리거로 막힌다.
 - **선언형 설정**: `rustsso check | plan | drift`가 YAML 번들을 내장 가드레일 `OPA-01`~`OPA-12`로 평가한다.
 - **사람만 승인(`SEC-24`)**: `sso-mcp`의 도구 5개 중 4개는 읽기 전용, 1개는 변경 "제안"만 한다. 승인은 `diff_sha256`에 묶이고 NHI의 승인은 403이다.
-- **운영 콘솔**: Next.js 16.5.3 standalone BFF(`apps/console`)가 별도 리스너의 `/admin/v1`(기본 꺼짐)만 호출한다. `/security`에서 운영자가 본인의 Passkey와 TOTP를 관리하며, TOTP QR은 외부 의존성 없이 브라우저 안에서 SVG로 그린다.
+- **운영 콘솔**: Next.js 16.5.3 standalone BFF(`apps/console`)가 별도 리스너의 `/admin/v1`(기본 꺼짐)만, 허용 목록의 메서드·경로 조합 31개로 호출한다. 첫 화면은 설정 체크리스트와 모든 realm의 현황을 보여 준다(1.4). `/security`에서 운영자가 본인의 Passkey와 TOTP를 관리하며, TOTP QR은 외부 의존성 없이 브라우저 안에서 SVG로 그린다.
 - **최종 사용자 포털**: Next.js 16.5.3 standalone 앱(`apps/account`)이 `/login`, `/signup`, `/mfa`, `/consent`, `/account/security` 화면을 제공한다. 짝이 되는 API와 대화형 OIDC 흐름은 `RUSTSSO_PORTAL_ENABLED=true`일 때 `serve`가 연다.
 
 ## 어디까지 연결되어 있는가
@@ -41,7 +41,7 @@ Passkey가 `localhost`에 묶이므로 `127.0.0.1`로 열지 않는다. 이미�
 | 기능 | 위치 | `rustsso serve`에서 |
 | --- | --- | --- |
 | discovery, JWKS, token, introspect, revoke | `sso-oidc` | 공개 리스너에서 제공. NHI 발급과 조회는 등록 파일을 설정해야 열린다 |
-| `/admin/v1`: Passkey 세션, realm·클라이언트·NHI 조회, NHI 회수, 정책 요청 승인, `/me/*` Passkey·TOTP 관리 | `sso-cli` | 별도 리스너. 기본 꺼짐. TOTP는 `RUSTSSO_TOTP_ENCRYPTION_KEY`도 필요 |
+| `/admin/v1`: Passkey 세션, 설정 체크리스트와 realm별 현황, realm·클라이언트·NHI 조회, NHI 회수, 정책 요청 승인, `/me/*` Passkey·TOTP 관리 | `sso-cli` | 별도 리스너. 기본 꺼짐. TOTP는 `RUSTSSO_TOTP_ENCRYPTION_KEY`도 필요 |
 | 대화형 `/oauth2/authorize`: 로그인 → 동의 → 코드, `GET /oauth2/logout`(RP 주도 로그아웃) | `sso-oidc`, `serve::portal_oidc` | `RUSTSSO_PORTAL_ENABLED`. 꺼져 있으면 `authorize`는 `login_required`로 끝난다. `ecosystem` realm만 대상이다 |
 | Back-Channel Logout HTTPS 전송(SSRF 방어, 최대 3회 시도) | `sso-oidc`, `serve::portal_oidc` | 포털과 함께 켜진다 |
 | 외부 OIDC IdP 로그인(`/auth/v1/realms/{realm}/idp/{slug}/*`) | `sso-federation`, `serve::federation_broker` | `RUSTSSO_EXTERNAL_IDP_ENABLED`. 포털이 필요하다 |
@@ -59,6 +59,8 @@ Passkey가 `localhost`에 묶이므로 `127.0.0.1`로 열지 않는다. 이미�
 | SSF 1.0 / CAEP 1.0 송신(`session-revoked`, `credential-change`) | `sso-mcp`, `serve::ssf` | `RUSTSSO_SSF_ENABLED`. 수신자는 설정 파일로 정한다. 최선 노력 전송이고 인스턴스 하나에서만 켠다 |
 | SCIM 2.0 `Users`·`Groups` | `sso-storage`, `serve::scim` | `RUSTSSO_SCIM_ENABLED`. Bearer 토큰과 `scim:read`·`scim:write`. 이름·이메일은 저장하지 않는다 |
 | SPIFFE JWT-SVID 인증, 위임·조건부 접근·인증기 정책 | `sso-federation`, `sso-policy` | **연결되지 않았다.** 라이브러리 API로만 있다 |
+
+> **`RUSTSSO_ADMIN_RP_ID`는 첫 운영자를 등록하기 전에 정한다.** 콘솔의 WebAuthn RP ID를 공개 서버와 따로 두는 값이다(1.4부터, 기본은 `RUSTSSO_RP_ID`). Passkey는 등록할 때의 RP ID에서만 쓸 수 있다. 운영자가 이미 있는 배포에서 이 값을 새로 넣거나 바꾸거나 지우면 **이전 RP ID로 등록한 운영자 전원이 콘솔에 로그인할 수 없다.** 복구 코드와 TOTP로는 콘솔에 로그인할 수 없고 `bootstrap-admin`은 Passkey가 등록된 운영자가 있으면 거부하므로, 이전 값으로 되돌려야 다시 들어갈 수 있다. → [`deploy/README.md`](deploy/README.md#콘솔의-rp-id와-db-연결-수-14)
 
 ## Keycloak과의 비교
 

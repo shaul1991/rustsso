@@ -37,7 +37,7 @@ export interface Page<T> {
 
 export interface Realm {
   realm_id: string;
-  kind: string;
+  kind: RealmKind;
   mfa_policy: string;
   session_idle_sec: number;
   allow_self_recovery: boolean;
@@ -45,6 +45,12 @@ export interface Realm {
   created_at: string;
 }
 
+/** `RealmKind` of `sso-policy`, and the check constraint of `realms.kind`. */
+export type RealmKind = "workforce_admin" | "ecosystem";
+/** The check constraint of `nhi_principals.kind`. */
+export type NhiKind = "m2m_client" | "workload_oidc" | "ai_agent";
+
+/** Subjects that are not deleted, and NHIs and invites that can still be used. */
 export interface RealmCounts {
   subjects: number;
   clients: number;
@@ -65,18 +71,18 @@ export interface Overview {
     active_invite_exists: boolean;
     nhi_principal_active: boolean;
   };
-  realms: ({ realm_id: string; kind: string } & RealmCounts)[];
+  realms: ({ realm_id: string; kind: RealmKind } & RealmCounts)[];
 }
 
-/** `GET /realms/{realm}/summary`. */
+/** `GET /realms/{realm}/summary`. The lists end at 100 rows, and `nhis` has revoked and expired ones too. */
 export interface RealmSummary {
   realm_id: string;
-  kind: string;
+  kind: RealmKind;
   counts: RealmCounts;
   clients: { client_id: string; tier: string; allowed_scopes: string[]; redirect_uri_count: number }[];
   nhis: {
     nhi_id: string;
-    kind: string;
+    kind: NhiKind;
     owner_subject: string;
     audiences: string[];
     scopes: string[];
@@ -101,7 +107,7 @@ export interface Client {
 export interface Nhi {
   nhi_id: string;
   name: string;
-  kind: string;
+  kind: NhiKind;
   status: "active" | "revoked" | "expired";
   owner_subject_id: string;
   allowed_scopes: string[];
