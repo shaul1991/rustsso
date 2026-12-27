@@ -85,6 +85,7 @@ mod wiring;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -145,6 +146,11 @@ const MAX_ACCESS_TTL: Duration = Duration::seconds(900);
 pub const ENV_DATABASE_URL: &str = "DATABASE_URL";
 /// Environment variable of the `rustsso_realm_admin` database URL.
 pub const ENV_REALM_ADMIN_DATABASE_URL: &str = "RUSTSSO_REALM_ADMIN_DATABASE_URL";
+/// Environment variable of the most connections the pool of [`ENV_DATABASE_URL`] opens.
+pub const ENV_DB_MAX_CONNECTIONS: &str = "RUSTSSO_DB_MAX_CONNECTIONS";
+/// Environment variable of the most connections the pool of
+/// [`ENV_REALM_ADMIN_DATABASE_URL`] opens.
+pub const ENV_REALM_ADMIN_DB_MAX_CONNECTIONS: &str = "RUSTSSO_REALM_ADMIN_DB_MAX_CONNECTIONS";
 
 /// Why the server did not start. Fixed texts and identifiers: no URL, no key, no file
 /// content, and no path beyond the name of the file inside the secrets directory.
@@ -185,6 +191,50 @@ pub enum ServeError {
     Listener(std::io::ErrorKind),
 }
 
+/// How many connections each of the two [`Pools`] opens at most.
+///
+/// They are not all a process opens: the listener of the decision cache, and, where they are
+/// turned on, the shared state of several instances and the policy apply role connect on
+/// their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolLimits {
+    /// Of [`Pools::app`]: [`ENV_DB_MAX_CONNECTIONS`], 2 to 64, 16 if it is not set.
+    pub app: u32,
+    /// Of [`Pools::realm_admin`]: [`ENV_REALM_ADMIN_DB_MAX_CONNECTIONS`], 1 to 16, 4 if it
+    /// is not set.
+    pub realm_admin: u32,
+}
+
+impl PoolLimits {
+    /// The limits `var` gives, by the name of the environment variable. An empty value is
+    /// one that is not set.
+    ///
+    /// # Errors
+    ///
+    /// [`ServeError::InvalidSetting`] for a value that is not a plain decimal number within
+    /// the bounds.
+    pub fn resolve(var: impl Fn(&'static str) -> Option<String>) -> Result<Self, ServeError> {
+        let limit = |name, bounds: RangeInclusive<u32>, default, reason| {
+            let Some(text) = var(name).filter(|text| !text.is_empty()) else {
+                return Ok(default);
+            };
+            let digits = text.bytes().all(|byte| byte.is_ascii_digit());
+            let limit = text.parse().ok().filter(|limit| bounds.contains(limit));
+            let limit = limit.filter(|_| digits);
+            limit.ok_or(ServeError::InvalidSetting(name, reason))
+        };
+        Ok(Self {
+            app: limit(ENV_DB_MAX_CONNECTIONS, 2..=64, 16, "it must be 2-64")?,
+            realm_admin: limit(
+                ENV_REALM_ADMIN_DB_MAX_CONNECTIONS,
+                1..=16,
+                4,
+                "it must be 1-16",
+            )?,
+        })
+    }
+}
+
 /// What `serve` is told by its environment. Holds no secret, only where they are.
 #[derive(Debug, Clone)]
 pub struct ServeSettings {
@@ -194,7 +244,8 @@ pub struct ServeSettings {
     pub secrets_dir: PathBuf,
     /// Public origin of the server, e.g. `https://auth.example.com`.
     pub base_url: String,
-    /// WebAuthn relying party id: the host of `base_url` unless set otherwise.
+    /// WebAuthn relying party id: the host of `base_url` unless set otherwise. The admin API
+    /// may have one of its own ([`admin::ENV_ADMIN_RP_ID`]).
     pub rp_id: String,
     /// Address to listen on.
     pub listen_addr: SocketAddr,
@@ -916,7 +967,8 @@ async fn shutdown_signal() {
 /// Validates everything, then serves until the process is asked to stop.
 ///
 /// In order: the configuration directory is read once and must pass every guardrail
-/// ([`VerifiedConfig::load`]); both database URLs must be set in the environment
+/// ([`VerifiedConfig::load`]); the pool limits must be within their bounds
+/// ([`PoolLimits::resolve`]); both database URLs must be set in the environment
 /// ([`ENV_DATABASE_URL`], [`ENV_REALM_ADMIN_DATABASE_URL`]) and connect; the keys of every
 /// declared realm must load, and so must the optional ports the environment asks for
 /// ([`HostPorts::from_env`]); the services must accept all of it, which includes both pools
@@ -936,6 +988,10 @@ pub async fn run(settings: ServeSettings) -> Result<(), ServeError> {
     let realms = config.realms();
     let config_sha256 = config.config_sha256().to_owned();
 
+    // A value that is not Unicode is as unusable as any other text that is no number.
+    let limits = PoolLimits::resolve(|name| {
+        std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+    })?;
     let app_url = DatabaseUrl::from_env(ENV_DATABASE_URL)
         .map_err(|err| ServeError::Database(ENV_DATABASE_URL, err))?;
     let admin_url = DatabaseUrl::from_env(ENV_REALM_ADMIN_DATABASE_URL)
@@ -948,11 +1004,11 @@ pub async fn run(settings: ServeSettings) -> Result<(), ServeError> {
         .options()
         .map_err(|err| ServeError::Database(ENV_DATABASE_URL, err))?;
     let pools = Pools {
-        app: db::connect(listen.clone(), 16)
+        app: db::connect(listen.clone(), limits.app)
             .await
             .map_err(|err| ServeError::Database(ENV_DATABASE_URL, err))?,
         realm_admin: admin_url
-            .connect(4)
+            .connect(limits.realm_admin)
             .await
             .map_err(|err| ServeError::Database(ENV_REALM_ADMIN_DATABASE_URL, err))?,
     };
@@ -1029,6 +1085,32 @@ mod tests {
         ] {
             assert_eq!(origin_host(url), host, "{url}");
         }
+    }
+
+    #[test]
+    fn the_pool_limits_are_the_defaults_or_numbers_within_their_bounds() {
+        let limits = |app: &str, realm_admin: &str| {
+            PoolLimits::resolve(|name| match name {
+                ENV_DB_MAX_CONNECTIONS => Some(app.to_owned()),
+                ENV_REALM_ADMIN_DB_MAX_CONNECTIONS => Some(realm_admin.to_owned()),
+                _ => None,
+            })
+        };
+        let of = |app, realm_admin| Ok(PoolLimits { app, realm_admin });
+        assert_eq!(PoolLimits::resolve(|_| None), of(16, 4));
+        assert_eq!(limits("", ""), of(16, 4));
+        assert_eq!(limits("2", "1"), of(2, 1));
+        assert_eq!(limits("64", "16"), of(64, 16));
+        assert_eq!(limits("8", ""), of(8, 4));
+        for bad in ["0", "-1", "+4", " 4", "4.0", "0x4", "many", "4294967298"] {
+            let refused = ServeError::InvalidSetting(ENV_DB_MAX_CONNECTIONS, "it must be 2-64");
+            assert_eq!(limits(bad, "4"), Err(refused), "{bad}");
+            let name = ENV_REALM_ADMIN_DB_MAX_CONNECTIONS;
+            let refused = ServeError::InvalidSetting(name, "it must be 1-16");
+            assert_eq!(limits("16", bad), Err(refused), "{bad}");
+        }
+        assert!(limits("1", "4").is_err() && limits("65", "4").is_err());
+        assert!(limits("16", "17").is_err());
     }
 
     fn secrets_dir() -> PathBuf {

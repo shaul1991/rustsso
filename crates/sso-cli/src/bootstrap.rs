@@ -34,7 +34,7 @@ pub const MIN_INVITE_TTL: Duration = Duration::minutes(1);
 pub const MAX_INVITE_TTL: Duration = Duration::days(90);
 pub const MAX_INVITE_USES: u32 = 10_000;
 /// `allowed_email` of the row of a bootstrap token. The portal takes no address with a `:`.
-const BOOTSTRAP_MARK: &str = "bootstrap:operator";
+pub(crate) const BOOTSTRAP_MARK: &str = "bootstrap:operator";
 
 /// Of two installers at once, the second sees what the first did.
 const LOCK: &str =

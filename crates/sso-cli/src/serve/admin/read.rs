@@ -20,7 +20,7 @@
 //! Every route is behind [`super::auth::authorize`], so nothing here runs for a request
 //! without a live session of an operator. An operator's authority is its own realm: any
 //! other `{realm}` is 403 before the database is asked, and the unnamed routes answer for
-//! that realm alone. What is read is read as `rustsso_app`, in a read-only transaction of
+//! that realm alone; [`super::overview`] is what looks further. What is read is read as `rustsso_app`, in a read-only transaction of
 //! that realm under row-level security, with a statement timeout.
 //!
 //! No answer carries a secret, a digest of one, a key, or a row's free-form JSON: each query
@@ -108,7 +108,7 @@ fn text(parameter: &str) -> bool {
 /// No query parameter at all.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NoQuery {}
+pub(super) struct NoQuery {}
 
 /// The page of at most `limit` of `rows`, which were fetched one beyond it to learn whether
 /// more follow; `key` is what the next page starts after. The page ends before the row that
