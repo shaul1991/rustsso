@@ -53,8 +53,8 @@
 //! - `RUSTSSO_PORTAL_ENABLED`: the portal of the `ecosystem` realms, which then answers
 //!   `GET /oauth2/authorize` in place of `sso-oidc` ([`PortalSettings`]);
 //! - `RUSTSSO_EXTERNAL_IDP_ENABLED`: sign-in through external providers, on top of the portal;
-//! - `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`, `RUSTSSO_JWKS_ROTATION_ENABLED` and
-//!   `RUSTSSO_AUDIT_WEBHOOK_URL`: operations of the admin API ([`OpsSettings`]);
+//! - `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED`, `RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED`,
+//!   `RUSTSSO_JWKS_ROTATION_ENABLED` and `RUSTSSO_AUDIT_WEBHOOK_URL`: operations of the admin API ([`OpsSettings`]);
 //! - those of [`platform`]: MCP OAuth, forward-auth, rate limits, shared state, the Shared
 //!   Signals transmitter and SCIM provisioning.
 //!
@@ -194,8 +194,8 @@ pub enum ServeError {
 /// How many connections each of the two [`Pools`] opens at most.
 ///
 /// They are not all a process opens: the listener of the decision cache, and, where they are
-/// turned on, the shared state of several instances and the policy apply role connect on
-/// their own.
+/// turned on, the shared state of several instances and the role configuration is written as connect
+/// on their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolLimits {
     /// Of [`Pools::app`]: [`ENV_DB_MAX_CONNECTIONS`], 2 to 64, 16 if it is not set.
@@ -783,9 +783,8 @@ pub async fn build_services_with(
     let admin = match ports.admin {
         Some(admin) => {
             let key = re_enrollment.clone();
-            Some(AdminState::new(
-                admin, settings, &config, &pools, key, registries,
-            )?)
+            let state = AdminState::new(admin, settings, &config, &pools, key, registries)?;
+            Some(state.with_features(ports.portal.is_some(), oidc_config.extensions))
         }
         None => None,
     };

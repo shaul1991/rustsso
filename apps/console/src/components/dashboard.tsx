@@ -4,6 +4,7 @@ import Link from "next/link";
 import { api, ApiError } from "@/lib/api";
 import type { Overview, Page, PolicyRequest, Realm, ResourceServers, ServiceStatus } from "@/lib/types";
 import { useApi, useLoader } from "@/lib/use-api";
+import { OverviewGuide } from "./guide";
 import { RealmInspector, SetupChecklist, SetupProgress } from "./overview";
 import { OtherRealm } from "./realm";
 import { Badge, Notice, Panel, ResourceView, Table, type Tone } from "./ui";
@@ -115,11 +116,22 @@ export function Dashboard() {
         <Notice tone="bad">Pending approvals could not be loaded for {unknown.join(", ")}. Open the realm to check.</Notice>
       )}
       {unsupported ? (
-        <Notice tone="neutral">
-          This admin API does not have the setup overview yet. Update the server to see the checklist and all realms here. Everything else works as before.
-        </Notice>
+        <>
+          <Notice tone="neutral">
+            This admin API does not have the setup overview yet. Update the server to see the checklist and all realms here. Everything else works as before.
+          </Notice>
+          <OverviewGuide overview={null} />
+        </>
       ) : (
-        <Panel title="Setup checklist" action={overview.state === "ok" && <SetupProgress checklist={overview.data.checklist} />}>
+        <Panel
+          title="Setup checklist"
+          action={
+            <span className="flex items-center gap-3">
+              {overview.state === "ok" && <SetupProgress checklist={overview.data.checklist} />}
+              <OverviewGuide overview={overview.state === "ok" ? overview.data : null} />
+            </span>
+          }
+        >
           <ResourceView resource={overview}>{(data) => <SetupChecklist overview={data} />}</ResourceView>
         </Panel>
       )}

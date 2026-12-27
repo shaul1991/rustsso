@@ -18,10 +18,30 @@ docker compose -f deploy/docker-compose.demo.yml run --rm bootstrap-admin   # �
 1. 10분 안에 <http://localhost:3001/bootstrap>을 열어 토큰을 붙여 넣고 Passkey를 만든다. 시간이 지났으면 `bootstrap-admin`을 다시 실행한다. Passkey를 등록한 뒤에는 거부된다.
 2. <http://localhost:3001/login>에서 그 Passkey로 로그인한다. 등록만으로는 로그인되지 않는다.
 3. `/security`에서 백업용 TOTP를 등록하고, 가능하면 다른 인증기로 두 번째 Passkey도 만든다. 콘솔 로그인은 Passkey로만 된다. 운영자 realm(`workforce_admin`)은 복구 코드를 발급하지 않는다. 데모에는 TOTP에 필요한 `RUSTSSO_TOTP_ENCRYPTION_KEY`가 설정되어 있다.
-4. 콘솔 첫 화면으로 돌아간다. 1.4부터는 설정 체크리스트와 realm별 현황이 있어 남은 일을 볼 수 있다. 데모의 `ecosystem` realm에는 OIDC 클라이언트와 NHI가 없으므로 두 항목은 `To do`로 남는다. 1.3.1의 첫 화면에는 체크리스트가 없다.
+4. 콘솔 첫 화면으로 돌아간다. 1.4부터는 설정 체크리스트와 realm별 현황이 있어 남은 일을 볼 수 있다. 데모의 `ecosystem` realm에는 OIDC 클라이언트와 NHI가 없으므로 두 항목은 `To do`로 남는다. 클라이언트는 [아래](#첫-oidc-클라이언트-15)에서 만든다. 1.3.1의 첫 화면에는 체크리스트가 없다.
 5. <http://localhost:3000/signup>에서 최종 사용자 계정을 만들고 `/account/security`를 본다.
 
 주소는 `localhost`로 연다. Passkey의 RP ID가 `localhost`라 `127.0.0.1`에서는 등록할 수 없다. 이미지 버전을 고정하려면 명령 앞에 `RUSTSSO_IMAGE_TAG=1.3.1`을 붙인다. 구성과 제한은 [`deploy/README.md`](../deploy/README.md#로컬-데모)에 있다.
+
+### 첫 OIDC 클라이언트 (1.5)
+
+콘솔에 로그인하면 **Setup guide** 패널이 처음 한 번 열린다. 닫은 뒤에는 화면 위의 `Setup guide` 버튼으로 1단계부터 다시 볼 수 있다. 1.5.0보다 오래된 이미지에는 이 화면이 없다.
+
+1. **경로 선택**: 여기서는 "Direct console"을 고른다. "AI agent"를 고르면 4단계에서 코딩 에이전트에 붙여 넣을 프롬프트를 쓴다.
+2. **Realm**: 이미 서비스 중인 `ecosystem`을 고른다. 새 realm도 만들 수 있지만 키를 만들고 재시작하기 전에는 서비스되지 않는다.
+3. **Client**: "Create a client in ecosystem"을 눌러 Client ID(예: `my-web`)와 redirect URI(예: `http://localhost:3999/auth/callback`)를 넣는다. "Preview YAML"로 정책 검사와 YAML을 확인하고 저장한다. 비밀값은 없다. 이 클라이언트는 PKCE `S256`만 쓴다.
+4. **Integration kit**: issuer, client ID, 환경 변수, PKCE 코드, YAML, AI 프롬프트를 복사한다. 실제 배포에서는 이 YAML을 설정 저장소에 커밋한다. 커밋하지 않으면 다음 `rustsso plan`이 이 클라이언트를 삭제하려 한다.
+5. **로그인 확인**: 앱에서 실제로 로그인한 뒤 "Check again"을 누른다. 토큰이 발급되기 전에는 "Not confirmed yet"이다.
+
+서버를 재시작하지 않아도 새 클라이언트가 바로 동작한다. `client_id`를 넣은 `authorize` 요청이 만들기 전에는 400, 만든 뒤에는 포털 로그인으로 가는 303이다.
+
+데모는 포털(`3000`)과 API(`8080`)의 출처가 달라, 앱에서 시작한 로그인은 포털 로그인 뒤에 `authorize`로 돌아오지 못한다. 5단계를 끝까지 해 보려면 <http://localhost:3000/login>에서 먼저 로그인하고 같은 브라우저로 앱의 로그인을 시작한다. 데모에서 가입한 계정의 지역은 `KR`이므로 클라이언트의 `Supported regions`에도 `KR`이 있어야 한다.
+
+직접 설정은 데모에서만 켜져 있다. 다른 배포에서 켜는 방법은 [`deploy/README.md`](../deploy/README.md#콘솔에서-직접-설정-15)에 있다.
+
+### 확인한 범위
+
+2026-12-28에 이 커밋에서 빌드한 이미지로 데모를 띄워, 소프트웨어 인증기로 첫 운영자 등록과 로그인, 클라이언트 미리보기와 생성, 최종 사용자의 가입·로그인·동의·토큰 발급, `login_verified: true`까지 콘솔 BFF와 API 요청으로 확인했다. 내보낸 YAML을 넣은 `rustsso plan`에서 그 클라이언트의 변경은 0건이었다(소스 빌드 서버에서 확인). **가이드와 설정 화면을 실제 브라우저에서 조작하는 단계는 확인하지 않았다.**
 
 2026-12-27에 macOS(arm64) Docker에서 `1.3.1` 이미지로 기동, 재기동, 토큰 발급, 두 웹 앱의 화면과 등록 시작 응답까지 확인했다. **실제 브라우저와 인증기로 Passkey를 만드는 단계(1~5의 화면 조작)는 확인하지 않았다.**
 

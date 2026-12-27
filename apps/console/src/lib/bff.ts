@@ -1,7 +1,7 @@
 import { verifyCfAccess } from "./cf-access";
 
 type Env = Record<string, string | undefined>;
-type Method = "GET" | "POST" | "DELETE";
+type Method = "GET" | "POST" | "PUT" | "DELETE";
 type Route = { method: Method; pattern: RegExp; csrf: boolean; query: readonly string[] };
 
 export const MAX_BODY_BYTES = 256 * 1024;
@@ -19,6 +19,8 @@ const LOOPBACK_ORIGIN = /^http:\/\/(127\.0\.0\.1|localhost)(:\d{1,5})?$/;
 
 // The realm slug of `admin/read.rs`: a lowercase letter, then letters, digits, `_` or `-`.
 const REALM = "[a-z][a-z0-9_-]{0,62}";
+// A client id in a path: what the setup routes read, wider than what they create.
+const CLIENT = "[a-z0-9_-]{1,64}";
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
 // The query parameters the upstream reads; it answers 400 to any other, so none is forwarded.
 const PAGE = ["limit", "cursor"];
@@ -38,7 +40,7 @@ const route = (method: Method, path: string, csrf = method !== "GET", query: rea
 const list = (path: string, query = PAGE) => route("GET", path, false, query);
 
 /** The complete upstream surface under /admin/v1. Anything not listed here does not exist. */
-const ROUTES: readonly Route[] = [
+export const ROUTES: readonly Route[] = [
   route("GET", "/session"),
   // The sign-in ceremony runs before a session (and its CSRF token) exists.
   route("POST", "/session/start", false),
@@ -73,6 +75,16 @@ const ROUTES: readonly Route[] = [
   route("POST", "/me/totp/enroll/confirm"),
   route("POST", "/me/totp/verify"),
   route("POST", "/me/totp/disable"),
+  // Direct setup of ecosystem realms and their OIDC clients. No query parameters.
+  route("GET", "/setup"),
+  route("POST", "/setup/preview"),
+  route("POST", "/realms"),
+  route("GET", `/realms/${REALM}/config`),
+  route("PUT", `/realms/${REALM}/config`),
+  route("POST", `/realms/${REALM}/clients`),
+  route("GET", `/realms/${REALM}/clients/${CLIENT}/config`),
+  route("PUT", `/realms/${REALM}/clients/${CLIENT}/config`),
+  route("GET", `/realms/${REALM}/clients/${CLIENT}/readiness`),
 ];
 
 export type RouteMatch =
@@ -191,8 +203,9 @@ async function forward(req: Request, segments: readonly string[], env: Env): Pro
     if (csrf) headers.set("X-CSRF-Token", csrf);
   }
   // A DELETE names its target in the path; whatever body came with it is not read or forwarded.
-  if (match.method === "POST") {
-    if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) {
+  if (match.method === "POST" || match.method === "PUT") {
+    // The whole media type, without its parameters: `application/json-seq` is another one.
+    if (req.headers.get("content-type")?.split(";")[0]!.trim().toLowerCase() !== "application/json") {
       return reply(415, "unsupported_media_type");
     }
     const declared = Number(req.headers.get("content-length") ?? 0);

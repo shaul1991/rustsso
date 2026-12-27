@@ -121,6 +121,7 @@ it("shell shows the session badge, signs out with the CSRF token, and redirects 
   render(<ConsoleShell>content</ConsoleShell>);
   expect((await screen.findByText(SUB)).title).toBe("Session expires 2030-01-01 08:00 UTC");
   expect(screen.getByText("admin:approve")).toBeTruthy();
+  expect(within(screen.getByRole("banner")).getByRole("button", { name: "Setup guide" })).toBeTruthy();
 
   fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
   await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));

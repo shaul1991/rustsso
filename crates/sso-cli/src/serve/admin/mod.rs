@@ -16,6 +16,7 @@
 //! | `POST /admin/v1/realms/{realm}/nhi/{uuid}/revoke`, `.../policy-requests/{id}/approve` | the two mutations ([`mutate`]) |
 //! | `GET /admin/v1/overview`, `/realms/{realm}/summary` | how far the setup is, and what each realm served here holds ([`overview`]) |
 //! | `/admin/v1/realms/{realm}/invites`, `.../organizations` | invitations and organizations of any realm served here ([`access`]) |
+//! | `/admin/v1/setup`, `/setup/preview`, `POST /realms`, `/realms/{realm}/config`, `/realms/{realm}/clients/...` | the realms and clients of applications, written directly if a switch is on ([`setup`]) |
 //! | `/admin/v1/me/*` | the operator's own passkeys, recovery codes and TOTP ([`me`]) |
 //! | `POST /admin/v1/bootstrap/start`, `/finish` | the first operator's passkey, for whoever holds the bootstrap token ([`bootstrap`]) |
 //!
@@ -40,6 +41,7 @@ mod mutate;
 mod overview;
 mod read;
 mod session;
+mod setup;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -59,6 +61,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sqlx::PgPool;
 use sso_crypto::SecretBytes;
 use sso_mcp::PseudonymKey;
+use sso_policy::PolicyEvaluator;
 use sso_policy::model::RealmKind;
 use sso_storage::AuditReceipt;
 use sso_webauthn::{
@@ -70,6 +73,7 @@ use time::format_description::well_known::Rfc3339;
 pub use self::access::{PERMISSION_INVITES_MANAGE, PERMISSION_ORGANIZATIONS_MANAGE};
 pub use self::auth::{AdminError, AdminPrincipal, PERMISSION_NAMESPACE};
 pub use self::mutate::{PERMISSION_NHI_REVOKE, STEP_UP_MAX_AGE};
+pub use self::setup::{PERMISSION_CLIENTS_MANAGE, PERMISSION_REALMS_MANAGE};
 use super::ops_runtime::{AuditWebhook, one_event};
 use super::{
     HostPorts, MIN_KEY_BYTES, Pools, ServeError, ServeSettings, VerifiedConfig, keyfile, observe,
@@ -316,11 +320,25 @@ pub struct AdminState {
     inner: Arc<Inner>,
     /// Told of every audit event this API commits.
     webhook: Option<AuditWebhook>,
+    /// The configuration-apply role, if [`setup`] may write.
+    apply_pool: Option<PgPool>,
+    features: Features,
+}
+
+/// What the server beside this API was started with, as [`setup`] tells it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Features {
+    portal: bool,
+    dpop: bool,
 }
 
 struct Inner {
     listen_addr: SocketAddr,
     origin: String,
+    /// The origin of the public server, which every issuer starts with.
+    public_base_url: String,
+    /// The guardrails a change of [`setup`] must pass.
+    evaluator: PolicyEvaluator,
     /// The relying party id of every passkey ceremony of this API.
     rp_id: String,
     realm: String,
@@ -420,12 +438,17 @@ impl AdminState {
         let totp = admin
             .totp
             .map(|keyring| TotpService::new(pools.app.clone(), keyring));
+        let evaluator = PolicyEvaluator::new().map_err(|_| ServeError::Component("sso-policy"))?;
         let declared = config.bundle().realms.iter();
         Ok(Self {
             webhook: None,
+            apply_pool: None,
+            features: Features::default(),
             inner: Arc::new(Inner {
                 listen_addr: admin.listen_addr,
                 origin: admin.origin,
+                public_base_url: serve.base_url.clone(),
+                evaluator,
                 rp_id,
                 realm: realm.realm_id.clone(),
                 realms: declared
@@ -455,6 +478,19 @@ impl AdminState {
     #[must_use]
     pub fn with_webhook(mut self, webhook: Option<AuditWebhook>) -> Self {
         self.webhook = webhook;
+        self
+    }
+
+    /// With [`setup`] writing on `pool`, which passed
+    /// [`assert_apply_role`](super::ops_runtime::assert_apply_role).
+    pub(super) fn with_direct_setup(mut self, pool: PgPool) -> Self {
+        self.apply_pool = Some(pool);
+        self
+    }
+
+    /// Beside a server that has a `portal` or not, and takes `DPoP` proofs or not.
+    pub(super) fn with_features(mut self, portal: bool, dpop: bool) -> Self {
+        self.features = Features { portal, dpop };
         self
     }
 
@@ -527,8 +563,9 @@ impl AdminState {
 }
 
 /// The router of the admin listener: the session routes and, behind the session, the
-/// read-only routes of [`read`] and [`overview`], the mutations of [`mutate`], the operator's
-/// own security settings ([`me`]) and `resources`.
+/// read-only routes of [`read`] and [`overview`], the mutations of [`mutate`], the realms and
+/// clients of applications ([`setup`]), the operator's own security settings ([`me`]) and
+/// `resources`.
 ///
 /// Every route of `resources` (which must be under `/admin/v1/`) is reached only by a
 /// request [`auth::authorize`] let through, and finds its caller as an [`AdminPrincipal`].
@@ -541,6 +578,7 @@ pub fn build_admin_router(state: AdminState, resources: Router) -> Router {
         .merge(overview::router(state.clone()))
         .merge(mutate::router(state.clone()))
         .merge(access::router(state.clone()))
+        .merge(setup::router(state.clone()))
         .merge(me::router(state.clone()))
         .merge(resources)
         .route_layer(from_fn_with_state(state.clone(), auth::authorize));

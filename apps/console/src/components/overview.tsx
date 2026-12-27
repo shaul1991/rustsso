@@ -12,8 +12,7 @@ const MAX_LISTED = 100;
 
 const CLIENT_HINT = (
   <>
-    Declare one in <Mono>apps/*.yaml</Mono> and review the change with <Mono>rustsso plan &lt;config-dir&gt;</Mono> before applying it. The console cannot
-    create one.
+    Declare one in <Mono>apps/*.yaml</Mono> and review the change with <Mono>rustsso plan &lt;config-dir&gt;</Mono> before applying it.
   </>
 );
 const NHI_HINT = (
@@ -70,11 +69,13 @@ function steps({ admin_rp_id, checklist, realms }: Overview): Step[] {
           Add <Mono>realms/&lt;realm&gt;.yaml</Mono> with <Mono>kind: ecosystem</Mono>, apply it, and restart the server.
         </>
       ),
+      action: checklist.application_realm_configured ? undefined : { href: "/setup/realms/new", label: "Create realm" },
     },
     {
       done: checklist.oidc_client_registered,
       label: "OIDC client registered",
       detail: !checklist.oidc_client_registered && CLIENT_HINT,
+      action: !checklist.oidc_client_registered && invitable ? { href: `/setup/realms/${invitable}/clients/new`, label: "Create client" } : undefined,
     },
     {
       done: checklist.active_invite_exists,
@@ -138,7 +139,14 @@ export function RealmInspector({ overview }: { overview: Overview }) {
 
   return (
     <>
-      <Panel title="All realms">
+      <Panel
+        title="All realms"
+        action={
+          <Link className="link" href="/setup/realms/new">
+            Create realm
+          </Link>
+        }
+      >
         {!selected ? (
           <p className="muted px-4 py-6">No realms are configured.</p>
         ) : (
@@ -170,12 +178,13 @@ export function RealmInspector({ overview }: { overview: Overview }) {
         )}
       </Panel>
       {/* Keyed, so the rows of one realm are never shown under the name of another while loading. */}
-      {selected && <RealmDetail key={selected.realm_id} realm={selected.realm_id} own={selected.realm_id === operator_realm} />}
+      {selected && <RealmDetail key={selected.realm_id} realm={selected.realm_id} own={selected.realm_id === operator_realm} setup={selected.kind === "ecosystem"} />}
     </>
   );
 }
 
-function RealmDetail({ realm, own }: { realm: string; own: boolean }) {
+/** `setup`: the console may set up this realm and its clients. Never a realm of operators. */
+function RealmDetail({ realm, own, setup }: { realm: string; own: boolean; setup: boolean }) {
   const summary = useApi<RealmSummary>(`/realms/${realm}/summary`);
   // The server answers the full realm pages for the operator's own realm only.
   const links = own ? [["", "Open realm"]] : [["/invites", "Invites"], ["/organizations", "Organizations"]];
@@ -188,6 +197,16 @@ function RealmDetail({ realm, own }: { realm: string; own: boolean }) {
       }
       action={
         <span className="flex gap-4">
+          {setup && (
+            <>
+              <Link className="link" href={`/setup/realms/${realm}`}>
+                Set up realm
+              </Link>
+              <Link className="link" href={`/setup/realms/${realm}/clients/new`}>
+                Create client
+              </Link>
+            </>
+          )}
           {links.map(([path, label]) => (
             <Link key={label} className="link" href={`/realms/${realm}${path}`}>
               {label}
@@ -204,7 +223,13 @@ function RealmDetail({ realm, own }: { realm: string; own: boolean }) {
                 {clients.map((client) => (
                   <tr key={client.client_id}>
                     <td>
-                      <Mono>{client.client_id}</Mono>
+                      {setup ? (
+                        <Link className="link" href={`/setup/realms/${realm}/clients/${client.client_id}`}>
+                          {client.client_id}
+                        </Link>
+                      ) : (
+                        <Mono>{client.client_id}</Mono>
+                      )}
                     </td>
                     <td>{client.tier}</td>
                     <td>

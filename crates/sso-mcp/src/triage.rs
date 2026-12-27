@@ -47,7 +47,11 @@ pub const OTHER_ACTION: &str = "other.unrecognized";
 /// The audit event codes rustsso writes. An answer names these and [`OTHER_ACTION`] and no
 /// other action: a stored event type is only ever compared with this list, never passed on,
 /// so text that merely looks like a code does not reach the model. Sorted.
-pub const KNOWN_ACTIONS: [&str; 30] = [
+pub const KNOWN_ACTIONS: [&str; 38] = [
+    "admin.client.created",
+    "admin.client.updated",
+    "admin.realm.created",
+    "admin.realm.updated",
     "break_glass.denied",
     "break_glass.invoked",
     "gateway.act_guard",
@@ -67,6 +71,10 @@ pub const KNOWN_ACTIONS: [&str; 30] = [
     "passkey.authenticate",
     "passkey.delete",
     "passkey.register",
+    "realm.client.create",
+    "realm.client.update",
+    "realm.config.create",
+    "realm.config.update",
     "recovery.codes_issued",
     "recovery.complete",
     "recovery.cooldown_block",
@@ -701,7 +709,7 @@ mod tests {
         let rows: Vec<ScannedRow> = (0..1000_u32)
             .map(|n| {
                 let action = KNOWN_ACTIONS[n as usize % KNOWN_ACTIONS.len()];
-                let outcome = ["deny", "allow", "error"][(n / 30) as usize % 3];
+                let outcome = ["deny", "allow", "error"][(n as usize / KNOWN_ACTIONS.len()) % 3];
                 (
                     i64::MAX - i64::from(n),
                     OffsetDateTime::UNIX_EPOCH,

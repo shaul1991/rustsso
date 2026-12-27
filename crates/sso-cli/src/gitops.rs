@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use sso_crypto::hash::sha256;
 use sso_domain::Sha256Hex;
 use sso_mcp::{AllowedRoots, VerifiedBundleSnapshot, diff_sha256, required_approvals};
@@ -175,7 +175,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Same derivation as `ConfigBundle::config_sha256`, from fingerprints alone.
-fn bundle_sha256(fingerprints: &BTreeMap<ResourceKey, String>) -> String {
+pub(crate) fn bundle_sha256(fingerprints: &BTreeMap<ResourceKey, String>) -> String {
     let mut text = String::new();
     for (key, sha) in fingerprints {
         let _ = writeln!(text, "{key} {sha}");
@@ -202,25 +202,36 @@ fn parse_fingerprints(summary: &Value) -> Option<BTreeMap<ResourceKey, String>> 
 /// [`GitopsError::Database`], or [`GitopsError::AppliedStateUnreadable`] for a snapshot that
 /// does not describe itself consistently.
 pub async fn read_applied(pool: &PgPool) -> Result<AppliedState, GitopsError> {
+    let mut conn = pool.acquire().await.map_err(|_| GitopsError::Database)?;
+    let latest = latest_applied(&mut conn).await?;
+    Ok(latest.map(|(applied, _)| applied).unwrap_or_default())
+}
+
+/// [`read_applied`] on `conn`, with the whole `summary` of the snapshot; `None` before the
+/// first apply.
+pub(crate) async fn latest_applied(
+    conn: &mut PgConnection,
+) -> Result<Option<(AppliedState, Value)>, GitopsError> {
     let row: Option<(Uuid, String, Value)> = sqlx::query_as(
         "SELECT snapshot_id, config_sha256, summary FROM reconcile_snapshots \
          WHERE status = 'applied' ORDER BY applied_at DESC, snapshot_id DESC LIMIT 1",
     )
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await
     .map_err(|_| GitopsError::Database)?;
     let Some((snapshot_id, config_sha256, summary)) = row else {
-        return Ok(AppliedState::default());
+        return Ok(None);
     };
     let fingerprints = parse_fingerprints(&summary).ok_or(GitopsError::AppliedStateUnreadable)?;
     if bundle_sha256(&fingerprints) != config_sha256 {
         return Err(GitopsError::AppliedStateUnreadable);
     }
-    Ok(AppliedState {
+    let applied = AppliedState {
         snapshot_id: Some(snapshot_id),
         config_sha256: Some(config_sha256),
         fingerprints,
-    })
+    };
+    Ok(Some((applied, summary)))
 }
 
 /// A plan that passed every policy.

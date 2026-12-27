@@ -1,6 +1,6 @@
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { handleBff, matchRoute, MAX_BODY_BYTES, MAX_UPSTREAM_BYTES } from "@/lib/bff";
+import { handleBff, matchRoute, MAX_BODY_BYTES, MAX_UPSTREAM_BYTES, ROUTES } from "@/lib/bff";
 
 const ORIGIN = "https://console.test";
 const ENV = { RUSTSSO_ADMIN_INTERNAL_URL: "http://admin.internal:8081/", CONSOLE_ALLOWED_ORIGIN: ORIGIN };
@@ -26,6 +26,11 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("allowlist", () => {
+  it("has exactly 40 routes, each once", () => {
+    expect(ROUTES.length).toBe(40);
+    expect(new Set(ROUTES.map((r) => `${r.method} ${r.pattern.source}`)).size).toBe(40);
+  });
+
   it.each([
     ["GET", "session"],
     ["POST", "session/start"],
@@ -106,9 +111,9 @@ describe("allowlist", () => {
 
   it.each([
     ["POST", "status", "GET"],
-    ["PUT", "realms", "GET"],
+    ["PUT", "realms", "GET, POST"],
     ["DELETE", "session", "GET"],
-    ["OPTIONS", "realms/acme/clients", "GET"],
+    ["OPTIONS", "realms/acme/clients", "GET, POST"],
     ["GET", `realms/acme/nhi/${UUID}/revoke`, "POST"],
     ["GET", "session/start", "POST"],
     ["PATCH", `realms/acme/policy-requests/${UUID}/approve`, "POST"],

@@ -6,6 +6,7 @@ import { createContext, useContext, type ReactNode } from "react";
 import { api, formatTime } from "@/lib/api";
 import type { Session } from "@/lib/types";
 import { useAction, useApi } from "@/lib/use-api";
+import { GuideButton, GuidePanel, GuideProvider } from "./guide";
 import { Badge, ResourceView } from "./ui";
 
 export const SessionContext = createContext<Session | null>(null);
@@ -20,6 +21,7 @@ function SessionBar({ session }: { session: Session }) {
   const signOut = useAction(() => window.location.assign("/login"));
   return (
     <div className="flex items-center gap-3">
+      <GuideButton />
       {signOut.error && <span className="text-xs text-red-700 dark:text-red-400">{signOut.error}</span>}
       <span className="font-mono text-xs" title={`Session expires ${formatTime(session.expires_at)}`}>
         {session.sub}
@@ -68,10 +70,10 @@ function ConsoleNav() {
 /** Loads the admin session once and gates every console page behind it. */
 export function ConsoleShell({ children }: { children: ReactNode }) {
   const session = useApi<Session>("/session");
-  return (
+  const shell = (
     <div className="min-h-screen">
       <header className="border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="mx-auto flex h-12 max-w-6xl items-center justify-between px-6">
+        <div className="mx-auto flex h-12 max-w-6xl items-center justify-between gap-4 px-6">
           <div className="flex items-center gap-6">
             <Link href="/" className="font-semibold tracking-tight">
               rustsso <span className="muted font-normal">console</span>
@@ -81,11 +83,22 @@ export function ConsoleShell({ children }: { children: ReactNode }) {
           {session.state === "ok" && <SessionBar session={session.data} />}
         </div>
       </header>
-      <main className="mx-auto max-w-6xl space-y-6 px-6 py-6">
-        <ResourceView resource={session}>
-          {(data) => <SessionContext.Provider value={data}>{children}</SessionContext.Provider>}
-        </ResourceView>
-      </main>
+      {/* Beside the page where there is room, above it where there is not: the guide never covers it. */}
+      <div className="mx-auto flex max-w-[96rem] flex-col gap-6 px-6 py-6 xl:flex-row-reverse">
+        {session.state === "ok" && <GuidePanel />}
+        <main className="mx-auto w-full max-w-6xl min-w-0 space-y-6">
+          <ResourceView resource={session}>{() => children}</ResourceView>
+        </main>
+      </div>
     </div>
+  );
+  if (session.state !== "ok") return shell;
+  const { data } = session;
+  return (
+    <SessionContext.Provider value={data}>
+      <GuideProvider key={data.sub} sub={data.sub}>
+        {shell}
+      </GuideProvider>
+    </SessionContext.Provider>
   );
 }

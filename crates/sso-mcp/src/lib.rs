@@ -1,7 +1,9 @@
 //! Read-only MCP control plane with human-in-the-loop approval gate (`REQ-12`, `SEC-24`).
 //!
 //! - [`SsoMcpServer`] is the `rmcp` tool surface an AI agent gets: audit triage, drift
-//!   detection, policy-gated planning, schema export, and filing a change for approval.
+//!   detection, policy-gated planning, schema export, and filing a change for approval. For
+//!   connecting a new service it also generates and checks documents, checks a discovery
+//!   document, and offers a prompt and fixed resources; those touch no database, file or network.
 //! - [`ConfigPlanner`] is what those tools run on. It needs the `rustsso_app` role only.
 //! - [`HitlGateService`] is the human side: [`HitlGateService::approve_request`] and
 //!   [`HitlGateService::execute_approved_change`]. It is not reachable from the tool surface
@@ -22,6 +24,7 @@ mod authority;
 mod change;
 mod error;
 mod gate;
+mod onboarding;
 mod paths;
 mod pg_applier;
 mod planner;
@@ -35,6 +38,11 @@ pub use authority::{PERMISSION_POLICY_APPLY_APPROVE, PERMISSION_POLICY_APPLY_EXE
 pub use change::{PlannedChange, diff_sha256, required_approvals};
 pub use error::Error;
 pub use gate::{ApprovalReceipt, ChangeApplier, ExecutedChange, ExecutorSession, HitlGateService};
+pub use onboarding::{
+    AppType, CheckDiscoveryParams, ConnectNewServiceParams, DiscoveryCheck, DiscoveryReport,
+    DocumentError, GenerateOnboardingParams, GeneratedOnboarding, Integration, OnboardingFile,
+    Snippet, ValidateOnboardingParams, ValidationReport,
+};
 pub use paths::AllowedRoots;
 pub use pg_applier::PgChangeApplier;
 pub use planner::{ConfigPlanner, DriftReport, MAX_APPROVAL_TTL_SEC, ProposedChange};

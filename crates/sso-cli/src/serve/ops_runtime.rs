@@ -27,6 +27,9 @@
 //! GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
 //! ```
 //!
+//! [`ENV_DIRECT_SETUP_ENABLED`] adds no route here: those are always there, in
+//! [`super::admin`], and write as this same role.
+//!
 //! **Limits of a rotation.** Unless the signing keys are in the database ([`super::db_keys`]),
 //! the new key lives in the memory of this process only: a restart signs with `signing.pk8`
 //! again, and another instance never learns of it. Use it on a single instance then. It signs at once, so relying parties must fetch the JWKS again when they
@@ -82,6 +85,9 @@ use super::{MAX_ACCESS_TTL, ServeError, keyfile};
 
 /// Environment variable that, set to `true`, lets an operator execute an approved change.
 pub const ENV_POLICY_APPLY_ENABLED: &str = "RUSTSSO_ADMIN_POLICY_APPLY_ENABLED";
+/// Environment variable that, set to `true`, lets an operator create and change the realms and
+/// clients of applications from the admin API ([`super::admin`]), without an approval.
+pub const ENV_DIRECT_SETUP_ENABLED: &str = "RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED";
 /// Environment variable that, set to `true`, lets an operator rotate and retire signing keys.
 pub const ENV_JWKS_ROTATION_ENABLED: &str = "RUSTSSO_JWKS_ROTATION_ENABLED";
 /// Environment variable of the `https://` URL audit events are sent to.
@@ -111,6 +117,8 @@ const CHANGE_APPLIED: &str = "hitl.change_applied";
 pub struct OpsRuntimeConfig {
     /// [`ENV_POLICY_APPLY_ENABLED`].
     pub apply_enabled: bool,
+    /// [`ENV_DIRECT_SETUP_ENABLED`]. Writes as the same role as an apply.
+    pub direct_setup_enabled: bool,
     /// [`ENV_JWKS_ROTATION_ENABLED`].
     pub jwks_rotation_enabled: bool,
     /// [`ENV_AUDIT_WEBHOOK_URL`] and [`ENV_AUDIT_WEBHOOK_SECRET`]: `https://` only. That every
@@ -149,6 +157,7 @@ impl OpsRuntimeConfig {
         };
         Ok(Self {
             apply_enabled: switch(ENV_POLICY_APPLY_ENABLED)?,
+            direct_setup_enabled: switch(ENV_DIRECT_SETUP_ENABLED)?,
             jwks_rotation_enabled: switch(ENV_JWKS_ROTATION_ENABLED)?,
             webhook,
         })

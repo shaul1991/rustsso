@@ -32,8 +32,17 @@ services:
     entrypoint: ["/bin/bash", "-euc"]
     command:
       - |
-        [ -e /demo/ready ] && exit 0
         umask 077
+        # The role that direct setup writes as. A volume of before 1.5.0 is without it.
+        add_apply() {
+          apply=$$(openssl rand -hex 32)
+          printf '%s\n' "RUSTSSO_APPLY_DB_PASSWORD=$$apply" \
+            "RUSTSSO_APPLY_DATABASE_URL=postgres://rustsso_apply:$$apply@postgres:5432/rustsso" >>/demo/serve.env
+        }
+        if [ -e /demo/ready ]; then
+          grep -q '^RUSTSSO_APPLY_DATABASE_URL=' /demo/serve.env || add_apply
+          exit 0
+        fi
         chmod 0755 /demo
         for realm in admin ecosystem; do
           dir=/demo/secrets/realms/$$realm
@@ -56,6 +65,7 @@ services:
         RUSTSSO_OIDC_CONSENT_HMAC_KEY=$$(openssl rand -hex 32)
         RUSTSSO_TOTP_ENCRYPTION_KEY=$$(openssl rand -hex 32)
         EOT
+        add_apply
         chown -R 10001:10001 /demo/secrets /demo/serve.env /demo/bootstrap.env
         chown 999:999 /demo/pg-superuser      # `postgres` in the Debian image
         touch /demo/ready
@@ -80,7 +90,8 @@ services:
       timeout: 3s
       retries: 30
 
-  # Runs deploy/apply-migrations.sh unchanged, then adds the rows of the two demo realms.
+  # Runs deploy/apply-migrations.sh unchanged, then adds the rows of the two demo realms, as
+  # examples/config declares them, and the role `rustsso_apply` of docs/architecture.md.
   # The script reaches PostgreSQL with `docker compose exec`; here the function `docker` runs
   # the same command from inside the database's network namespace instead.
   migrate:
@@ -109,11 +120,21 @@ services:
         export -f docker
         bash /repo/deploy/apply-migrations.sh
         psql -X -q -v ON_ERROR_STOP=1 -U rustsso_owner -d rustsso <<'SQL'
-        INSERT INTO realms (realm_id, kind, mfa_policy, session_idle_sec, allow_self_recovery)
-        VALUES ('admin', 'workforce_admin', 'required_passkey', 900, FALSE),
-               ('ecosystem', 'ecosystem', 'optional_step_up', 1800, TRUE)
+        INSERT INTO realms (realm_id, kind, mfa_policy, session_idle_sec, allow_self_recovery, sms_daily_cap)
+        VALUES ('admin', 'workforce_admin', 'required_passkey', 900, FALSE, 0),
+               ('ecosystem', 'ecosystem', 'optional_step_up', 1800, TRUE, 5)
         ON CONFLICT (realm_id) DO NOTHING;
         SQL
+        # Exactly these privileges: `serve` refuses to start with one too few or too many.
+        {
+          cat <<'SQL'
+        SELECT 'CREATE ROLE rustsso_apply LOGIN IN ROLE rustsso_realm_admin'
+        WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rustsso_apply') \gexec
+        GRANT INSERT, UPDATE ON realms TO rustsso_apply;
+        GRANT INSERT ON reconcile_snapshots TO rustsso_apply;
+        SQL
+          sed -n "s/^RUSTSSO_APPLY_DB_PASSWORD=\(.*\)/ALTER ROLE rustsso_apply PASSWORD '\1';/p" /demo/serve.env
+        } | psql -X -q -v ON_ERROR_STOP=1 -U postgres -d rustsso
 
   rustsso:
     <<: *hardened
@@ -130,12 +151,17 @@ services:
       RUSTSSO_ADMIN_RP_ORIGIN: http://localhost:3001
       RUSTSSO_ADMIN_RP_ID: localhost     # read from 1.4.0 on
       RUSTSSO_ADMIN_DEV_LOOPBACK: "true"
+      # Demo only: one operator creates realms and clients without a second approver. Off by
+      # default everywhere else. Read from 1.5.0 on.
+      RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED: "true"
       RUSTSSO_PORTAL_ENABLED: "true"
       RUSTSSO_PORTAL_ORIGIN: http://localhost:3000
       RUSTSSO_PORTAL_DEV_LOOPBACK: "true"
       RUSTSSO_PORTAL_SIGNUP_MODES: '{"ecosystem": "open"}'
-      RUSTSSO_PORTAL_HOME_REGION: US
-      RUSTSSO_PORTAL_DECLARED_COUNTRY: US
+      # The region and country the console's form for a new client starts with: a client
+      # turns away people of a region it does not support.
+      RUSTSSO_PORTAL_HOME_REGION: KR
+      RUSTSSO_PORTAL_DECLARED_COUNTRY: KR
     volumes:
       - state:/demo:ro
       # Without nhi/: the example identity there has a fixed expiry date.

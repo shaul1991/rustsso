@@ -343,3 +343,126 @@ export interface BootstrapFinishResponse {
   credential_id: string;
   label: string | null;
 }
+
+// Direct setup (`/setup`, `/realms/{realm}/config`, `/realms/{realm}/clients/{client}/config`).
+// The two `config` documents are the YAML schema of `sso-policy` (`model.rs`), as JSON.
+
+/** `RealmConfig`: `realms/<realm_id>.yaml`. */
+export interface RealmConfig {
+  schema_version: number;
+  realm_id: string;
+  kind: RealmKind;
+  mfa_policy: "required_passkey" | "optional_step_up";
+  session_idle_sec: number;
+  prevent_email_merge: boolean;
+  allow_self_recovery: boolean;
+  impersonation_max_sec: number;
+  sms_daily_cap: number;
+}
+
+export interface VerificationRequirement {
+  min_age?: number | null;
+  gdpr_terms_version?: string | null;
+  terms_version?: string | null;
+  require_claims_on_actions?: Record<string, string[]>;
+}
+
+/** `AppConfig`: `apps/<app_id>.yaml`. */
+export interface AppConfig {
+  schema_version: number;
+  app_id: string;
+  realm: string;
+  tier: "first_party" | "third_party_untrusted";
+  region_policy: {
+    supported_regions: string[];
+    allowed_countries: string[];
+    cross_region_access: "deny" | "require_transfer_consent";
+  };
+  auth_methods: string[];
+  verification_requirements: Record<string, VerificationRequirement>;
+  oidc: {
+    pkce_required: boolean;
+    pkce_method: "S256" | "plain";
+    audience: string;
+    access_token_ttl_sec: number;
+    refresh_token_rotation: boolean;
+    redirect_uris: string[];
+    backchannel_logout_uri: string | null;
+    allowed_scopes: string[];
+    token_exchange: { enabled: boolean; allowed_target_audiences: string[]; require_actor_claim: boolean };
+    pairwise_sector: string | null;
+    consent_required: boolean;
+  };
+  authz: { delegated_admin_enabled: boolean; cache_ttl_sec: number; authoritative_actions: string[] };
+  legacy_migration: { allow_inbound_api_key: boolean; sunset_date: string | null; outbound_key_refs: string[] };
+}
+
+/** `GET /setup`. `realms` has ecosystem ones only, at most 100. */
+export interface SetupStatus {
+  direct_setup_enabled: boolean;
+  can_manage_realms: boolean;
+  can_manage_clients: boolean;
+  public_base_url: string;
+  portal_enabled: boolean;
+  dpop_supported: boolean;
+  realms: { realm_id: string; served: boolean; client_count: number }[];
+  realms_truncated: boolean;
+}
+
+/** `Violation` of `sso-policy`. */
+export interface Violation {
+  rule: string;
+  resource: string;
+  message: string;
+}
+
+/** A YAML document as the server wrote it. Never edited or rebuilt here. */
+export interface ConfigFile {
+  path: string;
+  content: string;
+}
+
+/** `POST /setup/preview`. A policy violation is a 200 too, with `valid: false` and no files. */
+export interface SetupPreview {
+  valid: boolean;
+  files: ConfigFile[];
+  violations: Violation[];
+}
+
+interface ConfigView<C> {
+  realm_id: string;
+  /** `unmanaged`: not in the applied snapshot. `drifted`: the snapshot and the database differ. */
+  source: "applied" | "unmanaged" | "drifted";
+  /** Paths the database does not hold, filled with schema defaults. */
+  assumed_fields: string[];
+  config: C;
+  config_sha256: string;
+  file: ConfigFile;
+  /** False until the server restarts with the realm's configuration and keys. */
+  served: boolean;
+  issuer: string;
+  discovery_url: string;
+  /** The last two are in answers to a write only. */
+  result?: "created" | "updated" | "unchanged";
+  snapshot_id?: string | null;
+}
+
+export type RealmView = ConfigView<RealmConfig>;
+
+export interface ClientView extends ConfigView<AppConfig> {
+  client_id: string;
+  token_endpoint_auth_method: "none";
+  updated_at: string;
+}
+
+/** `GET …/readiness`: what the audit log of the last `window_hours` says about sign-ins of a client. */
+export interface Readiness {
+  realm_served: boolean;
+  client_registered: boolean;
+  redirect_uri_count: number;
+  portal_enabled: boolean;
+  last_code_issued_at: string | null;
+  last_token_issued_at: string | null;
+  window_hours: number;
+  login_verified: boolean;
+}
