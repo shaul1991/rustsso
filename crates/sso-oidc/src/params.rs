@@ -11,6 +11,7 @@ use crate::error::OAuthError;
 /// A form body as ordered pairs, so that repeated parameters stay visible.
 pub(crate) type FormPairs = Result<Form<Vec<(String, String)>>, FormRejection>;
 
+#[derive(Clone)]
 pub(crate) struct Params(HashMap<String, String>);
 
 impl Params {
@@ -28,6 +29,10 @@ impl Params {
         let Form(pairs) =
             form.map_err(|_| OAuthError::invalid_request("the body is not a URL-encoded form"))?;
         Self::from_pairs(pairs)
+    }
+
+    pub(crate) fn into_pairs(self) -> Vec<(String, String)> {
+        self.0.into_iter().collect()
     }
 
     /// The value of `name`. An empty value counts as absent.

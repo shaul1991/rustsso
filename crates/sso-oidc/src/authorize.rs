@@ -14,14 +14,17 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use serde_json::json;
-use sso_domain::{AccessDecision, ClientTier, RedirectUriValidator, Scope};
+use sso_domain::{AccessDecision, Audience, ClientTier, RedirectUriValidator, Scope};
 use sso_storage::{AuditOutcome, RealmTx, begin_realm_tx};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::client::{RegisteredClient, load_client};
 use crate::code::CodeGrant;
+use crate::dpop_rar::is_sha256_base64url;
 use crate::error::{ErrorCode, OAuthError, no_store};
+use crate::mcp_oauth::authorized_resource;
+use crate::par_device::resolve_pushed;
 use crate::params::Params;
 use crate::state::{AuthenticatedSession, OidcState};
 use crate::store::{ActiveSubject, Audit, audit, has_transfer_consent, load_active_subject};
@@ -40,6 +43,8 @@ pub(crate) struct AuthorizeRequest {
     pub(crate) nonce: Option<String>,
     pub(crate) max_age: Option<Duration>,
     pub(crate) acr_values: Vec<String>,
+    /// RFC 8707: the API the tokens are for; without one, the client's own.
+    pub(crate) resource: Option<Audience>,
     /// First well-formed tag of `ui_locales`.
     pub(crate) locale: Option<String>,
     /// `prompt=login`, or `max_age=0`, which asks for the same (OIDC Core §3.1.2.1).
@@ -118,13 +123,14 @@ async fn run(
     now: OffsetDateTime,
 ) -> Result<Response, Rejection> {
     state.realm(realm)?;
-    let params = Params::from_pairs(pairs)?;
+    // This endpoint asks nobody anything: the request ends here, so a pushed one is spent.
+    let params = resolve_pushed(state, realm, Params::from_pairs(pairs)?, true, now).await?;
     let client_id = params.require("client_id")?;
     let mut tx = begin_realm_tx(state.pool(), realm).await?;
     let client = load_client(&mut tx, client_id)
         .await?
         .ok_or(OAuthError::invalid_request("unknown client"))?;
-    let request = validate(&client, &params)?;
+    let request = validate(&client, &params, state.inner().allow_loopback_resources)?;
     let deny = |error| Rejection::Redirect {
         redirect_uri: request.redirect_uri.clone(),
         state: request.state.clone(),
@@ -194,6 +200,7 @@ async fn run(
             amr: Vec::new(),
             sid: None,
             locale: request.locale.clone().unwrap_or(subject.locale),
+            resource: request.resource.clone(),
         },
         now,
     )?;
@@ -216,6 +223,7 @@ async fn run(
 pub(crate) fn validate(
     client: &RegisteredClient,
     params: &Params,
+    allow_loopback_resources: bool,
 ) -> Result<AuthorizeRequest, Rejection> {
     let redirect_uri = params.require("redirect_uri")?;
     RedirectUriValidator::validate_exact(&client.redirect_uris, redirect_uri)
@@ -234,7 +242,7 @@ pub(crate) fn validate(
     let code_challenge = params
         .get("code_challenge")
         .filter(|challenge| {
-            params.get("code_challenge_method") == Some("S256") && is_s256_challenge(challenge)
+            params.get("code_challenge_method") == Some("S256") && is_sha256_base64url(challenge)
         })
         .ok_or_else(|| reject(ErrorCode::InvalidRequest))?;
     // Untrusted third-party clients need consent and pairwise subjects, which this endpoint
@@ -247,6 +255,8 @@ pub(crate) fn validate(
         .and_then(parse_scope)
         .filter(|scope| !scope.is_empty() && scope.is_subset(&client.allowed_scopes))
         .ok_or_else(|| reject(ErrorCode::InvalidScope))?;
+    let resource = authorized_resource(client, params, allow_loopback_resources)
+        .map_err(|error| reject(error.code))?;
     let max_age = match params.get("max_age") {
         None => None,
         Some(seconds) => Some(Duration::seconds(i64::from(
@@ -272,6 +282,7 @@ pub(crate) fn validate(
         nonce,
         max_age,
         acr_values: words(params.get("acr_values")).map(str::to_owned).collect(),
+        resource,
         locale: words(params.get("ui_locales"))
             .find(|tag| is_language_tag(tag))
             .map(str::to_owned),
@@ -285,14 +296,6 @@ pub(crate) fn words(value: Option<&str>) -> impl Iterator<Item = &str> {
         .unwrap_or_default()
         .split(' ')
         .filter(|word| !word.is_empty())
-}
-
-/// `BASE64URL(SHA-256(..))` without padding is always 43 characters.
-fn is_s256_challenge(challenge: &str) -> bool {
-    challenge.len() == 43
-        && challenge
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn is_language_tag(tag: &str) -> bool {

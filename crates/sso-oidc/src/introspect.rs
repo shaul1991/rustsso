@@ -86,7 +86,7 @@ async fn inspect(
         }
         let mut answer = json!({
             "active": true,
-            "token_type": "Bearer",
+            "token_type": if claims.cnf.is_some() { "DPoP" } else { "Bearer" },
             "iss": claims.iss,
             "sub": claims.sub,
             "aud": claims.aud,
@@ -96,6 +96,9 @@ async fn inspect(
             "iat": claims.iat,
             "jti": claims.jti,
         });
+        if let Some(cnf) = &claims.cnf {
+            answer["cnf"] = json!(cnf);
+        }
         // Who is really calling, for a resource server that decides on it (`SEC-10`).
         if let Some(act) = &claims.act {
             answer["act"] = json!(act);

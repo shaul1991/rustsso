@@ -21,7 +21,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use sso_crypto::hash::sha256;
-use sso_domain::Scope;
+use sso_domain::{Audience, Scope};
 use time::{Duration, OffsetDateTime};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -89,6 +89,8 @@ pub(crate) struct CodeGrant {
     /// The browser session the code was issued in, if the host tracks one.
     pub sid: Option<String>,
     pub locale: String,
+    /// RFC 8707: the API the tokens are for, if the request named one.
+    pub resource: Option<Audience>,
 }
 
 impl CodeGrant {
@@ -112,6 +114,7 @@ impl CodeGrant {
                 .sum::<usize>()
             + self.sid.as_ref().map_or(0, String::len)
             + self.locale.len()
+            + self.resource.as_ref().map_or(0, |uri| uri.as_str().len())
     }
 }
 

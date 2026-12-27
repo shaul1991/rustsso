@@ -38,8 +38,10 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::client::{RegisteredClient, load_client_by_audience};
+use crate::dpop_rar::Confirmation;
 use crate::error::{ErrorCode, OAuthError};
 use crate::grant::TokenResponse;
+use crate::mcp_oauth::requested_audience;
 use crate::params::Params;
 use crate::replay::{IAT_LEEWAY_SECS, MAX_ASSERTION_LIFETIME_SECS, ReplayOrFull};
 use crate::state::OidcState;
@@ -280,8 +282,9 @@ async fn requested_grant(
     tx: &mut RealmTx,
     params: &Params,
     nhi: &SharedNhi,
+    allow_loopback: bool,
 ) -> Result<Result<Grant, (&'static str, OAuthError)>, OAuthError> {
-    let audience = params.require("audience")?;
+    let audience = requested_audience(params, allow_loopback)?;
     let target = if nhi
         .allowed_audiences
         .iter()
@@ -318,6 +321,7 @@ pub(crate) async fn client_credentials(
     state: &OidcState,
     realm: &str,
     params: &Params,
+    proven: Option<String>,
     now: OffsetDateTime,
 ) -> Result<TokenResponse, OAuthError> {
     let caller = match authenticate(state, realm, params, now).await? {
@@ -337,7 +341,9 @@ pub(crate) async fn client_credentials(
         conclude(tx, &caller, AuditOutcome::Deny, metadata).await?;
         return Err(invalid_client());
     }
-    let Grant { target, scope } = match requested_grant(&mut tx, params, &nhi).await? {
+    let loopback = state.inner().allow_loopback_resources;
+    let granted = requested_grant(&mut tx, params, &nhi, loopback);
+    let Grant { target, scope } = match granted.await? {
         Ok(grant) => grant,
         Err((reason, error)) => {
             let metadata = json!({"reason": reason, "owner_sub": nhi.owner_sub});
@@ -378,8 +384,10 @@ pub(crate) async fn client_credentials(
         imp_ro: false,
         imp_id: None,
         nhi_kind: Some(nhi.kind),
+        cnf: proven.map(|jkt| Confirmation { jkt }),
     };
     let access_token = state.sign(realm, &claims)?;
+    let bound = claims.cnf.is_some();
     let metadata = json!({
         "nhi_kind": nhi.kind.as_str(),
         "owner_sub": nhi.owner_sub,
@@ -388,7 +396,13 @@ pub(crate) async fn client_credentials(
         "jti": jti,
     });
     conclude(tx, &caller, AuditOutcome::Allow, metadata).await?;
-    Ok(TokenResponse::access_only(access_token, None, ttl, &scope))
+    Ok(TokenResponse::access_only(
+        access_token,
+        None,
+        ttl,
+        &scope,
+        bound,
+    ))
 }
 
 #[cfg(test)]

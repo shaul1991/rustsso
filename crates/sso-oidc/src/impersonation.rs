@@ -674,6 +674,7 @@ async fn issue(
         imp_ro: true,
         imp_id: Some(imp_id),
         nhi_kind: None,
+        cnf: None,
     };
     let access_token = state.sign(request.target_realm.as_str(), &claims)?;
 

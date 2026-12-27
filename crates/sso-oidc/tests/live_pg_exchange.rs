@@ -27,11 +27,12 @@ use sso_crypto::{
 };
 use sso_domain::{Audience, Permission, RealmId, Scope};
 use sso_oidc::{
-    AccessClaims, ActClaim, ActKind, AuthenticatedSession, BACKCHANNEL_LOGOUT_EVENT, ErrorCode,
-    ForcedLogout, GrantKind, ImpersonationCaller, ImpersonationIntent, IncidentRef,
-    IntrospectCaller, IntrospectCallerKind, InvalidConfig, LogoutDelivery, LogoutDispatch,
-    LogoutDispatchError, LogoutDispatcher, NhiKeyResolver, NhiKindClaim, OidcConfig, OidcState,
-    PgJtiReplayStore, RealmKeys, TokenUse, router,
+    AccessClaims, ActClaim, ActKind, AuthenticatedSession, AuthorizeStep, BACKCHANNEL_LOGOUT_EVENT,
+    BrowserSsoSession, ConsentDecision, DelegationLimits, ErrorCode, ForcedLogout, GrantKind,
+    ImpersonationCaller, ImpersonationIntent, IncidentRef, IntrospectCaller, IntrospectCallerKind,
+    InvalidConfig, LogoutDelivery, LogoutDispatch, LogoutDispatchError, LogoutDispatcher,
+    NhiKeyResolver, NhiKindClaim, OidcConfig, OidcState, PgJtiReplayStore, RealmKeys, TokenUse,
+    router,
 };
 use sso_storage::{DbRole, begin_realm_tx, provision_login_role, run_migrations};
 use time::{Duration, OffsetDateTime};
@@ -252,6 +253,11 @@ impl Harness {
                 .clone()
                 .map(|outbox| outbox as Arc<dyn LogoutDispatcher>),
             logout_retry_backoff: std::time::Duration::from_millis(5),
+            delegation: DelegationLimits {
+                max_delegated_ttl: Duration::seconds(240),
+                ..DelegationLimits::default()
+            },
+            device_verification_uri: Some(format!("{BASE_URL}/device")),
             ..OidcConfig::new(BASE_URL)
         };
         let realms = [ADMIN, ECOSYSTEM]
@@ -963,7 +969,7 @@ async fn sec_14_exchange_accepts_only_this_realms_token_for_this_client() {
             .await,
         );
     }
-    // Unknown clients are not clients; other token types and `resource` are not offered.
+    // Unknown clients are not clients; other token types are not offered.
     let stranger = App {
         id: "c-unknown".to_owned(),
         audience: superapp.audience.clone(),
@@ -985,10 +991,6 @@ async fn sec_14_exchange_accepts_only_this_realms_token_for_this_client() {
         &[
             ("subject_token_type", ACCESS_TOKEN),
             ("requested_token_type", id_token_type),
-        ],
-        &[
-            ("subject_token_type", ACCESS_TOKEN),
-            ("resource", "https://api.example.com"),
         ],
         &[
             ("subject_token_type", ACCESS_TOKEN),
@@ -3809,4 +3811,362 @@ async fn sec_11_code_exchange_and_logout_never_leave_a_live_family() {
         }
     }
     assert_eq!(exchanged + refused, 40);
+}
+
+/// A user, a first-party client, and an API named by URI that the client may target.
+struct Native {
+    h: Harness,
+    app: App,
+    api: String,
+    sub: Uuid,
+}
+
+impl Native {
+    async fn new() -> Self {
+        let h = Harness::new().await;
+        let api = h.client(ECOSYSTEM, &["orders:read"], &[]).await;
+        let uri = format!("https://{}.example.com/mcp", api.id);
+        let rename = sqlx::query("UPDATE clients SET audience = $2 WHERE client_id = $1");
+        let rename = rename.bind(&api.id).bind(&uri);
+        rename.execute(&h.admin).await.unwrap();
+        let scopes = ["openid", "orders:read", "orders:write"];
+        let app = h.client(ECOSYSTEM, &scopes, &[&uri]).await;
+        let sub = h.subject(ECOSYSTEM).await;
+        Self {
+            h,
+            app,
+            api: uri,
+            sub,
+        }
+    }
+
+    async fn set_client(&self, column: &str, values: &[&str]) {
+        let query = format!("UPDATE clients SET {column} = $2 WHERE client_id = $1");
+        let values: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
+        let query = sqlx::query(sqlx::AssertSqlSafe(query)).bind(&self.app.id);
+        let query = query.bind(values);
+        query.execute(&self.h.admin).await.unwrap();
+    }
+
+    fn request(challenge: &str) -> Vec<(&str, &str)> {
+        vec![
+            ("response_type", "code"),
+            ("redirect_uri", REDIRECT_URI),
+            ("scope", "openid orders:read orders:write"),
+            ("code_challenge", challenge),
+            ("code_challenge_method", "S256"),
+        ]
+    }
+
+    /// `GET /authorize`: the parameters of the redirect, empty if there was none.
+    async fn authorize(&self, pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        let pairs = [&[("client_id", self.app.id.as_str())], pairs].concat();
+        let uri = format!("/realms/{ECOSYSTEM}/oauth2/authorize?{}", urlencode(&pairs));
+        let mut request = Request::get(uri).body(Body::empty()).unwrap();
+        (request.extensions_mut()).insert(session(ECOSYSTEM, self.sub, 1));
+        let (_, location, _) = self.h.send(request).await;
+        let query = location.and_then(|to| Some(to.split_once('?')?.1.to_owned()));
+        let query = query.unwrap_or_default();
+        let pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+        pairs.map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+    }
+
+    /// A code for the standard request with `extra`.
+    async fn code(&self, extra: &[(&str, &str)]) -> String {
+        let challenge = pkce_s256_challenge(VERIFIER);
+        let request = [&Self::request(&challenge)[..], extra].concat();
+        self.authorize(&request).await.remove("code").unwrap()
+    }
+
+    async fn post(
+        &self,
+        endpoint: &str,
+        form: &[(&str, &str)],
+        proof: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let form = [&[("client_id", self.app.id.as_str())], form].concat();
+        let mut request = post(&format!("/realms/{ECOSYSTEM}/oauth2/{endpoint}"), &form);
+        if let Some(proof) = proof {
+            (request.headers_mut()).insert("dpop", proof.parse().unwrap());
+        }
+        let (status, _, body) = self.h.send(request).await;
+        (status, body)
+    }
+
+    async fn redeem(
+        &self,
+        code: &str,
+        extra: &[(&str, &str)],
+        proof: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_verifier", VERIFIER),
+        ];
+        self.post("token", &[&form, extra].concat(), proof).await
+    }
+
+    async fn refresh(
+        &self,
+        tokens: &Value,
+        extra: &[(&str, &str)],
+        proof: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let token = text(tokens, "refresh_token");
+        let form = [("grant_type", "refresh_token"), ("refresh_token", token)];
+        self.post("token", &[&form, extra].concat(), proof).await
+    }
+}
+
+fn granted((status, body): (StatusCode, Value)) -> Value {
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// A fresh `DPoP` proof of `key` for a `POST` to `uri`.
+fn proof(key: &SigningKey, uri: &str) -> String {
+    let part = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
+    let jwk = key.verifying_key().to_jwk().unwrap();
+    let input = [
+        part(json!({"typ": "dpop+jwt", "alg": "EdDSA", "jwk": jwk})),
+        part(json!({"jti": Uuid::now_v7(), "htm": "POST", "htu": uri,
+                    "iat": OffsetDateTime::now_utc().unix_timestamp()})),
+    ]
+    .join(".");
+    let pair = aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(key.expose_pkcs8_der()).unwrap();
+    let signature = URL_SAFE_NO_PAD.encode(pair.sign(input.as_bytes()));
+    format!("{input}.{signature}")
+}
+
+#[tokio::test]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn a_resource_becomes_the_audience_and_stays_bound_to_the_grant() {
+    let n = Native::new().await;
+    let resource = [("resource", n.api.as_str())];
+    let other = [("resource", "https://other.example.com/mcp")];
+    let bad = StatusCode::BAD_REQUEST;
+
+    let challenge = pkce_s256_challenge(VERIFIER);
+    let refused = [&Native::request(&challenge)[..], &other].concat();
+    let refused = n.authorize(&refused).await;
+    assert_eq!(refused["error"], "invalid_target");
+    let issuer = urlencode(&[("iss", &format!("{BASE_URL}/realms/{ECOSYSTEM}"))]);
+    assert_eq!(format!("iss={}", refused["iss"]), issuer);
+
+    let mismatched = n.redeem(&n.code(&resource).await, &other, None).await;
+    assert_refused(&mismatched, bad, "invalid_target");
+    // A grant for the client's own API is not one for another it could have asked for.
+    let widened = n.redeem(&n.code(&[]).await, &resource, None).await;
+    assert_refused(&widened, bad, "invalid_target");
+
+    let first = granted(n.redeem(&n.code(&resource).await, &resource, None).await);
+    let second = granted(n.refresh(&first, &[], None).await);
+    for tokens in [&first, &second] {
+        let token = text(tokens, "access_token");
+        assert_eq!(claims(token)["aud"], n.api);
+        // What the API does not know is left out.
+        assert_eq!(claims(token)["scope"], "orders:read");
+        assert!(n.h.online(ECOSYSTEM, &n.api, token).await.is_ok());
+        assert!(n.h.online(ECOSYSTEM, &n.app.audience, token).await.is_err());
+    }
+    let mismatched = n.refresh(&second, &other, None).await;
+    assert_refused(&mismatched, bad, "invalid_target");
+
+    // An agent acts for the user at the API, named by `resource`, for four minutes.
+    let agent = (n.h)
+        .machine(ECOSYSTEM, "ai_agent", n.sub, &["orders:read"], &[&n.api])
+        .await;
+    let actor = n.h.machine_token(ECOSYSTEM, &agent, &n.api).await;
+    let own = granted(n.redeem(&n.code(&[]).await, &[], None).await);
+    let mut form = vec![
+        ("grant_type", EXCHANGE),
+        ("subject_token", text(&own, "access_token")),
+        ("subject_token_type", ACCESS_TOKEN),
+        ("scope", "orders:read"),
+        ("resource", &n.api),
+    ];
+    let plain = granted(n.post("token", &form, None).await);
+    assert!(plain["expires_in"].as_i64().unwrap() > 240, "{plain}");
+    form.extend([
+        ("actor_token", actor.as_str()),
+        ("actor_token_type", ACCESS_TOKEN),
+    ]);
+    let delegated = granted(n.post("token", &form, None).await);
+    assert_eq!(delegated["expires_in"], 240);
+    let delegated = claims(text(&delegated, "access_token"));
+    assert_eq!(delegated["aud"], n.api);
+    assert_eq!(delegated["sub"], json!(n.sub));
+    assert_eq!(delegated["act"]["sub"], json!(agent.id));
+    form.push(("audience", &n.app.audience));
+    let two = n.post("token", &form, None).await;
+    assert_refused(&two, bad, "invalid_target");
+
+    n.set_client("allowed_exchange_auds", &[]).await;
+    let delisted = n.refresh(&second, &[], None).await;
+    assert_refused(&delisted, bad, "invalid_target");
+}
+
+#[tokio::test]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn a_dpop_bound_grant_is_worth_nothing_without_its_key() {
+    let n = Native::new().await;
+    let endpoint = format!("{BASE_URL}/realms/{ECOSYSTEM}/oauth2/token");
+    let [key, thief] = [(); 2].map(|()| SigningKey::generate(SigningAlgorithm::EdDsa).unwrap());
+    let prove = |key| proof(key, &endpoint);
+    let (bad, code) = (StatusCode::BAD_REQUEST, "invalid_dpop_proof");
+
+    let once = prove(&key);
+    let first = granted(n.redeem(&n.code(&[]).await, &[], Some(&once)).await);
+    assert_refused(&n.refresh(&first, &[], Some(&once)).await, bad, code);
+    assert_refused(&n.refresh(&first, &[], None).await, bad, code);
+    let stolen = n.refresh(&first, &[], Some(&prove(&thief))).await;
+    assert_refused(&stolen, bad, code);
+    // None of that spent the refresh token of the rightful owner.
+    let second = granted(n.refresh(&first, &[], Some(&prove(&key))).await);
+    for tokens in [&first, &second] {
+        assert_eq!(tokens["token_type"], "DPoP");
+        let bound = claims(text(tokens, "access_token"));
+        assert_eq!(bound["cnf"]["jkt"], key.kid());
+    }
+
+    let token = text(&second, "access_token");
+    let answer = n.h.introspect(ECOSYSTEM, &n.app.audience, token).await;
+    assert_eq!(answer["token_type"], "DPoP");
+    assert_eq!(answer["cnf"]["jkt"], key.kid());
+    let form = [
+        ("grant_type", EXCHANGE),
+        ("subject_token", token),
+        ("subject_token_type", ACCESS_TOKEN),
+        ("scope", "orders:read"),
+        ("resource", &n.api),
+    ];
+    assert_refused(&n.post("token", &form, None).await, bad, code);
+    let exchanged = granted(n.post("token", &form, Some(&prove(&key))).await);
+    let bound = claims(text(&exchanged, "access_token"));
+    assert_eq!(bound["cnf"]["jkt"], key.kid());
+}
+
+fn browser_session(sub: Uuid, amr: &str) -> BrowserSsoSession {
+    let now = OffsetDateTime::now_utc();
+    BrowserSsoSession {
+        session_id: Uuid::now_v7().to_string(),
+        realm_id: RealmId::new(ECOSYSTEM).unwrap(),
+        subject_id: sub,
+        session_version: 1,
+        amr: vec![amr.to_owned()],
+        acr: None,
+        auth_time: now - Duration::seconds(5),
+        expires_at: now + Duration::hours(1),
+        active_rp_clients: BTreeSet::new(),
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn a_pushed_request_is_used_once_by_the_client_that_pushed_it() {
+    let n = Native::new().await;
+    let challenge = pkce_s256_challenge(VERIFIER);
+    let request = Native::request(&challenge);
+    let push = async || {
+        let (status, pushed) = n.post("par", &request, None).await;
+        assert_eq!(status, StatusCode::CREATED, "{pushed}");
+        assert_eq!(pushed["expires_in"], 90);
+        text(&pushed, "request_uri").to_owned()
+    };
+    // `response_type` is missing: refused before anything is kept.
+    let (bad, refused) = n.post("par", &request[1..], None).await;
+    assert_eq!(bad, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["error"], "unsupported_response_type");
+
+    let uri = push().await;
+    assert!(uri.starts_with("urn:ietf:params:oauth:request_uri:"));
+    let foreign = Native::new().await;
+    let stolen = foreign.authorize(&[("request_uri", &uri)]).await;
+    assert!(stolen.is_empty(), "{stolen:?}");
+    let code = n.authorize(&[("request_uri", &uri)]).await["code"].clone();
+    granted(n.redeem(&code, &[], None).await);
+    assert!(n.authorize(&[("request_uri", &uri)]).await.is_empty());
+
+    // In a browser the login and consent pages read it, and only the code spends it.
+    let (uri, now, state) = (push().await, OffsetDateTime::now_utc(), &n.h.state);
+    let mut session = browser_session(n.sub, "passkey");
+    let query = |scope: &str| {
+        let pairs = [
+            ("client_id", n.app.id.as_str()),
+            ("request_uri", &uri),
+            ("scope", scope),
+        ];
+        pairs.map(|(k, v)| (k.to_owned(), v.to_owned())).to_vec()
+    };
+    let wider = state.authorize_step(ECOSYSTEM, query("openid email"), None, None, now);
+    assert_eq!(wider.await.unwrap_err().code, ErrorCode::InvalidRequest);
+    let step = state.authorize_step(ECOSYSTEM, query("openid"), None, None, now);
+    assert!(matches!(step.await, Ok(AuthorizeStep::RequireLogin(_))));
+    let step = state.authorize_step(ECOSYSTEM, query("openid"), Some(&mut session), None, now);
+    let Ok(AuthorizeStep::RequireConsent(prompt)) = step.await else {
+        panic!("expected a consent prompt");
+    };
+    assert_eq!(prompt.scopes, ["openid"]);
+    let binding = prompt.binding;
+    for spent in [false, true] {
+        let approve = ConsentDecision::Approve {
+            binding: binding.clone(),
+        };
+        let step = state.decide_consent(ECOSYSTEM, query("openid"), &mut session, approve, now);
+        assert_eq!(step.await.is_err(), spent);
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(not(live_pg), ignore = "DATABASE_URL is not set")]
+async fn a_device_is_let_in_once_and_only_while_the_sign_in_is_good_enough() {
+    let n = Native::new().await;
+    let (state, now) = (&n.h.state, OffsetDateTime::now_utc());
+    let scope = [("scope", "openid")];
+    let open = async || granted(n.post("device_authorization", &scope, None).await);
+    let poll = async |device: &Value| {
+        let grant = "urn:ietf:params:oauth:grant-type:device_code";
+        let form = [
+            ("grant_type", grant),
+            ("device_code", text(device, "device_code")),
+        ];
+        n.post("token", &form, None).await
+    };
+    let bad = StatusCode::BAD_REQUEST;
+    let mut session = browser_session(n.sub, "fed");
+    let device = open().await;
+    assert_eq!(device["verification_uri"], format!("{BASE_URL}/device"));
+    assert_refused(&poll(&device).await, bad, "authorization_pending");
+    assert_refused(&poll(&device).await, bad, "slow_down");
+
+    // The client takes passkeys only: a federated sign-in cannot approve for it.
+    let user_code = text(&device, "user_code").to_lowercase();
+    let mut approve = async || {
+        let decided = state.decide_device(ECOSYSTEM, &user_code, &mut session, true, now);
+        decided.await.map_err(|error| error.code)
+    };
+    let refused = Err(ErrorCode::UnmetAuthenticationRequirements);
+    assert_eq!(approve().await, refused);
+    n.set_client("auth_methods", &["passkey", "google"]).await;
+    assert_eq!(approve().await, Ok(()));
+    assert!(session.active_rp_clients.contains(&n.app.id));
+    let tokens = granted(poll(&device).await);
+    assert_refused(&poll(&device).await, bad, "invalid_grant");
+
+    // The refresh token remembers the federated sign-in through every rotation.
+    let tokens = granted(n.refresh(&tokens, &[], None).await);
+    n.set_client("auth_methods", &["passkey"]).await;
+    assert_refused(&n.refresh(&tokens, &[], None).await, bad, "invalid_grant");
+    n.set_client("auth_methods", &["passkey", "google"]).await;
+    granted(n.refresh(&tokens, &[], None).await);
+
+    let device = open().await;
+    let user_code = text(&device, "user_code");
+    let denied = state
+        .decide_device(ECOSYSTEM, user_code, &mut session, false, now)
+        .await;
+    assert_eq!(denied, Ok(()));
+    assert_refused(&poll(&device).await, bad, "access_denied");
 }

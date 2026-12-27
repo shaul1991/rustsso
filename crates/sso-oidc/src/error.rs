@@ -29,6 +29,16 @@ pub enum ErrorCode {
     InvalidToken,
     /// An authenticated caller that may not use this endpoint here (HTTP 403).
     Forbidden,
+    /// RFC 9449: a `DPoP` proof is missing, does not verify, or was used before.
+    InvalidDpopProof,
+    /// RFC 9396.
+    InvalidAuthorizationDetails,
+    /// RFC 8628: the user has not answered yet.
+    AuthorizationPending,
+    /// RFC 8628 `slow_down`, a token error response (HTTP 400), unlike [`Self::SlowDown`].
+    PollingTooFast,
+    /// RFC 8628: the device code has expired.
+    ExpiredToken,
     /// Too many authorization requests for one subject (HTTP 429).
     SlowDown,
     /// The realm's authorization code store is full (HTTP 503).
@@ -55,7 +65,11 @@ impl ErrorCode {
             Self::ConsentRequired => "consent_required",
             Self::UnmetAuthenticationRequirements => "unmet_authentication_requirements",
             Self::InvalidToken => "invalid_token",
-            Self::SlowDown => "slow_down",
+            Self::InvalidDpopProof => "invalid_dpop_proof",
+            Self::InvalidAuthorizationDetails => "invalid_authorization_details",
+            Self::AuthorizationPending => "authorization_pending",
+            Self::ExpiredToken => "expired_token",
+            Self::SlowDown | Self::PollingTooFast => "slow_down",
             Self::TemporarilyUnavailable => "temporarily_unavailable",
             Self::ServerError => "server_error",
             Self::UnknownRealm => "not_found",

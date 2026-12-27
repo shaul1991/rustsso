@@ -4,7 +4,8 @@
 //! token for another API of the same realm. The new token can only be narrower:
 //!
 //! - same subject, same realm; a target audience on the client's `allowed_exchange_auds`
-//!   list, which a target of another realm can never satisfy (`SEC-14`);
+//!   list (named as `audience` or as `resource`, RFC 8707), which a target of another realm
+//!   can never satisfy (`SEC-14`);
 //! - scope within the subject token's scope, the target client's `allowed_scopes` and, when
 //!   an actor is named, the actor's own scope. Asking for more is refused, never trimmed;
 //! - an `actor_token` (the access token of a machine identity of this realm, issued for the
@@ -13,7 +14,9 @@
 //!   [`MAX_ACT_DEPTH`] deep, names nobody twice and never the subject;
 //! - a token that carries `act` gets no sensitive scope (`scopes::is_sensitive_scope`);
 //! - it lives no longer than the subject token, the actor token or the target's token
-//!   lifetime, and no refresh token comes with it.
+//!   lifetime, nor, with `act`, than [`DelegationLimits`](crate::DelegationLimits) allows,
+//!   and no refresh token comes with it;
+//! - a subject or actor token bound to a `DPoP` key needs a proof of that key.
 //!
 //! The subject's status and session version, the session's refresh token family and the
 //! actor are checked under `FOR SHARE` in the transaction that also writes the audit event,
@@ -29,17 +32,19 @@ use sso_domain::{
     Scope, TokenExchangePolicy,
 };
 use sso_storage::{AuditOutcome, RealmTx, begin_realm_tx};
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::client::{RegisteredClient, load_client, load_client_by_audience};
+use crate::dpop_rar::{Confirmation, unproven_key};
 use crate::error::{ErrorCode, OAuthError};
 use crate::grant::{ACCESS_TOKEN_TYPE, TokenResponse};
+use crate::mcp_oauth::{invalid_target, requested_audience};
 use crate::params::Params;
 use crate::scopes::is_sensitive_scope;
 use crate::state::OidcState;
 use crate::store::{
-    Audit, access_token_is_live, audit, audit_acted, has_transfer_consent, lock_nhi,
+    ActiveSubject, Audit, access_token_is_live, audit, audit_acted, has_transfer_consent, lock_nhi,
     share_active_subject, share_live_family,
 };
 use crate::tokens::{
@@ -59,13 +64,6 @@ fn invalid_scope() -> OAuthError {
     OAuthError::new(
         ErrorCode::InvalidScope,
         "scope exceeds what the subject token allows for this audience",
-    )
-}
-
-fn invalid_target() -> OAuthError {
-    OAuthError::new(
-        ErrorCode::InvalidTarget,
-        "the audience is unknown or not allowed for this client",
     )
 }
 
@@ -178,7 +176,7 @@ struct Form<'a> {
 }
 
 impl<'a> Form<'a> {
-    fn parse(params: &'a Params) -> Result<Self, OAuthError> {
+    fn parse(params: &'a Params, allow_loopback: bool) -> Result<Self, OAuthError> {
         let client_id = params.require("client_id")?;
         let subject_token = params.require("subject_token")?;
         expect_access_token_type(Some(params.require("subject_token_type")?))?;
@@ -196,11 +194,6 @@ impl<'a> Form<'a> {
                 ));
             }
         };
-        if params.get("resource").is_some() {
-            return Err(OAuthError::invalid_request(
-                "name the target with audience; resource is not supported",
-            ));
-        }
         let scope = match params.get("scope") {
             None => None,
             Some(scope) => Some(
@@ -213,7 +206,7 @@ impl<'a> Form<'a> {
             client_id,
             subject_token,
             actor_token,
-            audience: params.require("audience")?,
+            audience: requested_audience(params, allow_loopback)?,
             scope,
         })
     }
@@ -223,9 +216,10 @@ pub(crate) async fn exchange(
     state: &OidcState,
     realm: &str,
     params: &Params,
+    proven: Option<String>,
     now: OffsetDateTime,
 ) -> Result<TokenResponse, OAuthError> {
-    let form = Form::parse(params)?;
+    let form = Form::parse(params, state.inner().allow_loopback_resources)?;
     let realm_id = RealmId::new(realm).map_err(|_| OAuthError::unknown_realm())?;
 
     let mut tx = begin_realm_tx(state.pool(), realm).await?;
@@ -244,6 +238,7 @@ pub(crate) async fn exchange(
     let subject = state
         .verify_access_token(realm, source.audience.as_str(), form.subject_token, now)
         .map_err(|_| invalid_token())?;
+    require_bound_key(&subject, proven.as_deref())?;
     let Some(
         TokenBinding::Session {
             family_id,
@@ -276,11 +271,12 @@ pub(crate) async fn exchange(
     let acting = match form.actor_token {
         None => None,
         Some(token) => {
-            let acting = verify_actor(state, realm, &mut tx, &target, token, now).await?;
-            let Some(acting) = acting else {
+            let acting = verify_actor(state, realm, &mut tx, &target, token, now);
+            let Some((acting, claims)) = acting.await? else {
                 tx.commit().await?;
                 return Err(invalid_token());
             };
+            require_bound_key(&claims, proven.as_deref())?;
             Some(acting)
         }
     };
@@ -293,23 +289,15 @@ pub(crate) async fn exchange(
         acting: acting.as_ref(),
         requested: form.scope.as_ref(),
     });
+    if let Ok(granted) = &decision
+        && (granted.act.as_ref()).is_some_and(|chain| !state.inner().delegation.admits(chain))
+    {
+        decision = Err(ExchangeError::ActDepthExceeded.into());
+    }
     if decision.is_ok() {
         // An exchange must not get a user into an app their region is shut out of.
-        let policy = &target.region_policy;
-        let mut access = policy.evaluate_access(&person.home_region, None, false);
-        if access == AccessDecision::RequireTransferConsent {
-            let consented =
-                has_transfer_consent(&mut tx, subject.sub, target.client_id.as_str(), now).await?;
-            access = policy.evaluate_access(&person.home_region, None, consented);
-        }
-        if access != AccessDecision::Allow {
-            decision = Err(Refusal::new(
-                "region_policy",
-                OAuthError::new(
-                    ErrorCode::AccessDenied,
-                    "the target is not available in the subject's region",
-                ),
-            ));
+        if !region_admits(&mut tx, &target, &person, subject.sub, now).await? {
+            decision = Err(Refusal::new("region_policy", region_refused()));
         }
     }
     let granted = match decision {
@@ -320,15 +308,49 @@ pub(crate) async fn exchange(
         }
     };
 
+    let (limits, delegated) = (&state.inner().delegation, granted.act.is_some());
+    let inputs = [subject.exp].into_iter().chain(acting.map(|a| a.exp));
+    let expires_at = limits.expires_at(now, target.access_ttl_secs, delegated, inputs);
     let lifetime = Lifetime {
         issued_at: now.unix_timestamp(),
-        expires_at: (now + Duration::seconds(target.access_ttl_secs))
-            .unix_timestamp()
-            .min(subject.exp)
-            .min(acting.as_ref().map_or(i64::MAX, |acting| acting.exp)),
+        expires_at: expires_at.ok_or_else(invalid_token)?,
     };
     let session = (family_id, session_version);
-    issue(state, tx, &source, &granted, session, lifetime).await
+    let cnf = proven.map(|jkt| Confirmation { jkt });
+    issue(state, tx, &source, &granted, session, lifetime, cnf).await
+}
+
+/// A token bound to a key is exchanged only by whoever proves that key in this request:
+/// otherwise a stolen one, useless by itself, could be traded for one that is not bound.
+fn require_bound_key(claims: &AccessClaims, proven: Option<&str>) -> Result<(), OAuthError> {
+    match &claims.cnf {
+        Some(cnf) if proven != Some(cnf.jkt.as_str()) => Err(unproven_key()),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn region_refused() -> OAuthError {
+    OAuthError::new(
+        ErrorCode::AccessDenied,
+        "the target is not available in the subject's region",
+    )
+}
+
+/// Whether the region policy of the API `target` lets `person` (`sub`) in.
+pub(crate) async fn region_admits(
+    tx: &mut RealmTx,
+    target: &RegisteredClient,
+    person: &ActiveSubject,
+    sub: Uuid,
+    now: OffsetDateTime,
+) -> Result<bool, OAuthError> {
+    let policy = &target.region_policy;
+    let mut access = policy.evaluate_access(&person.home_region, None, false);
+    if access == AccessDecision::RequireTransferConsent {
+        let consented = has_transfer_consent(tx, sub, target.client_id.as_str(), now).await?;
+        access = policy.evaluate_access(&person.home_region, None, consented);
+    }
+    Ok(access == AccessDecision::Allow)
 }
 
 #[derive(Clone, Copy)]
@@ -345,6 +367,7 @@ async fn issue(
     granted: &Principal,
     (family_id, session_version): (Uuid, i64),
     lifetime: Lifetime,
+    cnf: Option<Confirmation>,
 ) -> Result<TokenResponse, OAuthError> {
     let realm = granted.realm.as_str();
     let jti = Uuid::now_v7();
@@ -369,6 +392,7 @@ async fn issue(
         imp_ro: false,
         imp_id: None,
         nhi_kind: None,
+        cnf,
     };
     let access_token = state.sign(realm, &claims)?;
 
@@ -397,6 +421,7 @@ async fn issue(
         Some(ACCESS_TOKEN_TYPE),
         lifetime.expires_at - lifetime.issued_at,
         &granted.scopes,
+        claims.cnf.is_some(),
     ))
 }
 
@@ -418,7 +443,7 @@ async fn verify_actor(
     target: &RegisteredClient,
     token: &str,
     now: OffsetDateTime,
-) -> Result<Option<ActingNhi>, OAuthError> {
+) -> Result<Option<(ActingNhi, AccessClaims)>, OAuthError> {
     let claims = match state.verify_access_token(realm, target.audience.as_str(), token, now) {
         Ok(claims) => claims,
         Err(CryptoError::InvalidAudience) => return Err(invalid_target()),
@@ -433,14 +458,15 @@ async fn verify_actor(
     if !usable || !access_token_is_live(tx, &claims, now).await? {
         return Ok(None);
     }
-    Ok(Some(ActingNhi {
+    let acting = ActingNhi {
         actor: Actor {
             sub: claims.sub,
             kind: actor_kind(kind.act_kind()),
         },
         scope: parse_scope(&claims.scope).ok_or_else(invalid_token)?,
         exp: claims.exp,
-    }))
+    };
+    Ok(Some((acting, claims)))
 }
 
 /// Everything the decision depends on, already authenticated.
@@ -646,6 +672,7 @@ mod tests {
             imp_ro: false,
             imp_id: None,
             nhi_kind: None,
+            cnf: None,
         }
     }
 
