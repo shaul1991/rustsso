@@ -4,19 +4,20 @@ import Link from "next/link";
 import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError, describeError, formatTime } from "@/lib/api";
 import { useGuide } from "@/lib/guide";
-import { agentPrompt, APP_TYPE_LABELS, APP_TYPE_NOTES, APP_TYPES, envVars, pkceSnippet, type AppType, type KitSource } from "@/lib/onboarding";
+import { agentPrompt, APP_TYPES, envVars, pkceSnippet, type AppType, type KitSource } from "@/lib/onboarding";
 import type { AppConfig, ClientView, ConfigFile, Readiness, RealmConfig, RealmSummary, RealmView, SetupPreview, SetupStatus, VerificationRequirement } from "@/lib/types";
 import { useAction, useApi, type Resource } from "@/lib/use-api";
+import { useI18n } from "./i18n";
 import { CopyButton } from "./security";
 import { useSession } from "./session";
 import { Badge, ConfirmDialog, Mono, Notice, Panel, ResourceView, Table } from "./ui";
 
-const GITOPS_ONLY = "Only an approved GitOps change may set this.";
 /** `new` is the page that creates one. The server refuses it too. */
-const NEW_ID = { pattern: "(?!\\s*new\\s*$).*", title: "“new” is reserved. Choose another ID." };
+const NOT_NEW = "(?!\\s*new\\s*$).*";
 
 function Heading({ children, back }: { children: ReactNode; back?: { href: string; label: string } }) {
-  const { href, label } = back ?? { href: "/", label: "Dashboard" };
+  const { t } = useI18n();
+  const { href, label } = back ?? { href: "/", label: t("nav.dashboard") };
   return (
     <div>
       <Link className="link text-xs" href={href}>
@@ -29,18 +30,19 @@ function Heading({ children, back }: { children: ReactNode; back?: { href: strin
 
 /** `ResourceView`, but it says why when the server protects the realm or does not have the setup API. */
 function SetupResource<T>({ resource, children }: { resource: Resource<T> & { reload: () => void }; children: (data: T) => ReactNode }) {
-  if (resource.state === "error" && resource.error.code === "realm_protected") return <Notice tone="neutral">{describeError(resource.error)}</Notice>;
+  const { t } = useI18n();
+  if (resource.state === "error" && resource.error.code === "realm_protected") return <Notice tone="neutral">{describeError(resource.error, t)}</Notice>;
   return <ResourceView resource={resource}>{children}</ResourceView>;
 }
 
 /** Loads `/setup` first: without it, an older server, there is nothing to write to. */
 function WithSetup({ children }: { children: (status: SetupStatus) => ReactNode }) {
+  const { rich } = useI18n();
   const setup = useApi<SetupStatus>("/setup");
   if (setup.state === "error" && setup.error.status === 404) {
     return (
       <Notice tone="neutral">
-        This admin API does not have direct setup yet. Declare realms in <Mono>realms/*.yaml</Mono> and clients in <Mono>apps/*.yaml</Mono>, and review the change
-        with <Mono>rustsso plan &lt;config-dir&gt;</Mono>. Everything else works as before.
+        {rich("setup.unsupported", { realms: <Mono>realms/*.yaml</Mono>, clients: <Mono>apps/*.yaml</Mono>, command: <Mono>rustsso plan &lt;config-dir&gt;</Mono> })}
       </Notice>
     );
   }
@@ -49,10 +51,7 @@ function WithSetup({ children }: { children: (status: SetupStatus) => ReactNode 
       {(status) => (
         <>
           {!status.direct_setup_enabled && (
-            <Notice tone="neutral">
-              Direct setup is turned off on this server (<Mono>RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED</Mono>). You can still check a configuration here, export its YAML
-              and apply it through GitOps.
-            </Notice>
+            <Notice tone="neutral">{rich("setup.disabled", { variable: <Mono>RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED</Mono> })}</Notice>
           )}
           {children(status)}
         </>
@@ -62,13 +61,14 @@ function WithSetup({ children }: { children: (status: SetupStatus) => ReactNode 
 }
 
 function CodeBlock({ label, text, children }: { label: string; text: string; children?: ReactNode }) {
+  const { t } = useI18n();
   return (
     <section aria-label={label} className="space-y-1">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-medium">{label}</h3>
         <span className="flex items-center gap-2">
           {children}
-          <CopyButton text={text} label={`Copy ${label}`} />
+          <CopyButton text={text} label={t("common.copy_named", { name: label })} />
         </span>
       </div>
       <pre className="max-h-96 overflow-auto rounded border border-slate-200 bg-slate-50 p-3 font-mono text-xs dark:border-slate-800 dark:bg-slate-950">{text}</pre>
@@ -78,30 +78,35 @@ function CodeBlock({ label, text, children }: { label: string; text: string; chi
 
 /** A YAML file exactly as the server wrote it. */
 function YamlFile({ file }: { file: ConfigFile }) {
+  const { t } = useI18n();
   return (
     <CodeBlock label="YAML" text={file.content}>
       <Mono>{file.path}</Mono>
       <a className="btn" download={file.path.split("/").at(-1)} href={`data:application/yaml;charset=utf-8,${encodeURIComponent(file.content)}`}>
-        Export YAML
+        {t("setup.export_yaml")}
       </a>
     </CodeBlock>
   );
 }
 
 export function NotServed({ realm }: { realm: string }) {
+  const { t, rich } = useI18n();
   return (
     <Notice tone="warn">
       <p>
-        <Badge tone="warn">Not served yet</Badge> The server does not answer for realm <strong>{realm}</strong> yet, so its discovery URL does not work. To activate it:
+        <Badge tone="warn">{t("setup.not_served")}</Badge> {rich("setup.not_served_body", { realm: <strong>{realm}</strong> })}
       </p>
       <ol className="mt-1 list-decimal pl-5">
+        <li>{rich("setup.not_served_yaml", { file: <Mono>realms/{realm}.yaml</Mono> })}</li>
         <li>
-          Add its YAML to the server’s configuration directory, as <Mono>realms/{realm}.yaml</Mono>.
+          {rich("setup.not_served_keys", {
+            signing: <Mono>signing.pk8</Mono>,
+            mac: <Mono>mac.key</Mono>,
+            directory: <Mono>secrets/realms/{realm}/</Mono>,
+            doc: <Mono>docs/quickstart.md</Mono>,
+          })}
         </li>
-        <li>
-          Create <Mono>signing.pk8</Mono> and <Mono>mac.key</Mono> in <Mono>secrets/realms/{realm}/</Mono>, as <Mono>docs/quickstart.md</Mono> shows.
-        </li>
-        <li>Restart the server.</li>
+        <li>{t("setup.not_served_restart")}</li>
       </ol>
     </Notice>
   );
@@ -109,15 +114,16 @@ export function NotServed({ realm }: { realm: string }) {
 
 /** What to know before using a stored configuration: whether it is the applied one, and whether it is served. */
 function ViewState({ view }: { view: RealmView | ClientView }) {
+  const { t } = useI18n();
   return (
     <>
       {view.source === "drifted" && (
-        <Notice tone="bad">The database and the last applied configuration differ. The server saves nothing over this; resolve it through GitOps first.</Notice>
+        <Notice tone="bad">{t("setup.drifted")}</Notice>
       )}
       {view.source !== "applied" && (
         <Notice tone="warn">
-          This YAML is not a copy of an applied document: it was put together from the database.
-          {view.assumed_fields.length > 0 && <> These fields are assumed, not read. Check them before you commit it: {view.assumed_fields.join(", ")}.</>}
+          {t("setup.not_applied")}
+          {view.assumed_fields.length > 0 && ` ${t("setup.assumed_fields", { fields: view.assumed_fields.join(", ") })}`}
         </Notice>
       )}
       {!view.served && <NotServed realm={view.realm_id} />}
@@ -127,13 +133,13 @@ function ViewState({ view }: { view: RealmView | ClientView }) {
 
 /** Takes the focus, and so scrolls into view: the form that saved is further down. */
 function Written({ view }: { view: RealmView | ClientView }) {
+  const { t, rich } = useI18n();
   const text = useRef<HTMLParagraphElement>(null);
   useLayoutEffect(() => text.current?.focus(), [view]);
   return (
     <Notice tone="warn">
       <p ref={text} tabIndex={-1}>
-        <strong>{view.result === "unchanged" ? "Already saved, nothing changed." : "Saved."}</strong> Commit this YAML to Git as <Mono>{view.file.path}</Mono>. If you do not,
-        the next plan will try to delete this resource.
+        <strong>{t(view.result === "unchanged" ? "setup.unchanged" : "setup.saved")}</strong> {rich("setup.commit_warning", { file: <Mono>{view.file.path}</Mono> })}
       </p>
     </Notice>
   );
@@ -181,6 +187,7 @@ function ConfigForm<C extends RealmConfig | AppConfig, V extends RealmView | Cli
   exported?: (config: C, file: ConfigFile) => ReactNode;
   children: ReactNode;
 }) {
+  const { t, rich } = useI18n();
   const { kind, stored, path, status, build, onChecked, onSaved, exported, children } = props;
   const csrf = useSession().csrf_token;
   const [checked, setChecked] = useState<Checked<C> | null>(null);
@@ -221,7 +228,8 @@ function ConfigForm<C extends RealmConfig | AppConfig, V extends RealmView | Cli
   const id = checked && ("app_id" in checked.config ? checked.config.app_id : checked.config.realm_id);
   const changes = checked && stored ? changedFields(stored.config, checked.config) : [];
   const file = checked?.result.valid ? checked.result.files[0] : undefined;
-  const verb = stored ? "Save" : "Create";
+  const verb = stored ? "save" : "create";
+  const label = t(`setup.${verb}_${kind}`);
   return (
     <div className="space-y-4 px-4 py-3">
       {/* Any edit makes the preview below stale, so it goes. */}
@@ -229,14 +237,14 @@ function ConfigForm<C extends RealmConfig | AppConfig, V extends RealmView | Cli
         <fieldset disabled={check.busy || confirming} className="space-y-4">
           {children}
           <button type="submit" className="btn">
-            {check.busy ? "Checking…" : "Preview YAML"}
+            {check.busy ? t("setup.checking") : t("setup.preview")}
           </button>
         </fieldset>
       </form>
       {check.error && <Notice tone="bad">{check.error}</Notice>}
       {checked && !checked.result.valid && (
         <Notice tone="bad">
-          <p>The policy refuses this configuration:</p>
+          <p>{t("setup.refused")}</p>
           <ul className="list-disc pl-5">
             {checked.result.violations.map((v, i) => (
               <li key={i}>
@@ -247,14 +255,14 @@ function ConfigForm<C extends RealmConfig | AppConfig, V extends RealmView | Cli
         </Notice>
       )}
       {checked && file && (
-        <section aria-label="Preview" className="space-y-3 border-t border-slate-200 pt-3 dark:border-slate-800">
+        <section aria-label={t("setup.preview_section")} className="space-y-3 border-t border-slate-200 pt-3 dark:border-slate-800">
           <p>
-            The policy accepts this configuration. {stored && (changes.length > 0 ? `Changes: ${changes.join(", ")}.` : "It is the same as the stored one.")}
+            {t("setup.accepted")} {stored && (changes.length > 0 ? t("setup.changes", { fields: changes.join(", ") }) : t("setup.same"))}
           </p>
           <YamlFile file={file} />
           {status.direct_setup_enabled ? (
             <button type="button" className="btn btn-primary" disabled={stored !== null && changes.length === 0} onClick={() => setConfirming(true)}>
-              {verb} {kind}…
+              {label}…
             </button>
           ) : (
             exported?.(checked.config, file)
@@ -263,8 +271,8 @@ function ConfigForm<C extends RealmConfig | AppConfig, V extends RealmView | Cli
       )}
       {checked && file && confirming && (
         <ConfirmDialog
-          title={`${verb} ${kind} ${id}?`}
-          confirmLabel={`${verb} ${kind}`}
+          title={t(`setup.${verb}_${kind}_title`, { id: id ?? "" })}
+          confirmLabel={label}
           busy={save.busy}
           error={save.error}
           onCancel={() => {
@@ -274,16 +282,19 @@ function ConfigForm<C extends RealmConfig | AppConfig, V extends RealmView | Cli
           }}
           onConfirm={() => write(checked)}
         >
-          <p>{stored ? `These fields change: ${changes.join(", ")}.` : "This adds a new resource."} It takes effect in the database without a second approver.</p>
           <p>
-            Afterwards, commit <Mono>{file.path}</Mono> to Git.
+            {stored ? t("setup.confirm_changes", { fields: changes.join(", ") }) : t("setup.confirm_new")} {t("setup.confirm_effect")}
           </p>
+          <p>{rich("setup.confirm_commit", { file: <Mono>{file.path}</Mono> })}</p>
           {stepUp && (
             <p>
-              <Link className="link" href="/login">
-                Sign in again
-              </Link>{" "}
-              to continue. What you entered here is not kept, so you will have to enter it again.
+              {rich("setup.step_up", {
+                link: (
+                  <Link className="link" href="/login">
+                    {t("common.sign_in_again")}
+                  </Link>
+                ),
+              })}
             </p>
           )}
         </ConfirmDialog>
@@ -308,6 +319,7 @@ const NEW_REALM: RealmConfig = {
 };
 
 function RealmForm({ view, status, onSaved }: { view: RealmView | null; status: SetupStatus; onSaved: (view: RealmView) => void }) {
+  const { t } = useI18n();
   const base = view?.config ?? NEW_REALM;
   const [draft, setDraft] = useState(base);
   const number = (key: "session_idle_sec" | "impersonation_max_sec" | "sms_daily_cap") => ({
@@ -328,34 +340,34 @@ function RealmForm({ view, status, onSaved }: { view: RealmView | null; status: 
       status={status}
       build={() => draft}
       onSaved={onSaved}
-      exported={() => <p className="muted">The AI prompt describes a client. Once this realm is applied, preview a client in it to copy the prompt.</p>}
+      exported={() => <p className="muted">{t("setup.realm.prompt_later")}</p>}
     >
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="Realm ID" hint={view ? "The ID of a realm cannot change." : "A lowercase letter, then lowercase letters, digits, - or _. “new” is reserved."}>
-          <input className="input w-full" value={draft.realm_id} disabled={!!view} required {...NEW_ID} maxLength={63} spellCheck={false} autoComplete="off" onChange={(event) => setDraft({ ...draft, realm_id: event.target.value.trim() })} />
+        <Field label={t("setup.realm.id")} hint={t(view ? "setup.realm.id_fixed" : "setup.realm.id_rule")}>
+          <input className="input w-full" value={draft.realm_id} disabled={!!view} required pattern={NOT_NEW} title={t("setup.new_reserved")} maxLength={63} spellCheck={false} autoComplete="off" onChange={(event) => setDraft({ ...draft, realm_id: event.target.value.trim() })} />
         </Field>
-        <Field label="Kind" hint="The console creates ecosystem realms only.">
+        <Field label={t("overview.kind")} hint={t("setup.realm.kind_hint")}>
           <input className="input w-full" value={draft.kind} disabled />
         </Field>
-        <Field label="MFA policy" hint={mfaLocked && `Lowering it: ${GITOPS_ONLY}`}>
+        <Field label={t("dashboard.mfa_policy")} hint={mfaLocked && t("setup.realm.mfa_locked")}>
           <select className="input w-full" value={draft.mfa_policy} disabled={mfaLocked} onChange={(event) => setDraft({ ...draft, mfa_policy: event.target.value as RealmConfig["mfa_policy"] })}>
             <option value="optional_step_up">optional_step_up</option>
             <option value="required_passkey">required_passkey</option>
           </select>
         </Field>
-        <Field label="Session idle timeout (seconds)" hint="300 to 43200">
+        <Field label={t("setup.realm.idle")} hint={t("setup.range", { min: 300, max: 43_200 })}>
           <input {...number("session_idle_sec")} min={300} max={43_200} />
         </Field>
-        <Field label="Longest impersonation (seconds)" hint={view ? `1 to ${view.config.impersonation_max_sec}. Raising it: ${GITOPS_ONLY}` : "1 to 900"}>
+        <Field label={t("setup.realm.impersonation")} hint={view ? t("setup.realm.impersonation_locked", { min: 1, max: view.config.impersonation_max_sec }) : t("setup.range", { min: 1, max: 900 })}>
           <input {...number("impersonation_max_sec")} min={1} max={view?.config.impersonation_max_sec ?? 900} />
         </Field>
-        <Field label="SMS per person and day" hint="0 to 20. 0 sets no cap, so no app may use SMS codes.">
+        <Field label={t("setup.realm.sms")} hint={t("setup.realm.sms_hint")}>
           <input {...number("sms_daily_cap")} min={0} max={20} />
         </Field>
-        <Field label="Self-service recovery" hint={recoveryLocked && `Turning it on: ${GITOPS_ONLY}`}>
+        <Field label={t("setup.realm.recovery")} hint={recoveryLocked && t("setup.realm.recovery_locked")}>
           <input type="checkbox" checked={draft.allow_self_recovery} disabled={recoveryLocked} onChange={(event) => setDraft({ ...draft, allow_self_recovery: event.target.checked })} />
         </Field>
-        <Field label="Never merge accounts by e-mail" hint="Always on.">
+        <Field label={t("setup.realm.no_merge")} hint={t("setup.realm.always_on")}>
           <input type="checkbox" checked={draft.prevent_email_merge} disabled />
         </Field>
       </div>
@@ -364,6 +376,7 @@ function RealmForm({ view, status, onSaved }: { view: RealmView | null; status: 
 }
 
 function RealmEditor({ loaded, status }: { loaded: RealmView | null; status: SetupStatus }) {
+  const { t } = useI18n();
   const guide = useGuide();
   const [view, setView] = useState(loaded);
   const [written, setWritten] = useState(false);
@@ -376,7 +389,7 @@ function RealmEditor({ loaded, status }: { loaded: RealmView | null; status: Set
     <>
       {written && view && <Written view={view} />}
       {view && (
-        <Panel title="Stored configuration">
+        <Panel title={t("setup.stored")}>
           <div className="space-y-3 px-4 py-3">
             <ViewState view={view} />
             <YamlFile file={view.file} />
@@ -384,7 +397,7 @@ function RealmEditor({ loaded, status }: { loaded: RealmView | null; status: Set
         </Panel>
       )}
       {view && <RealmClients realm={view.realm_id} served={view.served} canCreate={status.can_manage_clients} />}
-      <Panel title={view ? "Edit realm" : "New ecosystem realm"}>
+      <Panel title={view ? t("setup.realm.panel_edit") : t("setup.realm.panel_new")}>
         <RealmForm key={view?.config_sha256 ?? "new"} view={view} status={status} onSaved={onSaved} />
       </Panel>
     </>
@@ -392,29 +405,31 @@ function RealmEditor({ loaded, status }: { loaded: RealmView | null; status: Set
 }
 
 function RealmClients({ realm, served, canCreate }: { realm: string; served: boolean; canCreate: boolean }) {
+  const { t } = useI18n();
   const base = `/setup/realms/${realm}/clients`;
   return (
     <Panel
-      title="OIDC clients"
+      title={t("overview.clients")}
       action={
         canCreate && (
           <Link className="link" href={`${base}/new`}>
-            Create client
+            {t("overview.create_client")}
           </Link>
         )
       }
     >
-      {served ? <ServedClients realm={realm} base={base} /> : <p className="muted px-4 py-3">The clients of a realm are listed once the server serves it.</p>}
+      {served ? <ServedClients realm={realm} base={base} /> : <p className="muted px-4 py-3">{t("setup.realm.clients_later")}</p>}
     </Panel>
   );
 }
 
 function ServedClients({ realm, base }: { realm: string; base: string }) {
+  const { t } = useI18n();
   const summary = useApi<RealmSummary>(`/realms/${realm}/summary`);
   return (
-    <ResourceView resource={summary} empty={{ when: (data) => data.clients.length === 0, message: "No OIDC clients in this realm." }}>
+    <ResourceView resource={summary} empty={{ when: (data) => data.clients.length === 0, message: t("overview.no_clients") }}>
       {(data) => (
-        <Table head={["Client ID", "Allowed scopes", "Redirect URIs"]}>
+        <Table head={[t("overview.client_id"), t("overview.allowed_scopes"), t("overview.redirect_uris")]}>
           {data.clients.map((client) => (
             <tr key={client.client_id}>
               <td>
@@ -439,20 +454,20 @@ function StoredRealm({ realm, status }: { realm: string; status: SetupStatus }) 
   return <SetupResource resource={view}>{(data) => <RealmEditor loaded={data} status={status} />}</SetupResource>;
 }
 
-const noPermission = (permission: string) => (
-  <Notice tone="neutral">
-    Your admin role does not include <Mono>{permission}</Mono>, so you cannot create one here.
-  </Notice>
-);
+function NoPermission({ permission }: { permission: string }) {
+  const { rich } = useI18n();
+  return <Notice tone="neutral">{rich("setup.no_permission", { permission: <Mono>{permission}</Mono> })}</Notice>;
+}
 
 /** `/setup/realms/new` without `realm`, else `/setup/realms/{realm}`. */
 export function RealmSetup({ realm }: { realm?: string }) {
+  const { t } = useI18n();
   return (
     <>
-      <Heading>{realm ? `Set up realm ${realm}` : "Create an ecosystem realm"}</Heading>
+      <Heading>{realm ? t("setup.realm.heading", { realm }) : t("setup.realm.heading_new")}</Heading>
       <WithSetup>
         {(status) =>
-          realm ? <StoredRealm key={realm} realm={realm} status={status} /> : status.can_manage_realms ? <RealmEditor loaded={null} status={status} /> : noPermission("admin:realms:manage")
+          realm ? <StoredRealm key={realm} realm={realm} status={status} /> : status.can_manage_realms ? <RealmEditor loaded={null} status={status} /> : <NoPermission permission="admin:realms:manage" />
         }
       </WithSetup>
     </>
@@ -489,10 +504,9 @@ const newClient = (realm: string): AppConfig => ({
 
 /** The sign-in methods a direct write may add. Any other one a client already has can only be taken away. */
 const AUTH_METHODS = ["passkey", "google", "apple", "kakao", "naver"];
-const REDIRECT_EXAMPLE: Record<AppType, string> = {
+const REDIRECT_EXAMPLE: Record<Exclude<AppType, "backend">, string> = {
   web: "https://shop.example.com/auth/callback",
   spa: "https://shop.example.com/auth/callback",
-  backend: "Leave empty for an API audience",
   ai_agent: "http://127.0.0.1:8765/callback",
 };
 const unique = (parts: string[]) => [...new Set(parts.map((part) => part.trim()).filter(Boolean))];
@@ -503,7 +517,7 @@ const lines = (text: string) => unique(text.split("\n"));
 const words = (text: string) => unique(text.split(/\s+/));
 
 /** The verification inputs of a new client. What a region needs is the server's to say. */
-const VERSION_FIELDS = { EU: ["gdpr_terms_version", "GDPR terms version"], US: ["terms_version", "Terms version"] } as const;
+const VERSION_FIELDS = { EU: ["gdpr_terms_version", "setup.client.terms_eu"], US: ["terms_version", "setup.client.terms_us"] } as const;
 type Verified = keyof typeof VERSION_FIELDS;
 
 function ClientForm(props: {
@@ -514,6 +528,7 @@ function ClientForm(props: {
   onAppType: (type: AppType) => void;
   onSaved: (view: ClientView) => void;
 }) {
+  const { t } = useI18n();
   const { realm, view, status, appType, onAppType, onSaved } = props;
   const guide = useGuide();
   const base = view?.config ?? newClient(realm);
@@ -583,28 +598,28 @@ function ClientForm(props: {
         if (!status.direct_setup_enabled) guide.preview(checked && kitOf(checked.config, checked.file));
       }}
       onSaved={onSaved}
-      exported={(config, file) => <CopyButton text={agentPrompt(kitOf(config, file), appType)} label="Copy AI prompt" />}
+      exported={(config, file) => <CopyButton text={agentPrompt(kitOf(config, file), appType)} label={t("common.copy_named", { name: t("kit.prompt") })} />}
     >
-      <Field label="App type" hint={`${APP_TYPE_NOTES[appType]} The app type is not part of the configuration.`}>
+      <Field label={t("setup.client.app_type")} hint={`${t(`app_type.${appType}_note`)} ${t("setup.client.app_type_hint")}`}>
         <AppTypeSelect value={appType} onChange={onAppType} />
       </Field>
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="Client ID" hint={view ? "The ID of a client cannot change." : "A lowercase letter, then lowercase letters, digits, - or _. “new” is reserved. Unique across all realms."}>
-          <input {...bind("app_id")} disabled={!!view} required {...NEW_ID} maxLength={64} />
+        <Field label={t("overview.client_id")} hint={t(view ? "setup.client.id_fixed" : "setup.client.id_rule")}>
+          <input {...bind("app_id")} disabled={!!view} required pattern={NOT_NEW} title={t("setup.new_reserved")} maxLength={64} />
         </Field>
-        <Field label="Audience" hint={view ? GITOPS_ONLY : "Empty: api:<client ID>"}>
-          <input {...bind("audience")} disabled={!!view} placeholder={`api:${draft.app_id.trim() || "<client ID>"}`} />
+        <Field label={t("setup.client.audience")} hint={t(view ? "common.gitops_only" : "setup.client.audience_default")}>
+          <input {...bind("audience")} disabled={!!view} placeholder={`api:${draft.app_id.trim() || t("setup.client.id_placeholder")}`} />
         </Field>
-        <Field label="Redirect URIs" hint="One per line, without commas between them. https://, or http:// on localhost, 127.0.0.1 and [::1]. Without one, nobody can sign in through this client.">
-          <textarea {...bind("redirect_uris")} className="input h-20 w-full py-1 font-mono text-xs" placeholder={REDIRECT_EXAMPLE[appType]} />
+        <Field label={t("overview.redirect_uris")} hint={t("setup.client.redirect_hint")}>
+          <textarea {...bind("redirect_uris")} className="input h-20 w-full py-1 font-mono text-xs" placeholder={appType === "backend" ? t("setup.client.redirect_backend") : REDIRECT_EXAMPLE[appType]} />
         </Field>
-        <Field label="Allowed scopes" hint="Separated by spaces or line breaks, not by commas.">
+        <Field label={t("overview.allowed_scopes")} hint={t("setup.client.scopes_hint")}>
           <textarea {...bind("allowed_scopes")} className="input h-20 w-full py-1 font-mono text-xs" required />
         </Field>
-        <Field label="Supported regions" hint="Separated by commas, for example KR, EU.">
+        <Field label={t("setup.client.regions")} hint={t("setup.client.regions_hint")}>
           <input {...bind("supported_regions")} required />
         </Field>
-        <Field label="Allowed countries" hint="Separated by commas.">
+        <Field label={t("setup.client.countries")} hint={t("setup.client.countries_hint")}>
           <input {...bind("allowed_countries")} required />
         </Field>
         {asked.map((region) => {
@@ -612,29 +627,29 @@ function ClientForm(props: {
           const set = (patch: Partial<(typeof verified)[Verified]>) => setVerified({ ...verified, [region]: { ...verified[region], ...patch } });
           return (
             <div key={region} className="flex gap-4 sm:col-span-2">
-              <Field label={`${region} minimum age`}>
+              <Field label={t("setup.client.minimum_age", { region })}>
                 <input className="input w-28" type="number" min={1} value={verified[region].min_age} onChange={(event) => set({ min_age: event.target.value })} />
               </Field>
-              <Field label={`${region} ${versionLabel}`}>
+              <Field label={t(versionLabel)}>
                 <input className="input" value={verified[region].version} onChange={(event) => set({ version: event.target.value })} />
               </Field>
             </div>
           );
         })}
-        <Field label="Access from other regions">
+        <Field label={t("setup.client.cross_region")}>
           <select {...bind("cross_region_access")}>
             <option value="deny">deny</option>
             <option value="require_transfer_consent">require_transfer_consent</option>
           </select>
         </Field>
-        <Field label="Access token lifetime (seconds)" hint="60 to 900">
+        <Field label={t("setup.client.token_ttl")} hint={t("setup.range", { min: 60, max: 900 })}>
           <input {...bind("access_token_ttl_sec")} className="input w-28" type="number" min={60} max={900} required />
         </Field>
-        <Field label="Back-channel logout URI (optional)" hint="https:// only">
+        <Field label={t("setup.client.logout_uri")} hint={t("setup.client.https_only")}>
           <input {...bind("backchannel_logout_uri")} />
         </Field>
         <fieldset>
-          <legend className="muted text-xs">Sign-in methods</legend>
+          <legend className="muted text-xs">{t("setup.client.methods")}</legend>
           <div className="flex flex-wrap gap-x-4 gap-y-1">
             {[...new Set([...AUTH_METHODS, ...base.auth_methods])].map((method) => (
               <label key={method} className="flex items-center gap-1.5">
@@ -643,16 +658,17 @@ function ClientForm(props: {
               </label>
             ))}
           </div>
-          <span className="muted block text-xs">Adding any other method: {GITOPS_ONLY}</span>
+          <span className="muted block text-xs">{t("setup.client.methods_hint")}</span>
         </fieldset>
       </div>
-      <p className="muted text-xs">PKCE S256 and refresh token rotation are always on.</p>
+      <p className="muted text-xs">{t("setup.client.always_on")}</p>
       <GitopsOnly config={base} stored={!!view} />
     </ConfigForm>
   );
 }
 
 function GitopsOnly({ config, stored }: { config: AppConfig; stored: boolean }) {
+  const { t } = useI18n();
   const fields: [string, unknown][] = [
     ["tier", config.tier],
     ["oidc.token_exchange", config.oidc.token_exchange],
@@ -664,8 +680,8 @@ function GitopsOnly({ config, stored }: { config: AppConfig; stored: boolean }) 
   ];
   return (
     <details>
-      <summary className="muted cursor-pointer text-xs">Fields that need an approved GitOps change</summary>
-      <p className="muted py-2 text-xs">They can widen what a client may do or whom it reaches, so one operator alone cannot change them here. They stay as they are.</p>
+      <summary className="muted cursor-pointer text-xs">{t("setup.client.gitops_fields")}</summary>
+      <p className="muted py-2 text-xs">{t("setup.client.gitops_fields_why")}</p>
       <div className="grid gap-3 sm:grid-cols-2">
         {fields.map(([name, value]) => (
           <Field key={name} label={name}>
@@ -678,11 +694,12 @@ function GitopsOnly({ config, stored }: { config: AppConfig; stored: boolean }) 
 }
 
 export function AppTypeSelect({ value, onChange }: { value: AppType; onChange: (type: AppType) => void }) {
+  const { t } = useI18n();
   return (
     <select className="input w-full" value={value} onChange={(event) => onChange(event.target.value as AppType)}>
       {APP_TYPES.map((type) => (
         <option key={type} value={type}>
-          {APP_TYPE_LABELS[type]}
+          {t(`app_type.${type}`)}
         </option>
       ))}
     </select>
@@ -690,6 +707,7 @@ export function AppTypeSelect({ value, onChange }: { value: AppType; onChange: (
 }
 
 function ClientEditor({ realm, loaded, status }: { realm: string; loaded: ClientView | null; status: SetupStatus }) {
+  const { t } = useI18n();
   const guide = useGuide();
   const [view, setView] = useState(loaded);
   const [written, setWritten] = useState(false);
@@ -704,16 +722,16 @@ function ClientEditor({ realm, loaded, status }: { realm: string; loaded: Client
       {written && view && <Written view={view} />}
       {view && <ViewState view={view} />}
       {view && (
-        <Panel title="Integration kit">
+        <Panel title={t("setup.client.kit")}>
           <IntegrationKit source={view} served={view.served} appType={appType} dpop={status.dpop_supported} />
         </Panel>
       )}
       {view && (
-        <Panel title="Sign-in check">
+        <Panel title={t("setup.client.check")}>
           <ReadinessCheck realm={realm} client={view.client_id} />
         </Panel>
       )}
-      <Panel title={view ? "Edit client" : "New OIDC client"}>
+      <Panel title={view ? t("setup.client.panel_edit") : t("setup.client.panel_new")}>
         <ClientForm
           key={view?.config_sha256 ?? "new"}
           realm={realm}
@@ -738,16 +756,17 @@ function StoredClient({ realm, client, status }: { realm: string; client: string
 
 /** `/setup/realms/{realm}/clients/new` without `client`, else `/setup/realms/{realm}/clients/{client}`. */
 export function ClientSetup({ realm, client }: { realm: string; client?: string }) {
+  const { t } = useI18n();
   return (
     <>
-      <Heading back={{ href: `/setup/realms/${realm}`, label: `Realm ${realm}` }}>{client ? `Set up client ${client}` : `Create an OIDC client in ${realm}`}</Heading>
+      <Heading back={{ href: `/setup/realms/${realm}`, label: t("setup.client.back", { realm }) }}>{client ? t("setup.client.heading", { client }) : t("setup.client.heading_new", { realm })}</Heading>
       <WithSetup>
         {(status) => {
           if (client) return <StoredClient key={`${realm}/${client}`} realm={realm} client={client} status={status} />;
-          if (!status.can_manage_clients) return noPermission("admin:clients:manage");
+          if (!status.can_manage_clients) return <NoPermission permission="admin:clients:manage" />;
           // `/setup` lists ecosystem realms only, so a realm of operators never gets the form.
           if (!status.realms_truncated && !status.realms.some((r) => r.realm_id === realm)) {
-            return <Notice tone="neutral">{realm} is not an ecosystem realm on this server, so the console creates no clients in it.</Notice>;
+            return <Notice tone="neutral">{t("setup.client.not_ecosystem", { realm })}</Notice>;
           }
           return <ClientEditor key={realm} realm={realm} loaded={null} status={status} />;
         }}
@@ -761,16 +780,17 @@ export function ClientSetup({ realm, client }: { realm: string; client?: string 
 
 /** Everything an application needs to connect. There is no secret to show: these clients have none. */
 export function IntegrationKit({ source, served, appType, dpop }: { source: KitSource; served: boolean; appType: AppType; dpop: boolean }) {
+  const { t, rich } = useI18n();
   const { redirect_uris } = source.config.oidc;
   const values = [
-    ["Issuer", source.issuer],
-    [served ? "Discovery URL" : "Discovery URL (once the realm is served)", source.discovery_url],
-    ["Client ID", source.client_id],
+    [t("kit.issuer"), t("kit.issuer"), source.issuer],
+    [t(served ? "kit.discovery" : "kit.discovery_later"), t("kit.discovery"), source.discovery_url],
+    [t("overview.client_id"), t("overview.client_id"), source.client_id],
   ] as const;
   return (
     <div className="space-y-4 px-4 py-3">
       <dl className="space-y-2">
-        {values.map(([label, value]) => (
+        {values.map(([label, name, value]) => (
           <div key={label} className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
               <dt className="muted text-xs">{label}</dt>
@@ -778,23 +798,23 @@ export function IntegrationKit({ source, served, appType, dpop }: { source: KitS
                 <Mono>{value}</Mono>
               </dd>
             </div>
-            <CopyButton text={value} label={`Copy ${label.split(" (")[0]}`} />
+            <CopyButton text={value} label={t("common.copy_named", { name })} />
           </div>
         ))}
       </dl>
-      <p>This client uses no secret. PKCE S256 protects the code.</p>
-      <p className="muted">DPoP: {dpop ? "supported by this server" : "not supported by this server"}. It is a server setting, not a client one.</p>
-      <CodeBlock label="Environment variables" text={envVars(source)} />
-      {redirect_uris.length > 1 && <p className="muted text-xs">The first of {redirect_uris.length} redirect URIs. Use the one of the environment you deploy to.</p>}
-      <p className="muted">{APP_TYPE_NOTES[appType]}</p>
+      <p>{t("kit.no_secret")}</p>
+      <p className="muted">{t(dpop ? "kit.dpop_supported" : "kit.dpop_unsupported")}</p>
+      <CodeBlock label={t("kit.env")} text={envVars(source)} />
+      {redirect_uris.length > 1 && <p className="muted text-xs">{t("kit.first_redirect", { count: redirect_uris.length })}</p>}
+      <p className="muted">{t(`app_type.${appType}_note`)}</p>
       {redirect_uris.length > 0 ? (
-        <CodeBlock label="PKCE snippet" text={pkceSnippet(source, appType)} />
+        <CodeBlock label={t("kit.pkce")} text={pkceSnippet(source, appType)} />
       ) : (
-        <p className="muted">This client has no redirect URI, so there is no sign-in to write code for. Its audience is <Mono>{source.config.oidc.audience}</Mono>.</p>
+        <p className="muted">{rich("kit.no_redirect", { audience: <Mono>{source.config.oidc.audience}</Mono> })}</p>
       )}
       <YamlFile file={source.file} />
-      <CodeBlock label="AI prompt" text={agentPrompt(source, appType)} />
-      <p className="muted text-xs">Paste the prompt into the coding agent you use. It has no credential in it.</p>
+      <CodeBlock label={t("kit.prompt")} text={agentPrompt(source, appType)} />
+      <p className="muted text-xs">{t("kit.prompt_help")}</p>
     </div>
   );
 }
@@ -804,24 +824,25 @@ function ReadinessCheck({ realm, client }: { realm: string; client: string }) {
 }
 
 export function ReadinessView({ readiness }: { readiness: Resource<Readiness> & { reload: () => void } }) {
+  const { t } = useI18n();
   return (
     <SetupResource resource={readiness}>
       {(data) => (
         <div className="space-y-2 px-4 py-3">
           <div className="flex items-center justify-between gap-2">
-            <Badge tone={data.login_verified ? "ok" : "warn"}>{data.login_verified ? "Sign-in confirmed" : "Not confirmed yet"}</Badge>
+            <Badge tone={data.login_verified ? "ok" : "warn"}>{data.login_verified ? t("readiness.confirmed") : t("readiness.not_confirmed")}</Badge>
             <button type="button" className="btn" onClick={readiness.reload}>
-              Check again
+              {t("readiness.check_again")}
             </button>
           </div>
           <dl>
             {[
-              ["Realm served", data.realm_served ? "yes" : "no"],
-              ["Client registered", data.client_registered ? "yes" : "no"],
-              ["Redirect URIs", data.redirect_uri_count],
-              ["Sign-in portal", data.portal_enabled ? "on" : "off"],
-              ["Last code issued", formatTime(data.last_code_issued_at)],
-              ["Last token issued", formatTime(data.last_token_issued_at)],
+              [t("readiness.realm_served"), t(data.realm_served ? "common.yes" : "common.no")],
+              [t("readiness.client_registered"), t(data.client_registered ? "common.yes" : "common.no")],
+              [t("overview.redirect_uris"), data.redirect_uri_count],
+              [t("readiness.portal"), t(data.portal_enabled ? "common.on" : "common.off")],
+              [t("readiness.last_code"), formatTime(data.last_code_issued_at)],
+              [t("readiness.last_token"), formatTime(data.last_token_issued_at)],
             ].map(([label, value]) => (
               <div key={label} className="flex justify-between gap-3">
                 <dt className="muted">{label}</dt>
@@ -829,7 +850,7 @@ export function ReadinessView({ readiness }: { readiness: Resource<Readiness> & 
               </div>
             ))}
           </dl>
-          <p className="muted text-xs">From the audit log of the last {data.window_hours} hours. Only an issued token confirms a sign-in.</p>
+          <p className="muted text-xs">{t("readiness.source", { hours: data.window_hours })}</p>
         </div>
       )}
     </SetupResource>

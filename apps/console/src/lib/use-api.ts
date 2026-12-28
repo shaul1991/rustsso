@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { useI18n } from "@/components/i18n";
 import { api, ApiError, describeError } from "./api";
 import type { Page } from "./types";
 
@@ -56,16 +57,18 @@ export function usePage<T>(path: string) {
 
 /** Runs one mutation at a time, exposing busy and operator-facing error state. */
 export function useAction(onDone: () => void) {
+  const { t } = useI18n();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // The error itself, not its text: that follows the language.
+  const [failed, setFailed] = useState<{ err: unknown } | null>(null);
   const run = (call: () => Promise<unknown>) => {
     setBusy(true);
-    setError(null);
+    setFailed(null);
     call()
       .then(onDone, (err: unknown) => {
-        if (!redirectIfUnauthenticated(err)) setError(describeError(err));
+        if (!redirectIfUnauthenticated(err)) setFailed({ err });
       })
       .finally(() => setBusy(false));
   };
-  return { busy, error, run, clearError: () => setError(null) };
+  return { busy, error: failed && describeError(failed.err, t), run, clearError: () => setFailed(null) };
 }
