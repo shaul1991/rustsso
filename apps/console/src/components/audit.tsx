@@ -3,35 +3,30 @@
 import { formatTime } from "@/lib/api";
 import type { AuditTriage as Triage } from "@/lib/types";
 import { useApi } from "@/lib/use-api";
+import { useI18n } from "./i18n";
 import { RealmHeader } from "./realm";
 import { Badge, Mono, Notice, Panel, ResourceView, Table } from "./ui";
 
 export function AuditTriage({ realm }: { realm: string }) {
+  const { t } = useI18n();
   const triage = useApi<Triage>(`/realms/${realm}/audit/triage`);
   return (
     <>
-      <RealmHeader realm={realm} current="Audit triage" />
-      <Panel title="Audit triage">
+      <RealmHeader realm={realm} current="audit" />
+      <Panel title={t("realm.audit")}>
         <ResourceView
           resource={triage}
-          empty={{ when: (d) => d.scanned_rows === 0, message: "No audit events in the current window." }}
+          empty={{ when: (d) => d.scanned_rows === 0, message: t("audit.empty") }}
         >
           {(data) => (
             <>
               <div className="space-y-2 px-4 py-3">
                 <p className="muted text-xs">
-                  Window {formatTime(data.since)} → {formatTime(data.until)}, {data.scanned_rows} of at most{" "}
-                  {data.budget.max_scan_rows} events scanned. Subjects are pseudonymized; raw identifiers are available
-                  only through the offline audit export.
+                  {t("audit.window", { since: formatTime(data.since), until: formatTime(data.until), scanned: data.scanned_rows, max: data.budget.max_scan_rows })}
                 </p>
-                {(data.truncated || data.anomalies_truncated) && (
-                  <Notice tone="warn">
-                    Results are truncated to the triage budget. Counts below are a lower bound; narrow the window to see
-                    the rest.
-                  </Notice>
-                )}
+                {(data.truncated || data.anomalies_truncated) && <Notice tone="warn">{t("audit.truncated")}</Notice>}
               </div>
-              <Table head={["Anomaly signal", "On", "Events"]}>
+              <Table head={[t("audit.signal"), t("audit.on"), t("audit.events")]}>
                 {data.anomalies.map((anomaly) => (
                   <tr key={`${anomaly.signal}:${anomaly.on}`}>
                     <td>
@@ -45,7 +40,7 @@ export function AuditTriage({ realm }: { realm: string }) {
                 ))}
                 {data.counts.map((count) => (
                   <tr key={`${count.action}:${count.outcome}`}>
-                    <td className="muted">count</td>
+                    <td className="muted">{t("audit.count")}</td>
                     <td>
                       <Mono>{count.action}</Mono> <Badge tone={count.outcome === "allow" ? "ok" : "warn"}>{count.outcome}</Badge>
                     </td>
@@ -53,7 +48,7 @@ export function AuditTriage({ realm }: { realm: string }) {
                   </tr>
                 ))}
               </Table>
-              <Table head={["Time", "Action", "Outcome", "Auth method", "Subject", "Actor"]}>
+              <Table head={[t("audit.time"), t("audit.action"), t("audit.outcome"), t("audit.auth_method"), t("audit.subject"), t("audit.actor")]}>
                 {data.events.map((event) => (
                   <tr key={event.event_id}>
                     <td className="whitespace-nowrap">{formatTime(event.created_at)}</td>

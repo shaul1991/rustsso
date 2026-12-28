@@ -2,8 +2,10 @@
 
 import { useState } from "react";
 import { api, formatTime } from "@/lib/api";
+import { statusText } from "@/lib/i18n";
 import type { PolicyApproval, PolicyRequest } from "@/lib/types";
 import { useAction, usePage } from "@/lib/use-api";
+import { useI18n } from "./i18n";
 import { RealmHeader } from "./realm";
 import { useSession } from "./session";
 import { Badge, ConfirmDialog, Mono, Notice, Pager, Panel, ResourceView, Table, type Tone } from "./ui";
@@ -11,6 +13,7 @@ import { Badge, ConfirmDialog, Mono, Notice, Pager, Panel, ResourceView, Table, 
 const STATUS_TONE: Record<PolicyRequest["status"], Tone> = { pending: "warn", approved: "ok", executed: "ok", rejected: "bad", expired: "neutral" };
 
 export function Approvals({ realm }: { realm: string }) {
+  const { t, rich } = useI18n();
   const session = useSession();
   const requests = usePage<PolicyRequest>(`/realms/${realm}/policy-requests`);
   const [target, setTarget] = useState<PolicyRequest | null>(null);
@@ -25,18 +28,15 @@ export function Approvals({ realm }: { realm: string }) {
 
   return (
     <>
-      <RealmHeader realm={realm} current="Approvals" />
-      <Notice tone="neutral">
-        Approving records your decision toward quorum only. Applying an approved policy and break-glass access
-        remain offline CLI operations and cannot be triggered from this console.
-      </Notice>
-      <Panel title="Policy requests">
+      <RealmHeader realm={realm} current="approvals" />
+      <Notice tone="neutral">{t("approvals.notice")}</Notice>
+      <Panel title={t("approvals.requests")}>
         <ResourceView
           resource={requests}
-          empty={{ when: (d) => d.items.length === 0, message: "No policy requests exist in this realm." }}
+          empty={{ when: (d) => d.items.length === 0, message: t("approvals.empty") }}
         >
           {(data) => (
-            <Table head={["Request", "Status", "Requester", "Diff SHA-256", "Approvals", "Expires", ""]}>
+            <Table head={[t("approvals.request"), t("overview.status"), t("approvals.requester"), t("approvals.diff"), t("realm.approvals"), t("overview.expires"), ""]}>
               {data.items.map((request) => (
                 <tr key={request.id}>
                   <td>
@@ -44,23 +44,23 @@ export function Approvals({ realm }: { realm: string }) {
                     <div className="muted text-xs">{formatTime(request.created_at)}</div>
                   </td>
                   <td>
-                    <Badge tone={STATUS_TONE[request.status]}>{request.status}</Badge>
+                    <Badge tone={STATUS_TONE[request.status]}>{statusText(t, request.status)}</Badge>
                   </td>
                   <td>{request.requester_subject_id ? <Mono>{request.requester_subject_id}</Mono> : "—"}</td>
                   <td className="max-w-64">
                     <Mono>{request.diff_sha256}</Mono>
                   </td>
                   <td className="whitespace-nowrap">
-                    {request.approval_count} of {request.required_approvals ?? "?"}
+                    {t("common.count_of", { count: request.approval_count, total: request.required_approvals ?? "?" })}
                   </td>
                   <td className="whitespace-nowrap">{formatTime(request.expires_at)}</td>
                   <td className="text-right">
                     {request.status === "pending" &&
                       (request.requester_subject_id === session.sub ? (
-                        <span className="muted text-xs">Your request</span>
+                        <span className="muted text-xs">{t("approvals.yours")}</span>
                       ) : (
                         <button type="button" className="btn btn-primary" onClick={() => setTarget(request)}>
-                          Approve
+                          {t("approvals.approve")}
                         </button>
                       ))}
                   </td>
@@ -73,8 +73,8 @@ export function Approvals({ realm }: { realm: string }) {
       </Panel>
       {target && (
         <ConfirmDialog
-          title="Approve this policy change?"
-          confirmLabel="Approve"
+          title={t("approvals.confirm_title")}
+          confirmLabel={t("approvals.approve")}
           busy={approve.busy}
           error={approve.error}
           onCancel={close}
@@ -88,10 +88,7 @@ export function Approvals({ realm }: { realm: string }) {
             )
           }
         >
-          <p>
-            Compare this digest with the one printed by the offline plan before approving. Requested by{" "}
-            <strong>{target.requester_subject_id ?? "an unnamed requester"}</strong>.
-          </p>
+          <p>{rich("approvals.confirm_body", { requester: <strong>{target.requester_subject_id ?? t("approvals.unnamed")}</strong> })}</p>
           <Mono>{target.diff_sha256}</Mono>
         </ConfirmDialog>
       )}

@@ -1,3 +1,4 @@
+import { createTranslator, DEFAULT_LOCALE, type MessageKey } from "./i18n";
 import type { Violation } from "./types";
 
 /** What some setup errors carry beside their code. */
@@ -74,46 +75,46 @@ export async function api<T>(path: string, init?: { body?: unknown; csrf?: strin
 const listed = (items: string[] | undefined) => (items?.length ? `: ${items.join(", ")}` : "");
 
 /** The codes of the setup routes that say all there is to say. */
-const SETUP_CODES: Record<string, string> = {
-  realm_protected: "This realm is protected. Its configuration and clients change through GitOps only.",
-  direct_setup_disabled: "Direct setup is turned off on this server. Export the YAML and apply it through GitOps.",
-  realm_exists: "A realm with this ID already exists with a different configuration.",
-  client_id_taken: "This client ID is already in use. Client IDs are unique across all realms.",
-  audience_taken: "This audience is already in use. Audiences are unique across all realms.",
-  config_changed: "The configuration changed since it was loaded. Reload the page and make your change again.",
-  config_drifted: "The database no longer matches the last applied configuration, so nothing was saved. Resolve the drift through GitOps first.",
-  config_unreadable: "A stored configuration in this realm is not a valid document, so nothing was saved. Fix it through GitOps first.",
-  applied_state_unreadable: "The last applied configuration could not be verified, so nothing was saved. Check the reconcile snapshots on the server.",
-  temporarily_unavailable: "The database is busy or unavailable. Nothing was saved. Try again shortly.",
+const SETUP_CODES: Record<string, MessageKey> = {
+  realm_protected: "error.realm_protected",
+  direct_setup_disabled: "error.direct_setup_disabled",
+  realm_exists: "error.realm_exists",
+  client_id_taken: "error.client_id_taken",
+  audience_taken: "error.audience_taken",
+  config_changed: "error.config_changed",
+  config_drifted: "error.config_drifted",
+  config_unreadable: "error.config_unreadable",
+  applied_state_unreadable: "error.applied_state_unreadable",
+  temporarily_unavailable: "error.temporarily_unavailable",
 };
 
+const english = createTranslator(DEFAULT_LOCALE);
+
 /** Operator-facing explanation for a failed call. Of upstream bodies it repeats field names and policy violations only. */
-export function describeError(err: unknown): string {
-  if (!(err instanceof ApiError)) return "Unexpected error.";
-  if (err.status === 0) return "Network error. The console could not be reached.";
-  if (err.status === 401) return "Your session has expired. Sign in again.";
-  if (err.status === 403 && err.code === "step_up_required") {
-    return "This action needs a recent passkey verification. Sign in again, then retry.";
-  }
+export function describeError(err: unknown, t = english): string {
+  if (!(err instanceof ApiError)) return t("error.unexpected");
+  if (err.status === 0) return t("error.network");
+  if (err.status === 401) return t("error.session_expired");
+  if (err.status === 403 && err.code === "step_up_required") return t("error.step_up_required");
   const setup = Object.hasOwn(SETUP_CODES, err.code) ? SETUP_CODES[err.code] : undefined;
-  if (setup) return setup;
-  if (err.code === "gitops_only_field") return `Only an approved GitOps change may set this${listed(err.fields)}.`;
-  if (err.code === "invalid_config") return `The server does not accept this value${listed(err.field ? [err.field] : [])}.`;
+  if (setup) return t(setup);
+  if (err.code === "gitops_only_field") return t("error.gitops_only_field", { details: listed(err.fields) });
+  if (err.code === "invalid_config") return t("error.invalid_config", { details: listed(err.field ? [err.field] : []) });
   if (err.code === "policy_violation") {
-    return `The policy refuses this configuration${listed(err.violations?.map((v) => `${v.rule} ${v.resource} ${v.message}`))}.`;
+    return t("error.policy_violation", { details: listed(err.violations?.map((v) => `${v.rule} ${v.resource} ${v.message}`)) });
   }
-  if (err.code === "not_found") return "Not found. It may not exist, or this server may not have it.";
-  if (err.code === "self_approval_forbidden") return "You cannot approve a request you made yourself.";
-  if (err.code === "already_approved_by_caller") return "You have already approved this request.";
-  if (err.code === "realm_not_invitable") return "This realm does not take invitations. Only ecosystem realms do.";
-  if (err.code === "slug_taken") return "An organization with this slug already exists.";
-  if (err.code === "invalid_request") return "The admin API rejected the request as malformed.";
-  if (err.code.startsWith("csrf")) return "Session token is stale. Reload the page and retry.";
-  if (err.status === 403) return "You do not have permission to do this.";
-  if (err.code === "diff_mismatch" || err.status === 409) return "The request changed since it was loaded. Reload and review it again.";
-  if (err.status === 429) return "Too many attempts. Wait a moment and try again.";
-  if (err.status >= 500) return `The service is unavailable (${err.status}). Try again shortly.`;
-  return `Request failed (${err.status}).`;
+  if (err.code === "not_found") return t("error.not_found");
+  if (err.code === "self_approval_forbidden") return t("error.self_approval_forbidden");
+  if (err.code === "already_approved_by_caller") return t("error.already_approved_by_caller");
+  if (err.code === "realm_not_invitable") return t("error.realm_not_invitable");
+  if (err.code === "slug_taken") return t("error.slug_taken");
+  if (err.code === "invalid_request") return t("error.invalid_request");
+  if (err.code.startsWith("csrf")) return t("error.csrf");
+  if (err.status === 403) return t("error.forbidden");
+  if (err.code === "diff_mismatch" || err.status === 409) return t("error.conflict");
+  if (err.status === 429) return t("error.too_many_attempts");
+  if (err.status >= 500) return t("error.unavailable", { status: err.status });
+  return t("error.request_failed", { status: err.status });
 }
 
 /** Formats an RFC 3339 time, or the Unix seconds the session DTO carries. */

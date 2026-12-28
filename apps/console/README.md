@@ -136,6 +136,29 @@ BFF 허용 경로는 `GET`·`POST /realms/{realm}/invites`, `DELETE /realms/{rea
 `register/finish`는 `{ challenge_id, label?, credential }`(라벨은 finish에서 저장되고, 비어 있으면 필드를 뺀다),
 `enroll/confirm`·`verify`는 `{ code }`, 나머지 `POST`는 `{}`.
 
+## 화면 언어 (`src/lib/i18n`)
+
+영어(`en`, 기본)와 한국어(`ko`)를 지원한다. 외부 의존성은 없다. 헤더와 `/login`, `/bootstrap`의 언어 선택 상자에서 바꾸면 새로고침 없이 바로 적용된다.
+
+- 서버(`src/app/layout.tsx`)가 요청마다 언어를 정한다. 쿠키 `rustsso_console_locale`, `Accept-Language`, `en` 순서다. 첫 HTML과
+  `<html lang dir>`이 이미 그 언어라서 hydration 불일치나 언어가 바뀌는 깜박임이 없다.
+- 값은 허용 목록(`SUPPORTED_LOCALES`)과 정확히 같을 때만 쓴다. 그 외의 쿠키와 저장소 값은 무시하고 화면에 넣지 않는다.
+  `Accept-Language`는 앞 256자만 읽고 `q` 가중치를 따른다.
+- 직접 고른 언어만 저장한다. 쿠키(`SameSite=Lax`, `Path=/`, 1년, HTTPS에서는 `Secure`)와 `localStorage`의 `rustsso.console.locale.v1`에 둔다.
+  쿠키만 지워졌으면 `localStorage`의 값으로 되살리는데, 이때 한 번은 화면이 뜬 뒤에 언어가 바뀐다. 둘 다 막힌 브라우저에서는 새로고침 전까지만 유지된다.
+- BFF는 세션 쿠키만 전달하므로 언어 쿠키는 admin API에 가지 않는다(`test/i18n.test.ts`).
+- 번역하지 않는 것: 명령, 경로, 환경 변수, 설정값, 서버가 보낸 정책 위반 문구, 복사용 코드와 AI 프롬프트(`src/lib/onboarding.ts`).
+
+컴포넌트는 `useI18n()`의 `t(key, params)`를 쓰고, 문장 안에 링크나 코드가 들어가면 `rich(key, nodes)`를 쓴다. 자리표시자는 텍스트나 React 노드로만
+들어가며 HTML로 해석하지 않는다. 오류는 문장이 아니라 오류 객체로 state에 두고 그릴 때 번역한다. 그래야 언어를 바꿀 때 함께 바뀐다.
+
+언어를 추가하는 방법:
+
+1. `src/lib/i18n/messages/<locale>.ts`를 만든다. `ko.ts`처럼 `as const satisfies Messages`로 끝내면 빠지거나 남는 키가 컴파일 오류가 된다.
+   `{자리표시자}`의 이름은 `en.ts`와 같아야 한다.
+2. 등록한다. `types.ts`의 `SUPPORTED_LOCALES`에 코드를, `index.ts`의 `REGISTRY`에 항목 하나(이름, `htmlLang`, `dir`, 카탈로그)를 넣는다. 한쪽만
+   하면 컴파일되지 않는다. 언어 선택 상자와 `Accept-Language` 판정에는 저절로 반영된다. `test/i18n.test.ts`의 카탈로그 검사에도 새 언어를 넣는다.
+
 ## 개발과 검증
 
 환경 변수는 `.env.example` 참고. `npm ci` 후 `npm test`, `npm run lint`, `npm run typecheck`,

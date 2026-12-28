@@ -7,6 +7,7 @@ import { api, formatTime } from "@/lib/api";
 import type { Session } from "@/lib/types";
 import { useAction, useApi } from "@/lib/use-api";
 import { GuideButton, GuidePanel, GuideProvider } from "./guide";
+import { LocaleSwitcher, useI18n } from "./i18n";
 import { Badge, ResourceView } from "./ui";
 
 export const SessionContext = createContext<Session | null>(null);
@@ -18,12 +19,13 @@ export function useSession(): Session {
 }
 
 function SessionBar({ session }: { session: Session }) {
+  const { t } = useI18n();
   const signOut = useAction(() => window.location.assign("/login"));
   return (
     <div className="flex items-center gap-3">
       <GuideButton />
       {signOut.error && <span className="text-xs text-red-700 dark:text-red-400">{signOut.error}</span>}
-      <span className="font-mono text-xs" title={`Session expires ${formatTime(session.expires_at)}`}>
+      <span className="font-mono text-xs" title={t("session.expires", { time: formatTime(session.expires_at) })}>
         {session.sub}
       </span>
       <Badge>{session.realm}</Badge>
@@ -36,23 +38,24 @@ function SessionBar({ session }: { session: Session }) {
         disabled={signOut.busy}
         onClick={() => signOut.run(() => api("/session/logout", { csrf: session.csrf_token }))}
       >
-        Sign out
+        {t("session.sign_out")}
       </button>
     </div>
   );
 }
 
 const NAV = [
-  { href: "/", label: "Dashboard" },
-  { href: "/security", label: "Security" },
+  { href: "/", label: "nav.dashboard" },
+  { href: "/security", label: "nav.security" },
 ] as const;
 
 /** Realm pages (overview, audit, approvals) are reached from the dashboard, so they light it up. */
 function ConsoleNav() {
+  const { t } = useI18n();
   const pathname = usePathname() ?? "/";
   const current = pathname.startsWith("/security") ? "/security" : "/";
   return (
-    <nav aria-label="Console" className="flex gap-4">
+    <nav aria-label={t("nav.label")} className="flex gap-4">
       {NAV.map((item) => (
         <Link
           key={item.href}
@@ -60,7 +63,7 @@ function ConsoleNav() {
           aria-current={item.href === current ? "page" : undefined}
           className="muted font-medium aria-[current]:text-slate-900 dark:aria-[current]:text-slate-100"
         >
-          {item.label}
+          {t(item.label)}
         </Link>
       ))}
     </nav>
@@ -80,7 +83,10 @@ export function ConsoleShell({ children }: { children: ReactNode }) {
             </Link>
             {session.state === "ok" && <ConsoleNav />}
           </div>
-          {session.state === "ok" && <SessionBar session={session.data} />}
+          <div className="flex items-center gap-3">
+            <LocaleSwitcher />
+            {session.state === "ok" && <SessionBar session={session.data} />}
+          </div>
         </div>
       </header>
       {/* Beside the page where there is room, above it where there is not: the guide never covers it. */}

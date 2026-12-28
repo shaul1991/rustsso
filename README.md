@@ -55,6 +55,7 @@ docker compose -f deploy/docker-compose.demo.yml down -v    # removes the genera
 | Discovery, JWKS, token, introspection and revocation endpoints; per-realm issuer and keys | Built in | Refresh token rotation with reuse detection, token exchange (RFC 8693) with an `act` chain |
 | Machine identities (`client_credentials`), resource-server introspection | Built in | Closed until `RUSTSSO_NHI_KEYS_DIR` and `RUSTSSO_RESOURCE_SERVERS_DIR` name a registry |
 | Admin API, first-operator bootstrap, invitations, setup checklist and per-realm overview | Opt-in | `RUSTSSO_ADMIN_*`. A separate listener, never part of the public one |
+| Admin Console UI in English and Korean (`English`, `한국어`) | Built in | From `v1.6.1`. Follows the browser's language until you pick one in the console. [Adding a language](apps/console/README.md#화면-언어-srclibi18n) |
 | Creating and editing `ecosystem` realms and their OIDC clients in the console, with a five-step guide | Opt-in | `RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED`. One operator is enough, so fields that loosen security are refused. Off, the console still checks a configuration and exports its YAML |
 | End-user portal, authorization code flow (PKCE `S256` only), consent, back-channel logout | Opt-in | `RUSTSSO_PORTAL_ENABLED`. `ecosystem` realms only |
 | OAuth for MCP: PAR, resource indicators, DPoP, device flow, protected resource metadata | Opt-in | `RUSTSSO_MCP_OAUTH_ENABLED`. You supply the page where a device code is entered |

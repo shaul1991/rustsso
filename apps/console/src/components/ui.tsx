@@ -3,6 +3,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { describeError } from "@/lib/api";
 import type { Resource } from "@/lib/use-api";
+import { useI18n } from "./i18n";
 
 const TONES = {
   ok: "border-emerald-600/30 bg-emerald-50 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300",
@@ -46,8 +47,8 @@ export function Table({ head, children }: { head: string[]; children: ReactNode 
       <table className="w-full text-left [&_td]:px-4 [&_td]:py-2.5 [&_td]:align-top [&_th]:px-4 [&_th]:py-2">
         <thead className="muted border-b border-slate-200 text-xs dark:border-slate-800">
           <tr>
-            {head.map((label) => (
-              <th key={label} scope="col" className="font-medium whitespace-nowrap">
+            {head.map((label, i) => (
+              <th key={i} scope="col" className="font-medium whitespace-nowrap">
                 {label}
               </th>
             ))}
@@ -61,14 +62,15 @@ export function Table({ head, children }: { head: string[]; children: ReactNode 
 
 /** First/Next controls of a paged list; renders nothing for a list that fits one page. */
 export function Pager({ pager }: { pager: { paged: boolean; first: () => void; next: (() => void) | null } }) {
+  const { t } = useI18n();
   if (!pager.paged && !pager.next) return null;
   return (
     <div className="flex justify-end gap-2 border-t border-slate-200 px-4 py-2 dark:border-slate-800">
       <button type="button" className="btn" disabled={!pager.paged} onClick={pager.first}>
-        First page
+        {t("common.first_page")}
       </button>
       <button type="button" className="btn" disabled={!pager.next} onClick={pager.next ?? undefined}>
-        Next page
+        {t("common.next_page")}
       </button>
     </div>
   );
@@ -84,11 +86,12 @@ export function ResourceView<T>(props: {
   empty?: { when: (data: T) => boolean; message: string };
   children: (data: T) => ReactNode;
 }) {
+  const { t } = useI18n();
   const { resource, empty, children } = props;
   if (resource.state === "loading") {
     return (
       <p role="status" className="muted px-4 py-6">
-        Loading…
+        {t("common.loading")}
       </p>
     );
   }
@@ -96,10 +99,10 @@ export function ResourceView<T>(props: {
     const forbidden = resource.error.status === 403;
     return (
       <div role="alert" className="flex items-center justify-between gap-4 px-4 py-6">
-        <p>{forbidden ? "Forbidden. Your admin role does not grant access to this data." : describeError(resource.error)}</p>
+        <p>{forbidden ? t("common.forbidden_data") : describeError(resource.error, t)}</p>
         {!forbidden && (
           <button type="button" className="btn" onClick={resource.reload}>
-            Retry
+            {t("common.retry")}
           </button>
         )}
       </div>
@@ -121,6 +124,7 @@ export function ConfirmDialog(props: {
   children: ReactNode;
 }) {
   const { title, confirmLabel, danger, busy, error, onConfirm, onCancel, children } = props;
+  const { t } = useI18n();
   const cancelRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -146,11 +150,11 @@ export function ConfirmDialog(props: {
         <div className="flex justify-end gap-2">
           {onCancel && (
             <button ref={cancelRef} type="button" className="btn" onClick={onCancel} disabled={busy}>
-              Cancel
+              {t("common.cancel")}
             </button>
           )}
           <button autoFocus={!onCancel} type="button" className={`btn ${danger ? "btn-danger" : "btn-primary"}`} onClick={onConfirm} disabled={busy}>
-            {busy ? "Working…" : confirmLabel}
+            {busy ? t("common.working") : confirmLabel}
           </button>
         </div>
       </div>
