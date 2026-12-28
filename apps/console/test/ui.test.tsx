@@ -228,7 +228,7 @@ it("policy approval binds expected_diff_sha256 to the digest on screen and says 
 
   const notice = screen.getByText(/toward quorum only/).textContent!;
   expect(notice).toMatch(/never applies them\. An approved change is applied through the admin API, on a server with RUSTSSO_ADMIN_POLICY_APPLY_ENABLED=true\./);
-  expect(notice).toMatch(/Where that is off, .* as SQL: .* no apply command\. Break-glass is a separate offline CLI procedure that recovers an account\./);
+  expect(notice).toMatch(/Where that is off, .* as SQL: .* no apply command\. Break-glass is a separate offline CLI procedure that reactivates an account and invalidates its sessions\./);
   const row = (await screen.findByText(UUID)).closest("tr")!;
   expect(screen.getAllByRole("button", { name: "Approve" })).toHaveLength(1); // not one's own, not a settled one
   expect(screen.getByText("own").closest("tr")!.textContent).toContain("Your request");

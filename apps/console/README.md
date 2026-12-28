@@ -35,7 +35,8 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 메서드·경로 �
   `next.config.ts`가 모든 응답에 붙인다. `Permissions-Policy`는 Passkey만 같은 출처에 허용한다.
   정적 CSP는 `default-src 'none'`이고, 문서 응답에서는 `src/proxy.ts`의 요청별 nonce CSP가 이를 대신한다.
 - 승인된 정책 요청의 적용(실행)과 break-glass는 콘솔에 없다. 콘솔은 검토하고 승인할 뿐이다. 적용은 서버에서 `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED=true`(기본 꺼짐)일 때
-  admin API의 `POST .../policy-requests/{id}/apply`로 하고, 꺼져 있으면 SQL로 반영한다. CLI에는 적용 명령이 없다. break-glass는 정책 적용이 아니라 계정을 복구하는 오프라인 CLI 절차다.
+  admin API의 `POST .../policy-requests/{id}/apply`로 하고, 꺼져 있으면 SQL로 반영한다. CLI에는 적용 명령이 없다. break-glass는 정책 적용이 아니라
+  계정을 다시 활성화하고 세션을 무효화하는 오프라인 CLI 절차다. Passkey는 되돌리지 않는다.
   realm 하나나 클라이언트 하나를 바로 쓰는 [직접 설정](#직접-설정과-가이드-setup)은 이와 다른 기능이고 서버에서 기본 꺼짐이다.
 - `..`와 `%2e%2e`는 Next.js 서버가 라우팅 전에 정규화하므로, 정규화된 경로가 허용 목록 검사를 받는다.
 
@@ -113,14 +114,15 @@ BFF 허용 경로는 `GET`·`POST /realms/{realm}/invites`, `DELETE /realms/{rea
 ## 본인 보안 설정 (`/security`)
 
 `/security`는 로그인한 운영자 본인의 Passkey와 인증 앱(TOTP)을 다룬다. 콘솔에는 `workforce_admin` realm의 운영자만 로그인하고, 이 realm은 복구 코드를 발급하지도 받지도
-않는다(SEC-12). 그래서 복구 코드 자리에는 버튼 없이 그 제한과 대안(두 번째 Passkey, TOTP)만 안내한다. BFF 허용 경로는 아래 9개이고
+않는다(SEC-12). 그래서 복구 코드 자리에는 버튼 없이 그 제한과 대안(두 번째 Passkey, TOTP), Passkey를 모두 잃었을 때의 연락 대상만 안내한다. BFF 허용 경로는 아래 9개이고
 모두 쿼리를 받지 않는다(있으면 `404`). 변경 요청(`POST`·`DELETE`)은 `Origin` 일치와 `X-CSRF-Token`이 필요하며,
 `/me/*` 응답의 `Set-Cookie`는 상태 코드와 무관하게 전달하지 않는다.
 
 - `GET /me/security`
 - `POST /me/passkeys/register/start`, `POST /me/passkeys/register/finish`
 - `DELETE /me/passkeys/{credential_id}`: id는 `^[A-Za-z0-9_-]{8,256}$`만 통과하고, 요청 본문은 읽지도 전달하지도 않는다.
-- `POST /me/recovery-codes/regenerate`: 화면에서는 부르지 않는다. 운영자 realm에서는 항상 `403 admin_self_recovery_forbidden`이다.
+- `POST /me/recovery-codes/regenerate`: 화면에서는 부르지 않는다. 운영자 realm에서는 성공하지 않는다. 세션·`Origin`·CSRF, 최근 사용자 검증(`403 step_up_required`),
+  요청 본문(`400 invalid_request`) 검사를 모두 통과한 요청도 SEC-12에 따라 `403 admin_self_recovery_forbidden`으로 거부된다.
 - `POST /me/totp/enroll/start`, `/me/totp/enroll/confirm`, `/me/totp/verify`, `/me/totp/disable`
 
 화면 쪽 불변식(`src/components/security.tsx`):

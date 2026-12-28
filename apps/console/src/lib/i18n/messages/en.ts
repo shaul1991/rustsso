@@ -284,7 +284,7 @@ export const en = {
 
   // Approvals
   "approvals.notice":
-    "Approving records your decision toward quorum only. This console reviews and approves requests; it never applies them. An approved change is applied through the admin API, on a server with {setting}. Where that is off, the change goes into the database as SQL: the CLI plans changes but has no apply command. Break-glass is a separate offline CLI procedure that recovers an account.",
+    "Approving records your decision toward quorum only. This console reviews and approves requests; it never applies them. An approved change is applied through the admin API, on a server with {setting}. Where that is off, the change goes into the database as SQL: the CLI plans changes but has no apply command. Break-glass is a separate offline CLI procedure that reactivates an account and invalidates its sessions.",
   "approvals.requests": "Policy requests",
   "approvals.empty": "No policy requests exist in this realm.",
   "approvals.request": "Request",
@@ -379,7 +379,8 @@ export const en = {
     "Operators have no recovery codes. Your realm is a {kind} realm, which neither issues them nor accepts one to recover an account without a passkey (SEC-12).",
   "security.recovery_instead":
     "Enroll a second passkey, on another authenticator, so that losing one does not lock you out: only a passkey signs in to this console. Enroll an authenticator app (TOTP) as a backup factor as well. The server needs {variable} for it.",
-  "security.recovery_lost": "If you lose every passkey, your account is recovered through the offline break-glass procedure.",
+  "security.recovery_lost":
+    "If you lose every passkey, you cannot sign in here. Reach your organization’s emergency recovery contacts. The offline break-glass procedure alone does not help: it reactivates the account and invalidates its sessions, but restores no passkey and lets you enroll none.",
 
   // Direct setup
   "setup.unsupported":

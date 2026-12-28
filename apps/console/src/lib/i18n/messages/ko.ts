@@ -282,7 +282,7 @@ export const ko = {
 
   // 승인
   "approvals.notice":
-    "여기서 승인하면 정족수에 본인의 결정만 기록됩니다. 이 콘솔은 요청을 검토하고 승인할 뿐, 적용하지는 않습니다. 승인된 변경은 {setting} 설정을 켠 서버의 admin API로 적용합니다. 이 설정이 꺼져 있으면 SQL로 데이터베이스에 반영합니다. CLI는 변경을 계획할 수 있지만 적용 명령은 없습니다. 비상 접근(break-glass)은 계정을 복구하는 별도의 오프라인 CLI 절차입니다.",
+    "여기서 승인하면 정족수에 본인의 결정만 기록됩니다. 이 콘솔은 요청을 검토하고 승인할 뿐, 적용하지는 않습니다. 승인된 변경은 {setting} 설정을 켠 서버의 admin API로 적용합니다. 이 설정이 꺼져 있으면 SQL로 데이터베이스에 반영합니다. CLI는 변경을 계획할 수 있지만 적용 명령은 없습니다. 비상 접근(break-glass)은 계정을 다시 활성화하고 세션을 무효화하는 별도의 오프라인 CLI 절차입니다.",
   "approvals.requests": "정책 요청",
   "approvals.empty": "이 Realm에는 정책 요청이 없습니다.",
   "approvals.request": "요청",
@@ -377,7 +377,8 @@ export const ko = {
     "운영자는 복구 코드를 쓸 수 없습니다. 이 계정이 속한 {kind} Realm은 복구 코드를 발급하지 않으며, 복구 코드로 Passkey 없이 계정을 복구하는 것도 허용하지 않습니다(SEC-12).",
   "security.recovery_instead":
     "Passkey 하나를 잃어도 로그인할 수 있도록 다른 인증기에 두 번째 Passkey를 등록하세요. 이 콘솔에는 Passkey로만 로그인할 수 있습니다. 백업 인증 수단으로 인증 앱(TOTP)도 등록하세요. 서버에 {variable} 설정이 필요합니다.",
-  "security.recovery_lost": "Passkey를 모두 잃으면 오프라인 비상 접근(break-glass) 절차로 계정을 복구합니다.",
+  "security.recovery_lost":
+    "Passkey를 모두 잃으면 이 콘솔에 로그인할 수 없습니다. 조직의 비상 복구 담당자에게 연락하세요. 오프라인 비상 접근(break-glass) 절차만으로는 해결되지 않습니다. 이 절차는 계정을 다시 활성화하고 세션을 무효화할 뿐, Passkey를 되돌리거나 새로 등록하게 해 주지 않습니다.",
 
   // 직접 설정
   "setup.unsupported":

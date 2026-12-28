@@ -17,7 +17,7 @@ Admin Console 화면을 한국어로도 볼 수 있다. API, 마이그레이션,
 
 ### 수정
 
-- **`/security`에서 복구 코드 재생성 버튼을 없앴다.** 콘솔에는 `workforce_admin` realm의 운영자만 로그인하는데, 이 realm에서는 재생성이 항상 `403`이었다(`SEC-12`). 이제 그 제한과 대안(두 번째 Passkey, TOTP)을 먼저 안내한다.
+- **`/security`에서 복구 코드 재생성 버튼을 없앴다.** 콘솔에는 `workforce_admin` realm의 운영자만 로그인하는데, 이 realm에서는 재생성이 한 번도 성공할 수 없었다(`SEC-12`). 이제 그 제한과 대안(두 번째 Passkey, TOTP)을 먼저 안내하고, Passkey를 모두 잃으면 break-glass만으로는 다시 로그인할 수 없다는 점도 알린다.
 - **승인 화면이 적용 방법을 바르게 설명한다.** 적용이 오프라인 CLI 작업이라고 안내했지만 CLI에는 적용 명령이 없다. 승인된 변경은 `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED=true`인 서버의 admin API로 적용하고, 꺼져 있으면 SQL로 반영한다.
 
 ## [1.6.0] — 미배포

@@ -169,7 +169,7 @@ describe("switches there and back", () => {
   it("on the approvals page, which says who applies a change", async () => {
     signedIn(<Approvals realm="admin" />);
     await screen.findByText("No policy requests exist in this realm.");
-    roundTrip(["적용하지는 않습니다. 승인된 변경은 RUSTSSO_ADMIN_POLICY_APPLY_ENABLED=true 설정을 켠 서버의 admin API로 적용합니다.", "SQL로 데이터베이스에 반영합니다.", "적용 명령은 없습니다.", "계정을 복구하는 별도의 오프라인 CLI 절차"]);
+    roundTrip(["적용하지는 않습니다. 승인된 변경은 RUSTSSO_ADMIN_POLICY_APPLY_ENABLED=true 설정을 켠 서버의 admin API로 적용합니다.", "SQL로 데이터베이스에 반영합니다.", "적용 명령은 없습니다.", "계정을 다시 활성화하고 세션을 무효화하는 별도의 오프라인 CLI 절차"]);
   });
 });
 

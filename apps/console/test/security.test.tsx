@@ -373,6 +373,18 @@ it("verifies a test code, disables TOTP only after confirmation, and sends an ex
   await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
 });
 
+it.each([
+  ["en", /lose every passkey, you cannot sign in here\. Reach your organization’s emergency recovery contacts\./, /break-glass procedure alone does not help: it reactivates the account and invalidates its sessions, but restores no passkey and lets you enroll none\./, /recovered through/i],
+  ["ko", /Passkey를 모두 잃으면 이 콘솔에 로그인할 수 없습니다\. 조직의 비상 복구 담당자에게 연락하세요\./, /\(break-glass\) 절차만으로는 해결되지 않습니다\. 이 절차는 계정을 다시 활성화하고 세션을 무효화할 뿐, Passkey를 되돌리거나 새로 등록하게 해 주지 않습니다\./, /절차로 계정을 복구/],
+] as const)("says in %s that break-glass alone brings back no passkey sign-in", async (locale, contacts, limits, claim) => {
+  mockApi({ "GET /me/security": security() });
+  render(<I18nProvider initialLocale={locale}><SessionContext.Provider value={SESSION}><Security /></SessionContext.Provider></I18nProvider>);
+  const lost = (await screen.findByText(/break-glass/)).textContent!;
+  expect(lost).toMatch(contacts);
+  expect(lost).toMatch(limits);
+  expect(document.body.textContent).not.toMatch(claim);
+});
+
 it("shows forbidden and retryable states for the security overview", async () => {
   const load = vi.fn<() => Response>(fail(503, "unavailable"));
   mockApi({ "GET /me/security": load });
