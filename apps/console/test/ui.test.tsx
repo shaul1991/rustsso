@@ -216,7 +216,7 @@ it("audit triage lists anomalies, counts, and pseudonymized events with the trun
   expect(screen.queryByText(/Results are truncated/)).toBeNull();
 });
 
-it("policy approval binds expected_diff_sha256 to the digest on screen and notes offline-only execution", async () => {
+it("policy approval binds expected_diff_sha256 to the digest on screen and says who applies it", async () => {
   const request = { id: UUID, status: "pending", diff_sha256: SHA, requester_subject_id: "22222222-2222-4222-8222-222222222222", approval_count: 1, required_approvals: 2, created_at: "2026-12-01T00:00:00Z", expires_at: "2026-12-03T00:00:00Z" };
   const others = [{ ...request, id: "own", requester_subject_id: SUB }, { ...request, id: "done", status: "executed", required_approvals: null }];
   mockApi({
@@ -226,7 +226,9 @@ it("policy approval binds expected_diff_sha256 to the digest on screen and notes
   });
   inSession(<Approvals realm="acme" />);
 
-  expect(screen.getByText(/break-glass access\s+remain offline CLI operations/)).toBeTruthy();
+  const notice = screen.getByText(/toward quorum only/).textContent!;
+  expect(notice).toMatch(/never applies them\. An approved change is applied through the admin API, on a server with RUSTSSO_ADMIN_POLICY_APPLY_ENABLED=true\./);
+  expect(notice).toMatch(/Where that is off, .* as SQL: .* no apply command\. Break-glass is a separate offline CLI procedure that recovers an account\./);
   const row = (await screen.findByText(UUID)).closest("tr")!;
   expect(screen.getAllByRole("button", { name: "Approve" })).toHaveLength(1); // not one's own, not a settled one
   expect(screen.getByText("own").closest("tr")!.textContent).toContain("Your request");

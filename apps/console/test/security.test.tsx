@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { I18nProvider } from "@/components/i18n";
 import { Security } from "@/components/security";
 import { ConsoleShell, SessionContext } from "@/components/session";
 import { ApiError, describeError } from "@/lib/api";
@@ -14,7 +15,6 @@ const CRED_B = "EBESExQVFhcYGRobHB0eHw";
 const SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 const URI = `otpauth://totp/rustsso:${SUB}?secret=${SECRET}&issuer=rustsso&algorithm=SHA1&digits=6&period=30`;
 const ENROLL = { otpauth_uri: URI, secret_base32: SECRET, issuer: "rustsso", account_name: SUB, digits: 6, period_seconds: 30, algorithm: "SHA1" };
-const CODES = ["a1b2-c3d4-e5f6", "g7h8-j9k0-m1n2", "p3q4-r5s6-t7u8", "v9w0-x1y2-z3a4"];
 
 const passkey = (credential_id: string, label: string | null, backup_eligible = false, backup_state = false) => ({ credential_id, label, created_at: "2026-11-01T09:00:00Z", last_used_at: label ? "2026-12-20T08:30:00Z" : null, backup_eligible, backup_state });
 const security = (over: Partial<MySecurityResponse> = {}, totp: Partial<MySecurityResponse["totp"]> = {}): MySecurityResponse => ({
@@ -214,35 +214,32 @@ it("treats step_up_required as a re-authentication prompt only on a 403, in the 
   expect(stepUp(403)).toMatch(/needs a recent passkey verification\. Sign in again/);
   expect([stepUp(400), stepUp(503)]).toEqual(["Request failed (400).", "The service is unavailable (503). Try again shortly."]);
 
-  const regenerate = vi.fn<() => Response>();
-  mockApi({ "GET /me/security": security(), "POST /me/recovery-codes/regenerate": regenerate });
+  const start = vi.fn<() => Response>();
+  mockApi({ "GET /me/security": security(), "POST /me/totp/enroll/start": start });
   open();
-  fireEvent.click(await screen.findByRole("button", { name: "Regenerate recovery codes" }));
-  const dialog = screen.getByRole("dialog");
+  const button = await screen.findByRole<HTMLButtonElement>("button", { name: "Set up authenticator app" });
   for (const [status, message] of [[400, /\(400\)/], [503, /\(503\)/], [403, /recent passkey verification/]] as const) {
-    regenerate.mockImplementation(fail(status, "step_up_required"));
-    await waitFor(() => expect(within(dialog).getByRole<HTMLButtonElement>("button", { name: "Regenerate" }).disabled).toBe(false));
-    click("Regenerate", within(dialog));
-    // By its own wording: the alert of the attempt before may still be there.
-    const alert = (await within(dialog).findByText(message)).closest<HTMLElement>("[role=alert]")!;
+    start.mockImplementation(fail(status, "step_up_required"));
+    await waitFor(() => expect(button.disabled).toBe(false));
+    fireEvent.click(button);
+    const alert = (await screen.findByText(message)).closest<HTMLElement>("[role=alert]")!;
     const link = within(alert).queryByRole("link", { name: "Sign in again" });
     expect([status, link?.getAttribute("href") ?? null, /sign in again/i.test(alert.textContent!)]).toEqual(status === 403 ? [403, "/login", true] : [status, null, false]);
   }
   expect(assign).not.toHaveBeenCalled();
 });
 
-it("explains 403 admin_self_recovery_forbidden as SEC-12 policy without a re-authentication prompt", async () => {
-  mockApi({ "GET /me/security": security(), "POST /me/recovery-codes/regenerate": fail(403, "admin_self_recovery_forbidden") });
-  open();
-  fireEvent.click(await screen.findByRole("button", { name: "Regenerate recovery codes" }));
-  const dialog = screen.getByRole("dialog");
-  click("Regenerate", within(dialog));
-  const alert = await within(dialog).findByRole("alert");
-  expect(alert.textContent).toMatch(/Workforce admin realms prohibit self-service recovery codes by policy \(SEC-12\)/);
-  expect(within(alert).queryByRole("link")).toBeNull();
-  expect(alert.textContent).not.toMatch(/sign in again/i);
-  expect(assign).not.toHaveBeenCalled();
-  expect(screen.queryByRole("list", { name: "Recovery codes" })).toBeNull();
+it.each([
+  ["en", "Recovery codes", [/Operators have no recovery codes\. Your realm is a workforce_admin realm, which neither issues them nor accepts one .* without a passkey \(SEC-12\)/, /Enroll a second passkey.*only a passkey signs in/, /\(TOTP\) as a backup factor.*needs RUSTSSO_TOTP_ENCRYPTION_KEY/]],
+  ["ko", "복구 코드", [/운영자는 복구 코드를 쓸 수 없습니다\. .*workforce_admin Realm은 복구 코드를 발급하지 않으며.*Passkey 없이.*\(SEC-12\)/, /두 번째 Passkey를 등록하세요\. .*Passkey로만 로그인/, /\(TOTP\)도 등록하세요\. 서버에 RUSTSSO_TOTP_ENCRYPTION_KEY/]],
+] as const)("says up front in %s that operators have no recovery codes, and offers no way to make any", async (locale, title, texts) => {
+  mockApi({ "GET /me/security": security() }); // even with codes on record from before
+  render(<I18nProvider initialLocale={locale}><SessionContext.Provider value={SESSION}><Security /></SessionContext.Provider></I18nProvider>);
+  const panel = (await screen.findByText(title)).closest("section")!;
+  for (const text of texts) expect(panel.textContent).toMatch(text);
+  expect(within(panel).queryAllByRole("button")).toEqual([]);
+  expect(document.body.textContent).not.toMatch(/regenerate|when no passkey is at hand|8 remaining|다시 생성|8개 남음/i);
+  expect(mutations()).toEqual([]);
 });
 
 it.each([
@@ -376,50 +373,6 @@ it("verifies a test code, disables TOTP only after confirmation, and sends an ex
   await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
 });
 
-it("regenerates recovery codes behind a warning and shows them once, in memory only", async () => {
-  const regenerate = vi.fn<() => Response>(fail(403, "step_up_required"));
-  mockApi({ "GET /me/security": security(), "POST /me/recovery-codes/regenerate": regenerate });
-  open();
-  const panel = (await screen.findByText("Recovery codes")).closest("section")!;
-  expect(panel.textContent).toContain("8 remaining");
-  expect(panel.textContent).toContain("Last generated 2026-11-02 10:00 UTC.");
-
-  click("Regenerate recovery codes");
-  const confirm = screen.getByRole("dialog");
-  expect(confirm.textContent).toContain("All previous unused codes will be invalidated immediately.");
-  expect(mutations()).toHaveLength(0);
-  click("Regenerate", within(confirm));
-  expect(within(await within(confirm).findByRole("alert")).getByRole("link", { name: "Sign in again" })).toBeTruthy();
-  expect(screen.queryByRole("list", { name: "Recovery codes" })).toBeNull();
-
-  regenerate.mockImplementation(() => Response.json({ codes: CODES, count: CODES.length, generated_at: "2026-12-27T00:00:00Z" }));
-  click("Regenerate", within(confirm));
-  const codes = await screen.findByRole("list", { name: "Recovery codes" });
-  expect(within(codes).getAllByRole("listitem").map((li) => li.textContent)).toEqual(CODES);
-  expect(codes.className).toContain("font-mono");
-  expect(mutations().at(-1)).toMatchObject({ path: "/me/recovery-codes/regenerate", body: {} });
-  expect(mutations().at(-1)!.headers.get("x-csrf-token")).toBe("csrf-1");
-
-  const dialog = screen.getByRole("dialog", { name: "Save your new recovery codes" });
-  click("Copy all", within(dialog));
-  await within(dialog).findByRole("button", { name: "Copied" });
-  expect(writeText).toHaveBeenCalledWith(CODES.join("\n"));
-
-  const close = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Close" });
-  expect(close.disabled).toBe(true);
-  fireEvent.keyDown(window, { key: "Escape" });
-  fireEvent.click(close);
-  expect(screen.getByRole("dialog")).toBeTruthy(); // only the saved-confirmation closes it
-  fireEvent.click(within(dialog).getByRole("checkbox", { name: "I have saved these codes" }));
-  expect(close.disabled).toBe(false);
-  fireEvent.click(close);
-
-  expect(screen.queryByRole("dialog")).toBeNull();
-  for (const code of CODES) expect(document.body.innerHTML).not.toContain(code);
-  await waitFor(() => expect(reads()).toBe(2));
-  expect([localStorage.length, sessionStorage.length]).toEqual([0, 0]);
-});
-
 it("shows forbidden and retryable states for the security overview", async () => {
   const load = vi.fn<() => Response>(fail(503, "unavailable"));
   mockApi({ "GET /me/security": load });
@@ -428,6 +381,4 @@ it("shows forbidden and retryable states for the security overview", async () =>
   load.mockImplementation(() => Response.json(security({ passkeys: [], recovery_codes: { remaining_count: 0, last_generated_at: null } })));
   click("Retry");
   expect(await screen.findByText("No passkeys are enrolled.")).toBeTruthy();
-  expect(screen.getByText("0 remaining")).toBeTruthy();
-  expect(screen.getByText(/None have been generated yet\./)).toBeTruthy();
 });

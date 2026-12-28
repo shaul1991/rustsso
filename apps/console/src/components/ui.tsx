@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { describeError } from "@/lib/api";
+import type { MessageKey } from "@/lib/i18n";
+import { textError } from "@/lib/text";
 import type { Resource } from "@/lib/use-api";
 import { useI18n } from "./i18n";
 
@@ -78,6 +80,25 @@ export function Pager({ pager }: { pager: { paged: boolean; first: () => void; n
 
 export function Mono({ children }: { children: ReactNode }) {
   return <code className="font-mono text-xs break-all">{children}</code>;
+}
+
+/** A text input that refuses what the admin API would. It holds the reason, not its text: that follows the language. */
+export function TextInput({ maxChars, onChange, ...input }: ComponentProps<"input"> & { maxChars: number }) {
+  const { t } = useI18n();
+  const field = useRef<HTMLInputElement>(null);
+  const [problem, setProblem] = useState<MessageKey | null>(null);
+  useLayoutEffect(() => field.current?.setCustomValidity(problem ? t(problem, { max: maxChars }) : ""), [problem, t, maxChars]);
+  return (
+    <input
+      {...input}
+      ref={field}
+      type="text"
+      onChange={(event) => {
+        setProblem(textError(event.target.value, maxChars, !input.required));
+        onChange?.(event);
+      }}
+    />
+  );
 }
 
 /** Renders the loading, forbidden, error, and empty states shared by every data view. */

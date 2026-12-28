@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { useMemo, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { api, ApiError, describeError, formatTime } from "@/lib/api";
 import type { MessageKey, TranslationParams, Translator } from "@/lib/i18n";
 import { qrSvgPath } from "@/lib/qr-svg";
@@ -11,7 +11,6 @@ import type {
   PasskeyDeleteResponse,
   PasskeyRegisterFinishResponse,
   PasskeyRegisterStartResponse,
-  RecoveryCodesRegenerateResponse,
   TotpDisableResponse,
   TotpEnrollConfirmResponse,
   TotpEnrollStartResponse,
@@ -31,8 +30,6 @@ const CODES: Record<string, MessageKey> = {
   invalid_totp_code: "security.error.invalid_totp_code",
   totp_locked_out: "security.error.totp_locked_out",
   totp_not_configured: "security.error.totp_not_configured",
-  // SEC-12: a workforce admin realm never issues self-service recovery codes. Signing in again changes nothing.
-  admin_self_recovery_forbidden: "security.error.self_recovery",
 };
 
 function explain(err: unknown, t: Translator): { message: string; reauth: boolean } {
@@ -482,100 +479,19 @@ function TotpPanel({ totp, csrf, reload }: { totp: MySecurityResponse["totp"]; c
   );
 }
 
-/** Shows freshly generated codes once. It closes only after the operator confirms they are saved. */
-function RecoveryCodesDialog({ codes, onClose }: { codes: string[]; onClose: () => void }) {
-  const { t } = useI18n();
-  const [saved, setSaved] = useState(false);
-  const dialog = useRef<HTMLDivElement>(null);
-  useEffect(() => dialog.current?.focus(), []);
+/**
+ * Every operator is a subject of the one `workforce_admin` realm of the server, where SEC-12 refuses to issue recovery
+ * codes and to take one. So there is nothing to press here, only what to do instead.
+ */
+function RecoveryPanel() {
+  const { t, rich } = useI18n();
   return (
-    <div className="fixed inset-0 z-10 grid place-items-center bg-slate-950/60 p-4">
-      <div
-        ref={dialog}
-        tabIndex={-1}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="recovery-title"
-        className="w-full max-w-md space-y-4 rounded-md border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-700 dark:bg-slate-900"
-      >
-        <h2 id="recovery-title" className="text-base font-semibold">
-          {t("security.save_codes")}
-        </h2>
-        <Notice tone="warn">{t("security.save_codes_notice")}</Notice>
-        <ul aria-label={t("security.recovery")} className="grid grid-cols-2 gap-2 font-mono text-sm">
-          {codes.map((code) => (
-            <li key={code} className="rounded border border-slate-200 px-2 py-1 text-center dark:border-slate-700">
-              {code}
-            </li>
-          ))}
-        </ul>
-        <CopyButton text={codes.join("\n")} label={t("security.copy_all")} />
-        <label className="flex items-center gap-2">
-          <input type="checkbox" checked={saved} onChange={(event) => setSaved(event.target.checked)} />
-          {t("security.codes_saved")}
-        </label>
-        <div className="flex justify-end">
-          <button type="button" className="btn btn-primary" disabled={!saved} onClick={onClose}>
-            {t("common.close")}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function RecoveryPanel(props: { recovery: MySecurityResponse["recovery_codes"]; csrf: string; reload: () => void }) {
-  const { t } = useI18n();
-  const { recovery, csrf, reload } = props;
-  const [confirming, setConfirming] = useState(false);
-  // Held in memory until the dialog closes; never written to web storage.
-  const [codes, setCodes] = useState<string[] | null>(null);
-  const regenerate = useMutation();
-  const tone: Tone = recovery.remaining_count === 0 ? "bad" : recovery.remaining_count <= 3 ? "warn" : "ok";
-
-  const closeConfirm = () => {
-    setConfirming(false);
-    regenerate.clear();
-  };
-  const onRegenerate = async () => {
-    const done = await regenerate.run(() => api<RecoveryCodesRegenerateResponse>("/me/recovery-codes/regenerate", { csrf }));
-    if (!done) return;
-    setConfirming(false);
-    setCodes(done.codes);
-  };
-  const closeCodes = () => {
-    setCodes(null);
-    reload();
-  };
-
-  return (
-    <Panel title={t("security.recovery")} action={<Badge tone={tone}>{t("security.remaining", { count: recovery.remaining_count })}</Badge>}>
+    <Panel title={t("security.recovery")} action={<Badge>{t("security.recovery_unavailable")}</Badge>}>
       <div className="space-y-3 px-4 py-3">
-        <p className="muted">
-          {t("security.recovery_intro")}{" "}
-          {recovery.last_generated_at ? t("security.recovery_last", { time: formatTime(recovery.last_generated_at) }) : t("security.recovery_none")}
-        </p>
-        <button type="button" className="btn" onClick={() => setConfirming(true)}>
-          {t("security.regenerate")}
-        </button>
+        <Notice tone="neutral">{rich("security.recovery_restricted", { kind: <Mono>workforce_admin</Mono> })}</Notice>
+        <p>{rich("security.recovery_instead", { variable: <Mono>RUSTSSO_TOTP_ENCRYPTION_KEY</Mono> })}</p>
+        <p className="muted">{t("security.recovery_lost")}</p>
       </div>
-      {confirming && (
-        <ConfirmDialog
-          title={t("security.regenerate_title")}
-          confirmLabel={t("security.regenerate_confirm")}
-          danger
-          busy={regenerate.busy}
-          error={null}
-          onCancel={closeConfirm}
-          onConfirm={() => void onRegenerate()}
-        >
-          <p>
-            <strong>{t("security.regenerate_warning")}</strong> {t("security.regenerate_body")}
-          </p>
-          <FailureNotice failure={regenerate.failure} />
-        </ConfirmDialog>
-      )}
-      {codes && <RecoveryCodesDialog codes={codes} onClose={closeCodes} />}
     </Panel>
   );
 }
@@ -585,12 +501,12 @@ function Sections({ data, csrf, reload }: { data: MySecurityResponse; csrf: stri
     <>
       <PasskeysPanel passkeys={data.passkeys} csrf={csrf} reload={reload} />
       <TotpPanel totp={data.totp} csrf={csrf} reload={reload} />
-      <RecoveryPanel recovery={data.recovery_codes} csrf={csrf} reload={reload} />
+      <RecoveryPanel />
     </>
   );
 }
 
-/** Self-service sign-in methods of the signed-in operator: passkeys, TOTP, recovery codes. */
+/** Self-service sign-in methods of the signed-in operator: passkeys and TOTP. */
 export function Security() {
   const { t } = useI18n();
   const session = useSession();

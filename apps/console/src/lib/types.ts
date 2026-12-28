@@ -288,13 +288,6 @@ export interface PasskeyDeleteResponse {
   deleted: true;
 }
 
-/** `POST /me/recovery-codes/regenerate`: the only time the codes are ever readable. */
-export interface RecoveryCodesRegenerateResponse {
-  codes: string[];
-  count: number;
-  generated_at: string;
-}
-
 /** `POST /me/totp/enroll/start`: the secret is shown once and kept in memory only. */
 export interface TotpEnrollStartResponse {
   otpauth_uri: string;

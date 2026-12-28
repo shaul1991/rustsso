@@ -29,7 +29,7 @@ export function Approvals({ realm }: { realm: string }) {
   return (
     <>
       <RealmHeader realm={realm} current="approvals" />
-      <Notice tone="neutral">{t("approvals.notice")}</Notice>
+      <Notice tone="neutral">{rich("approvals.notice", { setting: <Mono>RUSTSSO_ADMIN_POLICY_APPLY_ENABLED=true</Mono> })}</Notice>
       <Panel title={t("approvals.requests")}>
         <ResourceView
           resource={requests}

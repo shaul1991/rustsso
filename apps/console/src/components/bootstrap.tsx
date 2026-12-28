@@ -4,11 +4,11 @@ import Link from "next/link";
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { api, ApiError, describeError } from "@/lib/api";
 import type { Translator } from "@/lib/i18n";
-import { textError, trim } from "@/lib/text";
+import { trim } from "@/lib/text";
 import type { BootstrapFinishRequest, BootstrapFinishResponse, BootstrapStartRequest, BootstrapStartResponse } from "@/lib/types";
 import { serializeCreationCredential, toCreationOptions } from "@/lib/webauthn";
 import { LocaleSwitcher, useI18n } from "./i18n";
-import { Mono, Notice } from "./ui";
+import { Mono, Notice, TextInput } from "./ui";
 
 const MAX_LABEL_CHARS = 64;
 const COMMAND = "rustsso bootstrap-admin";
@@ -178,18 +178,15 @@ export function Bootstrap() {
                 <label className="muted block text-xs" htmlFor="bootstrap-label">
                   {t("bootstrap.label")}
                 </label>
-                <input
+                <TextInput
                   id="bootstrap-label"
                   className="input w-full"
-                  type="text"
+                  maxChars={MAX_LABEL_CHARS}
                   autoComplete="off"
                   placeholder={t("common.passkey_label_example")}
                   disabled={busy}
                   value={label}
-                  onChange={(event) => {
-                    event.target.setCustomValidity(textError(t, event.target.value, MAX_LABEL_CHARS, true));
-                    setLabel(event.target.value);
-                  }}
+                  onChange={(event) => setLabel(event.target.value)}
                 />
               </div>
               <button type="submit" className="btn btn-primary h-9 w-full justify-center" disabled={busy || !supported || !hasToken}>

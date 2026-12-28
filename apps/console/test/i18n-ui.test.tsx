@@ -6,6 +6,8 @@ import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import BootstrapPage from "@/app/bootstrap/page";
 import LoginPage from "@/app/login/page";
+import { Organizations } from "@/components/access";
+import { Approvals } from "@/components/approvals";
 import { Dashboard } from "@/components/dashboard";
 import { I18nProvider, LocaleSwitcher, useI18n } from "@/components/i18n";
 import { Security } from "@/components/security";
@@ -46,6 +48,7 @@ const ROUTES: Record<string, unknown> = {
     file: { path: "apps/shop-web.yaml", content: YAML }, served: true, issuer: ISSUER, discovery_url: `${ISSUER}/.well-known/openid-configuration`, token_endpoint_auth_method: "none", updated_at: "2026-12-01T00:00:00Z",
   },
   "/realms/shop/clients/shop-web/readiness": { realm_served: true, client_registered: true, redirect_uri_count: 1, portal_enabled: true, last_code_issued_at: null, last_token_issued_at: null, window_hours: 24, login_verified: false },
+  "/realms/admin/policy-requests": { items: [], limit: 50, next_cursor: null },
   "/me/security": { passkeys: [], totp: { configured: true, enrolled: false, pending_enrollment: false, enabled_at: null, last_used_at: null, digits: 6, period_seconds: 30 }, recovery_codes: { remaining_count: 0, last_generated_at: null } },
 };
 
@@ -160,8 +163,33 @@ describe("switches there and back", () => {
   it("on the security page", async () => {
     signedIn(<Security />);
     await screen.findByText("No passkeys are enrolled.");
-    roundTrip(["등록된 Passkey가 없습니다.", "인증 앱(TOTP 2FA)", "인증 앱의 6자리 코드를", "0개 남음"]);
+    roundTrip(["등록된 Passkey가 없습니다.", "인증 앱(TOTP 2FA)", "인증 앱의 6자리 코드를", "운영자는 복구 코드를 쓸 수 없습니다."]);
   });
+
+  it("on the approvals page, which says who applies a change", async () => {
+    signedIn(<Approvals realm="admin" />);
+    await screen.findByText("No policy requests exist in this realm.");
+    roundTrip(["적용하지는 않습니다. 승인된 변경은 RUSTSSO_ADMIN_POLICY_APPLY_ENABLED=true 설정을 켠 서버의 admin API로 적용합니다.", "SQL로 데이터베이스에 반영합니다.", "적용 명령은 없습니다.", "계정을 복구하는 별도의 오프라인 CLI 절차"]);
+  });
+});
+
+it.each([
+  ["Passkey label (optional)", <BootstrapPage key="b" />, "x".repeat(65), "Use at most 64 characters", "64자 이하로 입력하세요."],
+  ["Name", <SessionContext.Provider key="o" value={SESSION}><LocaleSwitcher /><Organizations realm="shop" /></SessionContext.Provider>, "a\tb", "Use 1 to 200 characters", "1~200자로 입력하세요."],
+])("re-translates the validation message on the field %s", (label, page, bad, english, korean) => {
+  show(page);
+  const field = screen.getByLabelText<HTMLInputElement>(label);
+  fireEvent.change(field, { target: { value: bad } });
+  expect(field.validationMessage).toContain(english);
+  switchTo("ko");
+  expect(field.isConnected).toBe(true);
+  expect(field.validationMessage).toContain(korean);
+  switchTo("en");
+  expect(field.validationMessage).toContain(english);
+  fireEvent.change(field, { target: { value: "fine" } });
+  expect(field.validationMessage).toBe("");
+  switchTo("ko");
+  expect(field.checkValidity()).toBe(true);
 });
 
 it("remembers the choice in the cookie and in web storage", () => {

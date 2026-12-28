@@ -34,7 +34,8 @@ BFF(`/api/admin/*`)만 호출한다. BFF는 허용 목록의 메서드·경로 �
 - 정적 보안 헤더(`nosniff`, `X-Frame-Options`, `Referrer-Policy`, HSTS, COOP·CORP `same-origin`, `Permissions-Policy`)는
   `next.config.ts`가 모든 응답에 붙인다. `Permissions-Policy`는 Passkey만 같은 출처에 허용한다.
   정적 CSP는 `default-src 'none'`이고, 문서 응답에서는 `src/proxy.ts`의 요청별 nonce CSP가 이를 대신한다.
-- 승인된 정책 요청의 적용(실행)과 break-glass는 콘솔에 없다. 적용은 admin API, break-glass는 오프라인 CLI에만 있다.
+- 승인된 정책 요청의 적용(실행)과 break-glass는 콘솔에 없다. 콘솔은 검토하고 승인할 뿐이다. 적용은 서버에서 `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED=true`(기본 꺼짐)일 때
+  admin API의 `POST .../policy-requests/{id}/apply`로 하고, 꺼져 있으면 SQL로 반영한다. CLI에는 적용 명령이 없다. break-glass는 정책 적용이 아니라 계정을 복구하는 오프라인 CLI 절차다.
   realm 하나나 클라이언트 하나를 바로 쓰는 [직접 설정](#직접-설정과-가이드-setup)은 이와 다른 기능이고 서버에서 기본 꺼짐이다.
 - `..`와 `%2e%2e`는 Next.js 서버가 라우팅 전에 정규화하므로, 정규화된 경로가 허용 목록 검사를 받는다.
 
@@ -111,14 +112,15 @@ BFF 허용 경로는 `GET`·`POST /realms/{realm}/invites`, `DELETE /realms/{rea
 
 ## 본인 보안 설정 (`/security`)
 
-`/security`는 로그인한 운영자 본인의 Passkey, 인증 앱(TOTP), 복구 코드를 다룬다. 운영자 realm에서 복구 코드 생성은 항상 `403`이다(아래 SEC-12). BFF 허용 경로는 아래 9개이고
+`/security`는 로그인한 운영자 본인의 Passkey와 인증 앱(TOTP)을 다룬다. 콘솔에는 `workforce_admin` realm의 운영자만 로그인하고, 이 realm은 복구 코드를 발급하지도 받지도
+않는다(SEC-12). 그래서 복구 코드 자리에는 버튼 없이 그 제한과 대안(두 번째 Passkey, TOTP)만 안내한다. BFF 허용 경로는 아래 9개이고
 모두 쿼리를 받지 않는다(있으면 `404`). 변경 요청(`POST`·`DELETE`)은 `Origin` 일치와 `X-CSRF-Token`이 필요하며,
 `/me/*` 응답의 `Set-Cookie`는 상태 코드와 무관하게 전달하지 않는다.
 
 - `GET /me/security`
 - `POST /me/passkeys/register/start`, `POST /me/passkeys/register/finish`
 - `DELETE /me/passkeys/{credential_id}`: id는 `^[A-Za-z0-9_-]{8,256}$`만 통과하고, 요청 본문은 읽지도 전달하지도 않는다.
-- `POST /me/recovery-codes/regenerate`
+- `POST /me/recovery-codes/regenerate`: 화면에서는 부르지 않는다. 운영자 realm에서는 항상 `403 admin_self_recovery_forbidden`이다.
 - `POST /me/totp/enroll/start`, `/me/totp/enroll/confirm`, `/me/totp/verify`, `/me/totp/disable`
 
 화면 쪽 불변식(`src/components/security.tsx`):
@@ -126,11 +128,11 @@ BFF 허용 경로는 `GET`·`POST /realms/{realm}/invites`, `DELETE /realms/{rea
 - TOTP QR은 `src/lib/qr-svg.ts`(의존성 없는 ISO/IEC 18004 인코더, 바이트 모드·오류 정정 M·버전 1~40)가
   브라우저 메모리에서 인라인 `<svg>` 경로로 그린다. 외부 QR 서비스나 이미지 요청이 없어 CSP를 바꾸지 않는다.
   `test/qr-svg.test.ts`가 버전 1~40 전체를 독립 디코더(`jsqr`, 개발 의존성)로 되읽어 검증한다.
-- `otpauth_uri`·`secret_base32`·복구 코드는 React state에만 있고, 확인·취소·닫기 시 즉시 비운다.
+- `otpauth_uri`·`secret_base32`는 React state에만 있고, 확인·취소·닫기 시 즉시 비운다.
   `localStorage`·`sessionStorage`에 쓰지 않는다. 클립보드 복사는 사용자가 버튼을 누를 때만 한다.
 - Passkey가 1개 이하면 삭제 버튼을 비활성화하고 이유를 표시한다. 서버의 `409 last_passkey_forbidden`도 그대로 안내한다.
 - `invalid_totp_code`는 `401`이어도 로그인 화면으로 보내지 않는다. `403 step_up_required`만 Passkey 재인증 안내와
-  `/login` 링크를 보여준다. `403 admin_self_recovery_forbidden`(SEC-12)은 정책 안내만 하고, 그 외 `403`은 권한 오류로 표시한다.
+  `/login` 링크를 보여준다. 그 외 `403`은 권한 오류로 표시한다.
 
 요청 본문은 M2 브랜치의 `crates/sso-cli/src/serve/admin/me.rs`와 대조했다: `register/start`는 `{ label? }`,
 `register/finish`는 `{ challenge_id, label?, credential }`(라벨은 finish에서 저장되고, 비어 있으면 필드를 뺀다),
@@ -143,21 +145,21 @@ BFF 허용 경로는 `GET`·`POST /realms/{realm}/invites`, `DELETE /realms/{rea
 - 서버(`src/app/layout.tsx`)가 요청마다 언어를 정한다. 쿠키 `rustsso_console_locale`, `Accept-Language`, `en` 순서다. 첫 HTML과
   `<html lang dir>`이 이미 그 언어라서 hydration 불일치나 언어가 바뀌는 깜박임이 없다.
 - 값은 허용 목록(`SUPPORTED_LOCALES`)과 정확히 같을 때만 쓴다. 그 외의 쿠키와 저장소 값은 무시하고 화면에 넣지 않는다.
-  `Accept-Language`는 앞 256자만 읽고 `q` 가중치를 따른다.
+  `Accept-Language`는 앞 256자 안에서 끝나는 항목만 읽고(중간에 잘린 항목은 버린다) `q` 가중치를 따른다.
 - 직접 고른 언어만 저장한다. 쿠키(`SameSite=Lax`, `Path=/`, 1년, HTTPS에서는 `Secure`)와 `localStorage`의 `rustsso.console.locale.v1`에 둔다.
   쿠키만 지워졌으면 `localStorage`의 값으로 되살리는데, 이때 한 번은 화면이 뜬 뒤에 언어가 바뀐다. 둘 다 막힌 브라우저에서는 새로고침 전까지만 유지된다.
 - BFF는 세션 쿠키만 전달하므로 언어 쿠키는 admin API에 가지 않는다(`test/i18n.test.ts`).
 - 번역하지 않는 것: 명령, 경로, 환경 변수, 설정값, 서버가 보낸 정책 위반 문구, 복사용 코드와 AI 프롬프트(`src/lib/onboarding.ts`).
 
 컴포넌트는 `useI18n()`의 `t(key, params)`를 쓰고, 문장 안에 링크나 코드가 들어가면 `rich(key, nodes)`를 쓴다. 자리표시자는 텍스트나 React 노드로만
-들어가며 HTML로 해석하지 않는다. 오류는 문장이 아니라 오류 객체로 state에 두고 그릴 때 번역한다. 그래야 언어를 바꿀 때 함께 바뀐다.
+들어가며 HTML로 해석하지 않는다. 오류는 문장이 아니라 오류 객체로 state에 두고 그릴 때 번역한다. 입력 검증 메시지(`TextInput`)도 키로 둔다. 그래야 언어를 바꿀 때 함께 바뀐다.
 
 언어를 추가하는 방법:
 
 1. `src/lib/i18n/messages/<locale>.ts`를 만든다. `ko.ts`처럼 `as const satisfies Messages`로 끝내면 빠지거나 남는 키가 컴파일 오류가 된다.
    `{자리표시자}`의 이름은 `en.ts`와 같아야 한다.
-2. 등록한다. `types.ts`의 `SUPPORTED_LOCALES`에 코드를, `index.ts`의 `REGISTRY`에 항목 하나(이름, `htmlLang`, `dir`, 카탈로그)를 넣는다. 한쪽만
-   하면 컴파일되지 않는다. 언어 선택 상자와 `Accept-Language` 판정에는 저절로 반영된다. `test/i18n.test.ts`의 카탈로그 검사에도 새 언어를 넣는다.
+2. `index.ts`의 `REGISTRY`에 항목 하나(이름, `htmlLang`, `dir`, 카탈로그)를 넣는다. 등록하는 곳은 여기뿐이다. `Locale` 타입, `SUPPORTED_LOCALES`,
+   언어 선택 상자, `Accept-Language` 판정, 카탈로그 테스트가 모두 여기서 나온다.
 
 ## 개발과 검증
 

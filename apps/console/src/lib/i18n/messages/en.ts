@@ -6,7 +6,6 @@
 export const en = {
   // Shared
   "common.cancel": "Cancel",
-  "common.close": "Close",
   "common.working": "Working…",
   "common.loading": "Loading…",
   "common.retry": "Retry",
@@ -285,7 +284,7 @@ export const en = {
 
   // Approvals
   "approvals.notice":
-    "Approving records your decision toward quorum only. Applying an approved policy and break-glass access remain offline CLI operations and cannot be triggered from this console.",
+    "Approving records your decision toward quorum only. This console reviews and approves requests; it never applies them. An approved change is applied through the admin API, on a server with {setting}. Where that is off, the change goes into the database as SQL: the CLI plans changes but has no apply command. Break-glass is a separate offline CLI procedure that recovers an account.",
   "approvals.requests": "Policy requests",
   "approvals.empty": "No policy requests exist in this realm.",
   "approvals.request": "Request",
@@ -320,8 +319,6 @@ export const en = {
   "security.error.invalid_totp_code": "That code is not valid. Check the app and this device's clock, then enter the current 6-digit code.",
   "security.error.totp_locked_out": "Too many incorrect codes. Authenticator codes are locked for now; wait a few minutes before trying again.",
   "security.error.totp_not_configured": "Authenticator app sign-in is not configured on this server. Ask an operator to enable TOTP.",
-  "security.error.self_recovery":
-    "Recovery codes are not available here. Workforce admin realms prohibit self-service recovery codes by policy (SEC-12); account recovery goes through the offline break-glass procedure.",
   "security.error.duplicate": "This authenticator already holds a passkey for your account.",
   "security.error.dismissed": "The passkey prompt was dismissed or timed out. Try again.",
   "security.error.not_created": "The passkey could not be created on this device.",
@@ -377,19 +374,12 @@ export const en = {
   "security.disable_title": "Disable the authenticator app?",
   "security.disable_body": "Codes from your authenticator app will stop being accepted immediately. Setting it up again needs a new QR code.",
   "security.recovery": "Recovery codes",
-  "security.remaining": "{count} remaining",
-  "security.recovery_intro": "Single-use codes for signing in when no passkey is at hand.",
-  "security.recovery_last": "Last generated {time}.",
-  "security.recovery_none": "None have been generated yet.",
-  "security.regenerate": "Regenerate recovery codes",
-  "security.regenerate_title": "Regenerate recovery codes?",
-  "security.regenerate_confirm": "Regenerate",
-  "security.regenerate_warning": "All previous unused codes will be invalidated immediately.",
-  "security.regenerate_body": "The new codes are shown once, so be ready to save them.",
-  "security.save_codes": "Save your new recovery codes",
-  "security.save_codes_notice": "These codes are shown only once. Each works a single time. Store them somewhere safe and offline.",
-  "security.copy_all": "Copy all",
-  "security.codes_saved": "I have saved these codes",
+  "security.recovery_unavailable": "Not available",
+  "security.recovery_restricted":
+    "Operators have no recovery codes. Your realm is a {kind} realm, which neither issues them nor accepts one to recover an account without a passkey (SEC-12).",
+  "security.recovery_instead":
+    "Enroll a second passkey, on another authenticator, so that losing one does not lock you out: only a passkey signs in to this console. Enroll an authenticator app (TOTP) as a backup factor as well. The server needs {variable} for it.",
+  "security.recovery_lost": "If you lose every passkey, your account is recovered through the offline break-glass procedure.",
 
   // Direct setup
   "setup.unsupported":

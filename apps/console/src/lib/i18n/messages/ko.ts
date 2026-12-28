@@ -4,7 +4,6 @@ import type { Messages } from "../types";
 export const ko = {
   // 공통
   "common.cancel": "취소",
-  "common.close": "닫기",
   "common.working": "처리 중…",
   "common.loading": "불러오는 중…",
   "common.retry": "다시 시도",
@@ -283,7 +282,7 @@ export const ko = {
 
   // 승인
   "approvals.notice":
-    "여기서 승인하면 정족수에 본인의 결정만 기록됩니다. 승인된 정책의 적용과 비상 접근(break-glass)은 오프라인 CLI 작업이며 이 콘솔에서 실행할 수 없습니다.",
+    "여기서 승인하면 정족수에 본인의 결정만 기록됩니다. 이 콘솔은 요청을 검토하고 승인할 뿐, 적용하지는 않습니다. 승인된 변경은 {setting} 설정을 켠 서버의 admin API로 적용합니다. 이 설정이 꺼져 있으면 SQL로 데이터베이스에 반영합니다. CLI는 변경을 계획할 수 있지만 적용 명령은 없습니다. 비상 접근(break-glass)은 계정을 복구하는 별도의 오프라인 CLI 절차입니다.",
   "approvals.requests": "정책 요청",
   "approvals.empty": "이 Realm에는 정책 요청이 없습니다.",
   "approvals.request": "요청",
@@ -318,8 +317,6 @@ export const ko = {
   "security.error.invalid_totp_code": "올바르지 않은 코드입니다. 앱과 이 기기의 시계를 확인한 뒤 현재 표시된 6자리 코드를 입력하세요.",
   "security.error.totp_locked_out": "잘못된 코드를 너무 많이 입력해 인증 앱 코드가 잠겼습니다. 몇 분 뒤에 다시 시도하세요.",
   "security.error.totp_not_configured": "이 서버에는 인증 앱 로그인이 설정되어 있지 않습니다. 운영자에게 TOTP 설정을 요청하세요.",
-  "security.error.self_recovery":
-    "여기서는 복구 코드를 사용할 수 없습니다. 운영자(workforce admin) Realm은 정책상 셀프서비스 복구 코드를 금지합니다(SEC-12). 계정 복구는 오프라인 비상 접근(break-glass) 절차를 따릅니다.",
   "security.error.duplicate": "이 인증기에는 이 계정의 Passkey가 이미 있습니다.",
   "security.error.dismissed": "Passkey 창이 닫혔거나 시간이 초과되었습니다. 다시 시도하세요.",
   "security.error.not_created": "이 기기에서 Passkey를 만들지 못했습니다.",
@@ -375,19 +372,12 @@ export const ko = {
   "security.disable_title": "인증 앱을 끌까요?",
   "security.disable_body": "인증 앱의 코드를 즉시 사용할 수 없게 됩니다. 다시 설정하려면 새 QR 코드가 필요합니다.",
   "security.recovery": "복구 코드",
-  "security.remaining": "{count}개 남음",
-  "security.recovery_intro": "Passkey를 쓸 수 없을 때 로그인하는 1회용 코드입니다.",
-  "security.recovery_last": "마지막 생성: {time}.",
-  "security.recovery_none": "아직 생성하지 않았습니다.",
-  "security.regenerate": "복구 코드 다시 생성",
-  "security.regenerate_title": "복구 코드를 다시 생성할까요?",
-  "security.regenerate_confirm": "다시 생성",
-  "security.regenerate_warning": "사용하지 않은 기존 코드는 모두 즉시 무효가 됩니다.",
-  "security.regenerate_body": "새 코드는 한 번만 표시되므로 저장할 준비를 하세요.",
-  "security.save_codes": "새 복구 코드를 저장하세요",
-  "security.save_codes_notice": "이 코드는 지금 한 번만 표시되며, 각 코드는 한 번만 쓸 수 있습니다. 안전한 오프라인 장소에 보관하세요.",
-  "security.copy_all": "모두 복사",
-  "security.codes_saved": "코드를 저장했습니다",
+  "security.recovery_unavailable": "사용 불가",
+  "security.recovery_restricted":
+    "운영자는 복구 코드를 쓸 수 없습니다. 이 계정이 속한 {kind} Realm은 복구 코드를 발급하지 않으며, 복구 코드로 Passkey 없이 계정을 복구하는 것도 허용하지 않습니다(SEC-12).",
+  "security.recovery_instead":
+    "Passkey 하나를 잃어도 로그인할 수 있도록 다른 인증기에 두 번째 Passkey를 등록하세요. 이 콘솔에는 Passkey로만 로그인할 수 있습니다. 백업 인증 수단으로 인증 앱(TOTP)도 등록하세요. 서버에 {variable} 설정이 필요합니다.",
+  "security.recovery_lost": "Passkey를 모두 잃으면 오프라인 비상 접근(break-glass) 절차로 계정을 복구합니다.",
 
   // 직접 설정
   "setup.unsupported":

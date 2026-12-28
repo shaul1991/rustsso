@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import RootLayout from "@/app/layout";
 import { ApiError, describeError } from "@/lib/api";
 import { handleBff } from "@/lib/bff";
-import { createTranslator, DEFAULT_LOCALE, formatMessage, isSupportedLocale, LOCALE_METADATA, parseAcceptLanguage, statusText, SUPPORTED_LOCALES } from "@/lib/i18n";
+import { createTranslator, DEFAULT_LOCALE, formatMessage, isSupportedLocale, LOCALE_METADATA, parseAcceptLanguage, REGISTRY, statusText, SUPPORTED_LOCALES } from "@/lib/i18n";
 import { en } from "@/lib/i18n/messages/en";
 import { ko } from "@/lib/i18n/messages/ko";
 
@@ -19,14 +19,17 @@ const keys = Object.keys(en) as (keyof typeof en)[];
 
 describe("catalogs", () => {
   it("have the same keys, with a text for each", () => {
-    expect(Object.keys(ko).sort()).toEqual(Object.keys(en).sort());
-    for (const catalog of [en, ko]) for (const [key, text] of Object.entries(catalog)) expect(typeof text === "string" && text.trim() !== "", key).toBe(true);
+    expect(Object.keys(REGISTRY)).toEqual(SUPPORTED_LOCALES);
+    for (const { messages } of Object.values(REGISTRY)) expect(Object.keys(messages).sort()).toEqual(Object.keys(en).sort());
+    for (const { messages: catalog } of Object.values(REGISTRY)) for (const [key, text] of Object.entries(catalog)) expect(typeof text === "string" && text.trim() !== "", key).toBe(true);
   });
 
   it("have the same placeholders in each text, and no stray brace", () => {
     for (const key of keys) {
-      expect(tokens(ko[key]), key).toEqual(tokens(en[key]));
-      for (const text of [en[key], ko[key]]) expect(text.replace(/\{\w+\}/g, ""), key).not.toMatch(/[{}]/);
+      for (const { messages } of Object.values(REGISTRY)) {
+        expect(tokens(messages[key]), key).toEqual(tokens(en[key]));
+        expect(messages[key].replace(/\{\w+\}/g, ""), key).not.toMatch(/[{}]/);
+      }
     }
   });
 
@@ -73,6 +76,21 @@ it.each([
   [`ko,${"a;q=0.1,".repeat(200_000)}`, "ko"],
 ])("Accept-Language %.40s is %s", (header, locale) => {
   expect(parseAcceptLanguage(header)).toBe(locale);
+});
+
+it("drops the range an overlong Accept-Language is cut in, and keeps the ones before it", () => {
+  /** `last` starts so that the cap falls right after `kept` of it. */
+  const cut = (last: string, kept: string) => `${"x".repeat(256 - kept.length - 1)},${last},de`;
+  for (const [last, kept] of [["ko-KR;q=0.1", "ko-KR;q=0"], ["ko;q=0", "ko"], ["ko;q=0.001", "ko;q=0.0"], ["kok", "ko"], ["ko-KR", "ko-K"]] as const) {
+    const header = cut(last, kept);
+    expect(header.slice(0, 256).endsWith(`,${kept}`)).toBe(true);
+    expect(parseAcceptLanguage(header), last).toBe("en");
+  }
+  // Cut there, `ko;q=0.9` would be `ko` and beat English.
+  expect(parseAcceptLanguage(`en;q=0.95,${"x".repeat(243)},ko;q=0.9`)).toBe("en");
+  expect(parseAcceptLanguage(cut("ko", "ko"))).toBe("ko"); // complete: the comma is the next character
+  expect(parseAcceptLanguage(`${"x".repeat(253)},ko`)).toBe("ko"); // exactly 256 long, nothing is cut
+  expect(parseAcceptLanguage("ko".padEnd(300, "-a"))).toBe("en"); // one range and it is cut
 });
 
 it("takes the listed languages only", () => {

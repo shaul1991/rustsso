@@ -3,14 +3,14 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { api, formatTime } from "@/lib/api";
 import { statusText } from "@/lib/i18n";
-import { textError, trim } from "@/lib/text";
+import { trim } from "@/lib/text";
 import type { Invite, InviteCreated, Organization } from "@/lib/types";
 import { useAction, usePage } from "@/lib/use-api";
 import { useI18n } from "./i18n";
 import { OtherRealm, RealmHeader } from "./realm";
 import { CopyButton } from "./security";
 import { useSession } from "./session";
-import { Badge, ConfirmDialog, Mono, Notice, Pager, Panel, ResourceView, Table, type Tone } from "./ui";
+import { Badge, ConfirmDialog, Mono, Notice, Pager, Panel, ResourceView, Table, TextInput, type Tone } from "./ui";
 
 function inviteStatus(invite: Invite): { label: "active" | "revoked" | "used" | "expired"; tone: Tone } {
   if (invite.revoked_at) return { label: "revoked", tone: "bad" };
@@ -186,7 +186,7 @@ export function Organizations({ realm }: { realm: string }) {
             <input className="input" name="slug" pattern={SLUG} title={t("organizations.slug_rule")} required />
           </Field>
           <Field label={t("organizations.name")}>
-            <input className="input" name="name" title={t("organizations.name_rule")} onChange={(event) => event.target.setCustomValidity(textError(t, event.target.value, MAX_NAME_CHARS))} required />
+            <TextInput className="input" name="name" title={t("organizations.name_rule")} maxChars={MAX_NAME_CHARS} required />
           </Field>
         </CreateForm>
         <ResourceView resource={organizations} empty={{ when: (d) => d.items.length === 0, message: t("organizations.empty") }}>

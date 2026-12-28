@@ -1,7 +1,7 @@
+import type { REGISTRY } from "./index";
 import type { en } from "./messages/en";
 
-export const SUPPORTED_LOCALES = ["en", "ko"] as const;
-export type Locale = (typeof SUPPORTED_LOCALES)[number];
+export type Locale = keyof typeof REGISTRY;
 
 export interface LocaleMeta {
   code: Locale;
