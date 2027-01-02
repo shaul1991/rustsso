@@ -5,9 +5,9 @@ import { usePathname } from "next/navigation";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, describeError } from "@/lib/api";
 import { clearGuide, GuideContext, NEW_GUIDE, readGuide, useGuide, writeGuide, type Guide, type GuideRecord } from "@/lib/guide";
-import { APP_TYPE_NOTES } from "@/lib/onboarding";
 import type { ClientView, Overview, Readiness, RealmSummary, SetupStatus } from "@/lib/types";
 import { useApi, useLoader, type Resource } from "@/lib/use-api";
+import { useI18n } from "./i18n";
 import { CopyButton } from "./security";
 import { AppTypeSelect, IntegrationKit, NotServed, ReadinessView } from "./setup";
 import { Badge, Mono, Notice } from "./ui";
@@ -96,16 +96,18 @@ export function GuideProvider({ sub, children }: { sub: string; children: ReactN
 }
 
 export function GuideButton({ id = HEADER_BUTTON }: { id?: string }) {
+  const { t } = useI18n();
   const { open } = useGuide();
   return (
     <button id={id} type="button" className="btn btn-primary whitespace-nowrap" onClick={() => open(id)}>
-      Setup guide
+      {t("guide.title")}
     </button>
   );
 }
 
 /** The guide controls of the Overview. A closed guide can be continued while there is no client to sign in with. */
 export function OverviewGuide({ overview }: { overview: Overview | null }) {
+  const { t } = useI18n();
   const { record, open } = useGuide();
   const ecosystem = overview?.realms.filter((realm) => realm.kind === "ecosystem");
   const unfinished = ecosystem?.every((realm) => realm.clients === 0);
@@ -113,7 +115,7 @@ export function OverviewGuide({ overview }: { overview: Overview | null }) {
     <>
       {record?.status === "dismissed" && unfinished && (
         <button id="guide-continue" type="button" className="btn whitespace-nowrap" onClick={() => open("guide-continue", record.step)}>
-          Continue setup
+          {t("guide.continue")}
         </button>
       )}
       <GuideButton id="guide-overview" />
@@ -121,7 +123,7 @@ export function OverviewGuide({ overview }: { overview: Overview | null }) {
   );
 }
 
-const STEPS = ["Choose a path", "Realm", "OIDC client", "Integration kit", "Confirm a sign-in"] as const;
+const STEPS = ["guide.step.1", "guide.step.2", "guide.step.3", "guide.step.4", "guide.step.5"] as const;
 
 /** The guide beside the page. It is no dialog: it traps no focus and the page stays usable. */
 export function GuidePanel() {
@@ -130,6 +132,7 @@ export function GuidePanel() {
 }
 
 function OpenGuide({ record }: { record: GuideRecord }) {
+  const { t, rich } = useI18n();
   const { close, reset, goTo, note, previewed, revision, focus } = useGuide();
   const { step, realm_id, client_id } = record;
   const setup = useApi<SetupStatus>("/setup");
@@ -181,14 +184,14 @@ function OpenGuide({ record }: { record: GuideRecord }) {
   };
 
   return (
-    <aside aria-label="Setup guide" className="w-full shrink-0 space-y-4 self-start rounded-md border border-slate-300 bg-white p-4 xl:sticky xl:top-6 xl:max-h-[calc(100vh-3rem)] xl:w-96 xl:overflow-y-auto dark:border-slate-700 dark:bg-slate-900">
+    <aside aria-label={t("guide.title")} className="w-full shrink-0 space-y-4 self-start rounded-md border border-slate-300 bg-white p-4 xl:sticky xl:top-6 xl:max-h-[calc(100vh-3rem)] xl:w-96 xl:overflow-y-auto dark:border-slate-700 dark:bg-slate-900">
       <div className="flex items-center justify-between gap-2">
-        <p className="font-semibold">Connect your first application</p>
+        <p className="font-semibold">{t("guide.heading")}</p>
         <button type="button" className="btn" onClick={close}>
-          Close guide
+          {t("guide.close")}
         </button>
       </div>
-      <ol aria-label="Guide steps" className="space-y-1">
+      <ol aria-label={t("guide.steps")} className="space-y-1">
         {STEPS.map((label, i) => (
           <li key={label}>
             <button
@@ -198,30 +201,28 @@ function OpenGuide({ record }: { record: GuideRecord }) {
               onClick={() => move((i + 1) as GuideRecord["step"])}
             >
               <span>
-                {i + 1}. {label}
+                {i + 1}. {t(label)}
               </span>
-              {done[i] && <Badge tone="ok">Done</Badge>}
+              {done[i] && <Badge tone="ok">{t("common.done")}</Badge>}
             </button>
           </li>
         ))}
       </ol>
       <section aria-labelledby="guide-step" className="space-y-3 border-t border-slate-200 pt-3 dark:border-slate-800">
         <h2 id="guide-step" ref={heading} tabIndex={-1} className="font-semibold">
-          Step {step} of 5: {STEPS[step - 1]}
+          {t("guide.step_heading", { step, name: t(`guide.step.${step}`) })}
         </h2>
-        {unsupported && (
-          <Notice tone="neutral">This admin API does not have direct setup yet, so the guide explains the steps only. Update the server to do them here.</Notice>
-        )}
+        {unsupported && <Notice tone="neutral">{t("guide.unsupported")}</Notice>}
         {setup.state === "error" && !unsupported && (
           <Notice tone="bad">
-            {describeError(setup.error)}{" "}
+            {describeError(setup.error, t)}{" "}
             <button type="button" className="link" onClick={setup.reload}>
-              Retry
+              {t("common.retry")}
             </button>
           </Notice>
         )}
         {status && !status.direct_setup_enabled && step > 1 && step < 4 && (
-          <Notice tone="neutral">Direct setup is turned off on this server. Preview the YAML here, then apply it through GitOps.</Notice>
+          <Notice tone="neutral">{t("guide.setup_disabled")}</Notice>
         )}
         {step === 1 && <PathStep record={record} />}
         {step === 2 && <RealmStep record={record} status={status} />}
@@ -229,7 +230,7 @@ function OpenGuide({ record }: { record: GuideRecord }) {
         {step === 4 &&
           (kit ? (
             <>
-              {previewed && <Notice tone="warn">From a preview. This client is not registered with these values until its YAML is applied.</Notice>}
+              {previewed && <Notice tone="warn">{t("guide.from_preview")}</Notice>}
               {view && !view.served && <NotServed realm={view.realm_id} />}
               <div className="-mx-4">
                 <IntegrationKit source={kit} served={view?.served ?? !!status?.realms.find((r) => r.realm_id === kit.config.realm)?.served} appType={record.app_type ?? "web"} dpop={!!status?.dpop_supported} />
@@ -237,59 +238,56 @@ function OpenGuide({ record }: { record: GuideRecord }) {
             </>
           ) : (
             <>
-              {client.state === "error" && <Notice tone="bad">{describeError(client.error)}</Notice>}
-              <p>
-                For the client of step 3 this shows the issuer, client ID, environment variables, a PKCE snippet, the YAML and a prompt for your coding agent. Clients have no
-                secret.
-              </p>
+              {client.state === "error" && <Notice tone="bad">{describeError(client.error, t)}</Notice>}
+              <p>{t("guide.kit_later")}</p>
             </>
           ))}
         {step === 5 && <SignInStep realm={realm_id} view={view} readiness={readiness.state === "error" ? readiness : answer ? { state: "ok", data: answer, reload: reloadReadiness } : { state: "loading", reload: reloadReadiness }} />}
         <div className="flex justify-between gap-2">
           <button type="button" className="btn" disabled={step === 1} onClick={() => move((step - 1) as GuideRecord["step"])}>
-            Back
+            {t("guide.back")}
           </button>
           {step < 5 ? (
             <button type="button" className="btn btn-primary" onClick={() => move((step + 1) as GuideRecord["step"])}>
-              Next
+              {t("guide.next")}
             </button>
           ) : (
             <button type="button" className="btn btn-primary" onClick={close}>
-              Finish
+              {t("guide.finish")}
             </button>
           )}
         </div>
       </section>
       <p className="muted border-t border-slate-200 pt-3 text-xs dark:border-slate-800">
-        <button
-          type="button"
-          className="link"
-          onClick={() => {
-            reset();
-            setKitRead(false);
-          }}
-        >
-          Reset progress
-        </button>{" "}
-        clears this guide’s progress in this browser. Realms and clients on the server stay.
+        {rich("guide.reset_help", {
+          button: (
+            <button
+              type="button"
+              className="link"
+              onClick={() => {
+                reset();
+                setKitRead(false);
+              }}
+            >
+              {t("guide.reset")}
+            </button>
+          ),
+        })}
       </p>
     </aside>
   );
 }
 
 function PathStep({ record }: { record: GuideRecord }) {
+  const { t } = useI18n();
   const { note } = useGuide();
   const paths = [
-    ["console", "Direct console", "Fill in a form here, check the YAML, and save it. You commit the YAML to Git afterwards."],
-    [
-      "ai",
-      "AI agent",
-      "Step 4 gives you a prompt for your coding agent. It uses the sso-mcp tools where you host them. The rustsso binary serves no MCP endpoint, so without them it uses rustsso schema, check and plan. A person approves every change.",
-    ],
+    ["console", t("guide.path.console"), t("guide.path.console_text")],
+    ["ai", t("guide.path.ai"), t("guide.path.ai_text")],
   ] as const;
   return (
     <fieldset className="space-y-2">
-      <legend className="pb-2">How do you want to connect your application?</legend>
+      <legend className="pb-2">{t("guide.path.question")}</legend>
       {paths.map(([path, label, text]) => (
         <label key={path} className="flex items-start gap-2">
           <input type="radio" name="guide-path" className="mt-1" checked={record.path === path} onChange={() => note({ path })} />
@@ -304,79 +302,81 @@ function PathStep({ record }: { record: GuideRecord }) {
 }
 
 function RealmStep({ record, status }: { record: GuideRecord; status: SetupStatus | null }) {
+  const { t, rich } = useI18n();
   const { note } = useGuide();
   // Served ones first: their clients work without a restart.
   const realms = [...(status?.realms ?? [])].sort((a, b) => Number(b.served) - Number(a.served));
   const picked = realms.find((realm) => realm.realm_id === record.realm_id);
   return (
     <>
-      <p>An ecosystem realm holds the people who sign in to your applications. Use one the server already serves if you can: a new realm needs keys and a restart first.</p>
+      <p>{t("guide.realm.intro")}</p>
       {realms.length > 0 && (
         <fieldset className="space-y-1">
-          <legend className="muted text-xs">Ecosystem realms</legend>
+          <legend className="muted text-xs">{t("dashboard.ecosystem_realms")}</legend>
           {realms.map((realm) => (
             <label key={realm.realm_id} className="flex items-center gap-2">
               <input type="radio" name="guide-realm" checked={realm === picked} onChange={() => note({ realm_id: realm.realm_id })} />
               {realm.realm_id}
-              <Badge tone={realm.served ? "ok" : "warn"}>{realm.served ? "Served" : "Not served yet"}</Badge>
+              <Badge tone={realm.served ? "ok" : "warn"}>{realm.served ? t("guide.realm.served") : t("setup.not_served")}</Badge>
             </label>
           ))}
         </fieldset>
       )}
-      {status?.realms_truncated && <p className="muted text-xs">Only the first {realms.length} realms are listed.</p>}
+      {status?.realms_truncated && <p className="muted text-xs">{t("guide.realm.truncated", { count: realms.length })}</p>}
       {picked && !picked.served && <NotServed realm={picked.realm_id} />}
       {status?.can_manage_realms && (
         <Link className="link" href="/setup/realms/new">
-          Create a realm
+          {t("guide.realm.create")}
         </Link>
       )}
       {!status && (
-        <p className="muted">
-          In GitOps: add <Mono>realms/&lt;realm&gt;.yaml</Mono> with <Mono>kind: ecosystem</Mono>, apply it, create its keys, and restart the server.
-        </p>
+        <p className="muted">{rich("guide.realm.gitops", { file: <Mono>realms/&lt;realm&gt;.yaml</Mono>, kind: <Mono>kind: ecosystem</Mono> })}</p>
       )}
     </>
   );
 }
 
 function ClientStep({ record, status }: { record: GuideRecord; status: SetupStatus | null }) {
+  const { t, rich } = useI18n();
   const { note } = useGuide();
   const type = record.app_type ?? "web";
   const realm = status?.realms.find((r) => r.realm_id === record.realm_id);
   return (
     <>
       <label className="block">
-        <span className="muted block text-xs">What are you connecting?</span>
+        <span className="muted block text-xs">{t("guide.client.question")}</span>
         <AppTypeSelect value={type} onChange={(app_type) => note({ app_type })} />
       </label>
-      <p className="muted">{APP_TYPE_NOTES[type]}</p>
-      <p>You need its redirect URIs, scopes and regions. PKCE S256 is always on.{status && ` DPoP is ${status.dpop_supported ? "supported" : "not supported"} by this server.`}</p>
+      <p className="muted">{t(`app_type.${type}_note`)}</p>
+      <p>
+        {t("guide.client.needs")}
+        {status && ` ${t(status.dpop_supported ? "guide.client.dpop_supported" : "guide.client.dpop_unsupported")}`}
+      </p>
       {realm?.served && <ExistingClients key={`${realm.realm_id}/${record.client_id}`} realm={realm.realm_id} chosen={record.client_id} />}
-      {status && !record.realm_id && <p className="muted">Choose a realm in step 2 first.</p>}
+      {status && !record.realm_id && <p className="muted">{t("guide.client.realm_first")}</p>}
       {status?.can_manage_clients && record.realm_id && (
         <Link className="link" href={`/setup/realms/${record.realm_id}/clients/new`}>
-          Create a client in {record.realm_id}
+          {t("guide.client.create", { realm: record.realm_id })}
         </Link>
       )}
       {!status && (
-        <p className="muted">
-          In GitOps: declare it in <Mono>apps/*.yaml</Mono> and review the change with <Mono>rustsso plan &lt;config-dir&gt;</Mono> before applying it.
-        </p>
+        <p className="muted">{rich("guide.client.gitops", { file: <Mono>apps/*.yaml</Mono>, command: <Mono>rustsso plan &lt;config-dir&gt;</Mono> })}</p>
       )}
     </>
   );
 }
 
 function ExistingClients({ realm, chosen }: { realm: string; chosen: string | null }) {
+  const { t } = useI18n();
   const { note } = useGuide();
   const summary = useApi<RealmSummary>(`/realms/${realm}/summary`);
   if (summary.state !== "ok" || summary.data.clients.length === 0) return null;
   const ids = summary.data.clients.map((client) => client.client_id);
   return (
     <label className="block">
-      <span className="muted block text-xs">Use a client that exists</span>
+      <span className="muted block text-xs">{t("guide.client.existing")}</span>
       <select className="input w-full" value={chosen && ids.includes(chosen) ? chosen : ""} onChange={(event) => note({ client_id: event.target.value || null })}>
-        <option value="">None</option>
+        <option value="">{t("common.none")}</option>
         {ids.map((id) => (
           <option key={id}>{id}</option>
         ))}
@@ -386,37 +386,36 @@ function ExistingClients({ realm, chosen }: { realm: string; chosen: string | nu
 }
 
 function SignInStep({ realm, view, readiness }: { realm: string | null; view: ClientView | null; readiness: Resource<Readiness> & { reload: () => void } }) {
+  const { t, rich } = useI18n();
   const curl = view && `curl -fsS '${view.discovery_url}'`;
   return (
     <>
-      <p>Sign in through your application with a real account, then check here. Nothing but that sign-in confirms the setup.</p>
+      <p>{t("guide.sign_in.intro")}</p>
       {view ? (
         <div className="-mx-4">
           <ReadinessView readiness={readiness} />
         </div>
       ) : (
         <p>
-          <Badge tone="warn">Not confirmed yet</Badge> No registered client is chosen in step 3.
+          <Badge tone="warn">{t("readiness.not_confirmed")}</Badge> {t("guide.sign_in.no_client")}
         </p>
       )}
       {view && !view.served && <NotServed realm={view.realm_id} />}
       {view?.served && curl && (
         <div className="space-y-1">
-          <p className="muted">Check from your application’s network that discovery answers with the issuer of step 4:</p>
-          <Mono>{curl}</Mono> <CopyButton text={curl} label="Copy command" />
+          <p className="muted">{t("guide.sign_in.discovery")}</p>
+          <Mono>{curl}</Mono> <CopyButton text={curl} label={t("guide.sign_in.copy_command")} />
         </div>
       )}
       {realm && (
         <p>
-          Nobody to sign in with?{" "}
+          {t("guide.sign_in.nobody")}{" "}
           <Link className="link" href={`/realms/${realm}/invites`}>
-            Create an invite
+            {t("guide.sign_in.create_invite")}
           </Link>
         </p>
       )}
-      <p className="muted">
-        A machine or an agent acting on its own does not sign in here. It needs a non-human identity, as step 4 of <Mono>docs/quickstart.md</Mono> shows.
-      </p>
+      <p className="muted">{rich("guide.sign_in.machine", { doc: <Mono>docs/quickstart.md</Mono> })}</p>
     </>
   );
 }

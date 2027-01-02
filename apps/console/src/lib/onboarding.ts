@@ -4,20 +4,6 @@ import type { ClientView } from "./types";
 export const APP_TYPES = ["web", "spa", "backend", "ai_agent"] as const;
 export type AppType = (typeof APP_TYPES)[number];
 
-export const APP_TYPE_LABELS: Record<AppType, string> = {
-  web: "Web app with a server",
-  spa: "Single-page app",
-  backend: "Backend API",
-  ai_agent: "AI agent acting for a user",
-};
-
-export const APP_TYPE_NOTES: Record<AppType, string> = {
-  web: "Exchange the code on your server and keep the tokens there.",
-  spa: "The server sends no CORS headers, so browser code cannot read its token endpoint from another origin. Run the token request in a backend or proxy on the app's own origin, and keep tokens out of web storage.",
-  backend: "Redirect URIs may stay empty when this is only an API audience that nobody signs in to. Machine callers need a non-human identity (NHI), not an OIDC client.",
-  ai_agent: "Use a loopback redirect URI. An agent that acts on its own, without a user, is a non-human identity (NHI), not an OIDC client.",
-};
-
 /** The part of a `ClientView` the kit is made of. There is no secret in it: these clients have none. */
 export type KitSource = Pick<ClientView, "client_id" | "issuer" | "discovery_url" | "config" | "file">;
 
