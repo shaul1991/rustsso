@@ -2,6 +2,24 @@
 
 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따른다. 괄호 안 번호는 이 저장소의 PR이다.
 
+## [1.6.1] — 미배포
+
+Admin Console 화면을 한국어로도 볼 수 있다. API, 마이그레이션, 환경 변수, 의존성은 바뀌지 않는다.
+
+### 추가
+
+- **Admin Console 다국어 화면**: 영어(`en`, 기본)와 한국어(`ko`)를 지원한다. 헤더와 `/login`, `/bootstrap`에서 언어를 고른다. 서버가 쿠키 `rustsso_console_locale`, `Accept-Language`, `en` 순서로 언어를 정해 첫 화면부터 그 언어로 그린다. 언어 쿠키는 admin API에 전달하지 않는다.
+- **언어를 추가할 수 있는 구조**: 새 언어는 카탈로그 파일 하나와 `REGISTRY` 항목 하나로 추가한다. 빠진 문구는 컴파일 오류가 된다. 방법은 [`apps/console/README.md`](apps/console/README.md#화면-언어-srclibi18n)에 있다.
+
+### 변경
+
+- **브라우저의 선호 언어가 한국어면 콘솔이 처음부터 한국어로 열린다.** 언어 선택 상자에서 `English`를 고르면 그 뒤로는 영어로 열린다. 영어 문구는 아래 수정 두 가지를 빼면 그대로다. 복사용 AI 프롬프트와 코드는 언어와 무관하게 영어다.
+
+### 수정
+
+- **`/security`에서 복구 코드 재생성 버튼을 없앴다.** 콘솔에는 `workforce_admin` realm의 운영자만 로그인하는데, 이 realm에서는 재생성이 한 번도 성공할 수 없었다(`SEC-12`). 이제 그 제한과 대안(두 번째 Passkey, TOTP)을 먼저 안내하고, Passkey를 모두 잃으면 break-glass만으로는 다시 로그인할 수 없다는 점도 알린다.
+- **승인 화면이 적용 방법을 바르게 설명한다.** 적용이 오프라인 CLI 작업이라고 안내했지만 CLI에는 적용 명령이 없다. 승인된 변경은 `RUSTSSO_ADMIN_POLICY_APPLY_ENABLED=true`인 서버의 admin API로 적용하고, 꺼져 있으면 SQL로 반영한다.
+
 ## [1.6.0] — 미배포
 
 OWASP ASVS L2를 기준으로 요청 속도 제한, 외부 요청의 주소 검사, 보안 헤더, 공급망 점검을 강화한다. 새 마이그레이션, 새 DB 권한, 새 외부 의존성은 없다. 요청 속도 제한과 BFF의 클라이언트 주소 전달은 기본 꺼짐이다.

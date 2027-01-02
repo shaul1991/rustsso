@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { useMemo, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { api, ApiError, describeError, formatTime } from "@/lib/api";
+import type { MessageKey, TranslationParams, Translator } from "@/lib/i18n";
 import { qrSvgPath } from "@/lib/qr-svg";
 import type {
   MyPasskeyItem,
@@ -10,7 +11,6 @@ import type {
   PasskeyDeleteResponse,
   PasskeyRegisterFinishResponse,
   PasskeyRegisterStartResponse,
-  RecoveryCodesRegenerateResponse,
   TotpDisableResponse,
   TotpEnrollConfirmResponse,
   TotpEnrollStartResponse,
@@ -18,39 +18,36 @@ import type {
 } from "@/lib/types";
 import { redirectIfUnauthenticated, useApi } from "@/lib/use-api";
 import { serializeCreationCredential, toCreationOptions } from "@/lib/webauthn";
+import { useI18n } from "./i18n";
 import { useSession } from "./session";
 import { Badge, ConfirmDialog, Mono, Notice, Panel, ResourceView, Table, type Tone } from "./ui";
 
-type Failure = { message: string; reauth: boolean };
+/** The error itself, not its text: that follows the language. */
+type Failure = { err: unknown };
 
-const CODES: Record<string, string> = {
-  last_passkey_forbidden: "You cannot remove your only passkey. Add another passkey first.",
-  invalid_totp_code: "That code is not valid. Check the app and this device's clock, then enter the current 6-digit code.",
-  totp_locked_out: "Too many incorrect codes. Authenticator codes are locked for now; wait a few minutes before trying again.",
-  totp_not_configured: "Authenticator app sign-in is not configured on this server. Ask an operator to enable TOTP.",
-  // SEC-12: a workforce admin realm never issues self-service recovery codes. Signing in again changes nothing.
-  admin_self_recovery_forbidden:
-    "Recovery codes are not available here. Workforce admin realms prohibit self-service recovery codes by policy (SEC-12); account recovery goes through the offline break-glass procedure.",
+const CODES: Record<string, MessageKey> = {
+  last_passkey_forbidden: "security.error.last_passkey",
+  invalid_totp_code: "security.error.invalid_totp_code",
+  totp_locked_out: "security.error.totp_locked_out",
+  totp_not_configured: "security.error.totp_not_configured",
 };
 
-function explain(err: unknown): Failure {
+function explain(err: unknown, t: Translator): { message: string; reauth: boolean } {
   if (err instanceof DOMException) {
     const message =
       err.name === "InvalidStateError"
-        ? "This authenticator already holds a passkey for your account."
+        ? t("security.error.duplicate")
         : err.name === "NotAllowedError"
-          ? "The passkey prompt was dismissed or timed out. Try again."
-          : "The passkey could not be created on this device.";
+          ? t("security.error.dismissed")
+          : t("security.error.not_created");
     return { message, reauth: false };
   }
-  if (!(err instanceof ApiError)) return { message: "Unexpected error.", reauth: false };
+  if (!(err instanceof ApiError)) return { message: t("error.unexpected"), reauth: false };
   const known = CODES[err.code];
-  if (known) return { message: known, reauth: false };
+  if (known) return { message: t(known), reauth: false };
   // Only a stale user verification is cured by signing in again; any other 403 is a plain refusal.
-  if (err.status === 403 && err.code === "step_up_required") {
-    return { message: "This change needs a recent passkey verification. Sign in again with your passkey, then retry.", reauth: true };
-  }
-  return { message: describeError(err), reauth: false };
+  if (err.status === 403 && err.code === "step_up_required") return { message: t("security.error.step_up"), reauth: true };
+  return { message: describeError(err, t), reauth: false };
 }
 
 /** Runs one self-service call at a time; resolves to undefined when it failed. */
@@ -65,7 +62,7 @@ function useMutation() {
     } catch (err) {
       // A wrong TOTP code can answer 401 while the session is still good: stay on the page.
       const wrongCode = err instanceof ApiError && err.code === "invalid_totp_code";
-      if (wrongCode || !redirectIfUnauthenticated(err)) setFailure(explain(err));
+      if (wrongCode || !redirectIfUnauthenticated(err)) setFailure({ err });
       return undefined;
     } finally {
       setBusy(false);
@@ -75,15 +72,17 @@ function useMutation() {
 }
 
 function FailureNotice({ failure }: { failure: Failure | null }) {
+  const { t } = useI18n();
   if (!failure) return null;
+  const { message, reauth } = explain(failure.err, t);
   return (
     <Notice tone="bad">
-      {failure.message}
-      {failure.reauth && (
+      {message}
+      {reauth && (
         <>
           {" "}
           <Link className="link" href="/login">
-            Sign in again
+            {t("common.sign_in_again")}
           </Link>
         </>
       )}
@@ -92,6 +91,7 @@ function FailureNotice({ failure }: { failure: Failure | null }) {
 }
 
 export function CopyButton({ text, label }: { text: string; label: string }) {
+  const { t } = useI18n();
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
   const copy = () =>
     Promise.resolve()
@@ -102,7 +102,7 @@ export function CopyButton({ text, label }: { text: string; label: string }) {
       );
   return (
     <button type="button" className="btn" aria-live="polite" onClick={copy}>
-      {state === "copied" ? "Copied" : state === "failed" ? "Copy failed. Select the text instead" : label}
+      {state === "copied" ? t("common.copied") : state === "failed" ? t("common.copy_failed") : label}
     </button>
   );
 }
@@ -129,13 +129,14 @@ function CodeField(props: { id: string; value: string; disabled: boolean; onChan
 const isCode = (code: string) => /^[0-9]{6}$/.test(code);
 const noSubscription = () => () => {};
 
-function passkeyKind(passkey: MyPasskeyItem): { label: string; tone: Tone; hint: string } {
-  if (passkey.backup_state) return { label: "Synced", tone: "ok", hint: "Backed up by its provider and available on your other devices." };
-  if (passkey.backup_eligible) return { label: "Not yet synced", tone: "warn", hint: "Can be backed up, but exists on one device right now." };
-  return { label: "Device-bound", tone: "neutral", hint: "Lives on one authenticator and cannot be copied." };
+function passkeyKind(passkey: MyPasskeyItem): { label: MessageKey; tone: Tone; hint: MessageKey } {
+  if (passkey.backup_state) return { label: "security.synced", tone: "ok", hint: "security.synced_hint" };
+  if (passkey.backup_eligible) return { label: "security.not_synced", tone: "warn", hint: "security.not_synced_hint" };
+  return { label: "security.device_bound", tone: "neutral", hint: "security.device_bound_hint" };
 }
 
 function PasskeysPanel({ passkeys, csrf, reload }: { passkeys: MyPasskeyItem[]; csrf: string; reload: () => void }) {
+  const { t, rich } = useI18n();
   const supported = useSyncExternalStore(
     noSubscription,
     () => typeof window.PublicKeyCredential === "function",
@@ -180,28 +181,28 @@ function PasskeysPanel({ passkeys, csrf, reload }: { passkeys: MyPasskeyItem[]; 
   };
 
   return (
-    <Panel title="Passkeys (WebAuthn)">
+    <Panel title={t("security.passkeys")}>
       {passkeys.length === 0 ? (
-        <p className="muted px-4 py-6">No passkeys are enrolled.</p>
+        <p className="muted px-4 py-6">{t("security.no_passkeys")}</p>
       ) : (
-        <Table head={["Passkey", "Type", "Created", "Last used", ""]}>
+        <Table head={[t("security.passkey"), t("security.type"), t("security.created"), t("security.last_used"), ""]}>
           {passkeys.map((passkey) => {
             const kind = passkeyKind(passkey);
             return (
               <tr key={passkey.credential_id}>
                 <td>
-                  {passkey.label ?? <span className="muted">Unnamed passkey</span>}
+                  {passkey.label ?? <span className="muted">{t("common.unnamed_passkey")}</span>}
                   <div className="max-w-64 truncate" title={passkey.credential_id}>
                     <Mono>{passkey.credential_id}</Mono>
                   </div>
                 </td>
                 <td>
-                  <span title={kind.hint}>
-                    <Badge tone={kind.tone}>{kind.label}</Badge>
+                  <span title={t(kind.hint)}>
+                    <Badge tone={kind.tone}>{t(kind.label)}</Badge>
                   </span>
                 </td>
                 <td className="whitespace-nowrap">{formatTime(passkey.created_at)}</td>
-                <td className="whitespace-nowrap">{passkey.last_used_at ? formatTime(passkey.last_used_at) : "Never"}</td>
+                <td className="whitespace-nowrap">{passkey.last_used_at ? formatTime(passkey.last_used_at) : t("common.never")}</td>
                 <td className="text-right">
                   <button
                     type="button"
@@ -210,7 +211,7 @@ function PasskeysPanel({ passkeys, csrf, reload }: { passkeys: MyPasskeyItem[]; 
                     aria-describedby={only ? "last-passkey-note" : undefined}
                     onClick={() => setTarget(passkey)}
                   >
-                    Remove
+                    {t("security.remove")}
                   </button>
                 </td>
               </tr>
@@ -221,45 +222,43 @@ function PasskeysPanel({ passkeys, csrf, reload }: { passkeys: MyPasskeyItem[]; 
       <div className="space-y-3 border-t border-slate-200 px-4 py-3 dark:border-slate-800">
         {only && (
           <p id="last-passkey-note" className="muted text-xs">
-            Your only passkey cannot be removed, because it is how you sign in. Add another passkey first.
+            {t("security.only_passkey")}
           </p>
         )}
-        {!supported && <Notice tone="bad">This browser does not support passkeys (WebAuthn), so none can be added here.</Notice>}
+        {!supported && <Notice tone="bad">{t("security.unsupported")}</Notice>}
         <form className="flex flex-wrap items-end gap-2" onSubmit={onAdd}>
           <label className="space-y-1" htmlFor="passkey-label">
-            <span className="muted block text-xs">Label (optional)</span>
+            <span className="muted block text-xs">{t("security.label")}</span>
             <input
               id="passkey-label"
               className="input w-64"
               type="text"
               maxLength={64}
               autoComplete="off"
-              placeholder="e.g. Work laptop"
+              placeholder={t("common.passkey_label_example")}
               disabled={add.busy}
               value={label}
               onChange={(event) => setLabel(event.target.value)}
             />
           </label>
           <button type="submit" className="btn btn-primary" disabled={add.busy || !supported}>
-            {add.busy ? "Waiting for passkey…" : "Add passkey"}
+            {add.busy ? t("common.waiting_for_passkey") : t("security.add_passkey")}
           </button>
         </form>
         <FailureNotice failure={add.failure} />
-        {added && <Notice tone="ok">Passkey added.</Notice>}
+        {added && <Notice tone="ok">{t("security.passkey_added")}</Notice>}
       </div>
       {target && (
         <ConfirmDialog
-          title="Remove this passkey?"
-          confirmLabel="Remove passkey"
+          title={t("security.remove_title")}
+          confirmLabel={t("security.remove_confirm")}
           danger
           busy={remove.busy}
           error={null}
           onCancel={closeRemove}
           onConfirm={() => void onRemove(target)}
         >
-          <p>
-            <strong>{target.label ?? "Unnamed passkey"}</strong> will stop working for sign-in immediately. This cannot be undone.
-          </p>
+          <p>{rich("security.remove_body", { name: <strong>{target.label ?? t("common.unnamed_passkey")}</strong> })}</p>
           <Mono>{target.credential_id}</Mono>
           <FailureNotice failure={remove.failure} />
         </ConfirmDialog>
@@ -270,6 +269,7 @@ function PasskeysPanel({ passkeys, csrf, reload }: { passkeys: MyPasskeyItem[]; 
 
 /** The otpauth URI as an inline SVG, drawn in memory: no request ever carries the secret. */
 function QrCode({ value }: { value: string }) {
+  const { t } = useI18n();
   const qr = useMemo(() => {
     try {
       return qrSvgPath(value);
@@ -277,11 +277,11 @@ function QrCode({ value }: { value: string }) {
       return null;
     }
   }, [value]);
-  if (!qr) return <Notice tone="warn">The QR code could not be drawn. Enter the setup key manually instead.</Notice>;
+  if (!qr) return <Notice tone="warn">{t("security.qr_failed")}</Notice>;
   return (
     <svg
       role="img"
-      aria-label="QR code to scan with your authenticator app"
+      aria-label={t("security.qr_label")}
       viewBox={`0 0 ${qr.size} ${qr.size}`}
       width={208}
       height={208}
@@ -301,6 +301,7 @@ function TotpEnrollment(props: {
   onConfirm: (code: string) => void;
   onCancel: () => void;
 }) {
+  const { t, rich } = useI18n();
   const { enrollment, busy, failure, onConfirm, onCancel } = props;
   const [manual, setManual] = useState(false);
   const [code, setCode] = useState("");
@@ -310,46 +311,45 @@ function TotpEnrollment(props: {
     setCode("");
   };
   return (
-    <div role="group" aria-label="Set up authenticator app" className="space-y-4 border-t border-slate-200 px-4 py-4 dark:border-slate-800">
+    <div role="group" aria-label={t("security.totp_setup")} className="space-y-4 border-t border-slate-200 px-4 py-4 dark:border-slate-800">
       <div className="flex flex-wrap gap-5">
         <QrCode value={enrollment.otpauth_uri} />
         <div className="min-w-64 flex-1 space-y-3">
           <p>
-            <strong>1.</strong> Scan this code with your authenticator app. It will appear as{" "}
-            <strong>{enrollment.issuer}</strong> ({enrollment.account_name}).
+            <strong>1.</strong> {rich("security.totp_scan", { issuer: <strong>{enrollment.issuer}</strong>, account: enrollment.account_name })}
           </p>
           <button type="button" className="link" aria-expanded={manual} aria-controls="totp-manual" onClick={() => setManual(!manual)}>
-            {manual ? "Hide setup key" : "Can't scan? Enter a setup key instead"}
+            {manual ? t("security.hide_key") : t("security.show_key")}
           </button>
           {manual && (
             <div id="totp-manual" className="space-y-2">
               <div className="flex flex-wrap items-center gap-2">
-                <code className="font-mono text-sm break-all" aria-label="Setup key">
+                <code className="font-mono text-sm break-all" aria-label={t("security.setup_key")}>
                   {enrollment.secret_base32.match(/.{1,4}/g)?.join(" ")}
                 </code>
-                <CopyButton text={enrollment.secret_base32} label="Copy" />
+                <CopyButton text={enrollment.secret_base32} label={t("common.copy")} />
               </div>
               <p className="muted text-xs">
-                Time-based, {enrollment.algorithm}, {enrollment.digits} digits, {enrollment.period_seconds} second period.
+                {t("security.totp_parameters", { algorithm: enrollment.algorithm, digits: enrollment.digits, seconds: enrollment.period_seconds })}
               </p>
             </div>
           )}
           <form className="space-y-2" onSubmit={submit}>
             <label htmlFor="totp-enroll-code" className="block">
-              <strong>2.</strong> Enter the 6-digit code the app shows.
+              <strong>2.</strong> {t("security.totp_enter")}
             </label>
             <div className="flex flex-wrap gap-2">
               <CodeField id="totp-enroll-code" value={code} disabled={busy} onChange={setCode} />
               <button type="submit" className="btn btn-primary" disabled={busy || !isCode(code)}>
-                {busy ? "Checking…" : "Confirm and enable"}
+                {busy ? t("security.checking") : t("security.totp_confirm")}
               </button>
               <button type="button" className="btn" disabled={busy} onClick={onCancel}>
-                Cancel
+                {t("common.cancel")}
               </button>
             </div>
           </form>
           <FailureNotice failure={failure} />
-          <p className="muted text-xs">The setup key is shown only now and is discarded when you confirm, cancel, or leave this page.</p>
+          <p className="muted text-xs">{t("security.key_shown_once")}</p>
         </div>
       </div>
     </div>
@@ -357,20 +357,21 @@ function TotpEnrollment(props: {
 }
 
 function TotpPanel({ totp, csrf, reload }: { totp: MySecurityResponse["totp"]; csrf: string; reload: () => void }) {
+  const { t } = useI18n();
   // Held in memory for the length of the ceremony only; never written to web storage.
   const [enrollment, setEnrollment] = useState<TotpEnrollStartResponse | null>(null);
   const [code, setCode] = useState("");
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ key: MessageKey; params?: TranslationParams } | null>(null);
   const [disabling, setDisabling] = useState(false);
   const action = useMutation();
   const disable = useMutation();
-  const status: { label: string; tone: Tone } = !totp.configured
-    ? { label: "Not Configured", tone: "neutral" }
+  const status: { label: MessageKey; tone: Tone } = !totp.configured
+    ? { label: "security.totp_not_configured", tone: "neutral" }
     : totp.enrolled
-      ? { label: "Enabled", tone: "ok" }
+      ? { label: "common.enabled", tone: "ok" }
       : totp.pending_enrollment
-        ? { label: "Pending", tone: "warn" }
-        : { label: "Disabled", tone: "neutral" };
+        ? { label: "security.totp_pending", tone: "warn" }
+        : { label: "common.disabled", tone: "neutral" };
 
   const start = async () => {
     setNotice(null);
@@ -385,7 +386,7 @@ function TotpPanel({ totp, csrf, reload }: { totp: MySecurityResponse["totp"]; c
     const done = await action.run(() => api<TotpEnrollConfirmResponse>("/me/totp/enroll/confirm", { csrf, body: { code: entered } }));
     if (!done) return;
     setEnrollment(null);
-    setNotice("Authenticator app enabled.");
+    setNotice({ key: "security.totp_enabled_notice" });
     reload();
   };
   const verify = async (event: FormEvent) => {
@@ -393,7 +394,7 @@ function TotpPanel({ totp, csrf, reload }: { totp: MySecurityResponse["totp"]; c
     setNotice(null);
     const done = await action.run(() => api<TotpVerifyResponse>("/me/totp/verify", { csrf, body: { code } }));
     setCode("");
-    if (done) setNotice(`Code accepted at ${formatTime(done.verified_at)}. Your authenticator app is working.`);
+    if (done) setNotice({ key: "security.totp_accepted", params: { time: formatTime(done.verified_at) } });
   };
   const closeDisable = () => {
     setDisabling(false);
@@ -402,53 +403,51 @@ function TotpPanel({ totp, csrf, reload }: { totp: MySecurityResponse["totp"]; c
   const onDisable = async () => {
     if (!(await disable.run(() => api<TotpDisableResponse>("/me/totp/disable", { csrf })))) return;
     setDisabling(false);
-    setNotice("Authenticator app disabled.");
+    setNotice({ key: "security.totp_disabled_notice" });
     reload();
   };
 
   return (
-    <Panel title="Authenticator app (TOTP 2FA)" action={<Badge tone={status.tone}>{status.label}</Badge>}>
+    <Panel title={t("security.totp")} action={<Badge tone={status.tone}>{t(status.label)}</Badge>}>
       <div className="space-y-3 px-4 py-3">
-        {!totp.configured && (
-          <p className="muted">Authenticator app sign-in is not configured on this server, so it cannot be set up here.</p>
-        )}
+        {!totp.configured && <p className="muted">{t("security.totp_unavailable")}</p>}
         {totp.configured && !totp.enrolled && (
           <p className="muted">
             {totp.pending_enrollment
-              ? "A setup was started but never confirmed. Start again to get a new QR code."
-              : `Add a ${totp.digits}-digit code from an authenticator app as a second factor.`}
+              ? t("security.totp_unfinished")
+              : t("security.totp_add", { digits: totp.digits })}
           </p>
         )}
         {totp.enrolled && (
           <dl className="grid gap-x-6 gap-y-1 sm:grid-cols-2">
             <div className="flex justify-between gap-3">
-              <dt className="muted">Enabled</dt>
+              <dt className="muted">{t("security.totp_enabled_at")}</dt>
               <dd>{formatTime(totp.enabled_at)}</dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="muted">Last used</dt>
-              <dd>{totp.last_used_at ? formatTime(totp.last_used_at) : "Never"}</dd>
+              <dt className="muted">{t("security.last_used")}</dt>
+              <dd>{totp.last_used_at ? formatTime(totp.last_used_at) : t("common.never")}</dd>
             </div>
           </dl>
         )}
-        {notice && <Notice tone="ok">{notice}</Notice>}
+        {notice && <Notice tone="ok">{t(notice.key, notice.params)}</Notice>}
         {!enrollment && <FailureNotice failure={action.failure} />}
         {totp.configured && !totp.enrolled && !enrollment && (
           <button type="button" className="btn btn-primary" disabled={action.busy} onClick={() => void start()}>
-            {action.busy ? "Starting…" : totp.pending_enrollment ? "Restart setup" : "Set up authenticator app"}
+            {action.busy ? t("security.starting") : totp.pending_enrollment ? t("security.totp_restart") : t("security.totp_setup")}
           </button>
         )}
         {totp.enrolled && (
           <form className="flex flex-wrap items-end gap-2" onSubmit={verify}>
             <label className="space-y-1" htmlFor="totp-verify-code">
-              <span className="muted block text-xs">Verify test code</span>
+              <span className="muted block text-xs">{t("security.verify_test")}</span>
               <CodeField id="totp-verify-code" value={code} disabled={action.busy} onChange={setCode} />
             </label>
             <button type="submit" className="btn" disabled={action.busy || !isCode(code)}>
-              {action.busy ? "Checking…" : "Verify code"}
+              {action.busy ? t("security.checking") : t("security.verify_code")}
             </button>
             <button type="button" className="btn btn-danger ml-auto" onClick={() => setDisabling(true)}>
-              Disable TOTP
+              {t("security.disable_totp")}
             </button>
           </form>
         )}
@@ -464,15 +463,15 @@ function TotpPanel({ totp, csrf, reload }: { totp: MySecurityResponse["totp"]; c
       )}
       {disabling && (
         <ConfirmDialog
-          title="Disable the authenticator app?"
-          confirmLabel="Disable TOTP"
+          title={t("security.disable_title")}
+          confirmLabel={t("security.disable_totp")}
           danger
           busy={disable.busy}
           error={null}
           onCancel={closeDisable}
           onConfirm={() => void onDisable()}
         >
-          <p>Codes from your authenticator app will stop being accepted immediately. Setting it up again needs a new QR code.</p>
+          <p>{t("security.disable_body")}</p>
           <FailureNotice failure={disable.failure} />
         </ConfirmDialog>
       )}
@@ -480,98 +479,19 @@ function TotpPanel({ totp, csrf, reload }: { totp: MySecurityResponse["totp"]; c
   );
 }
 
-/** Shows freshly generated codes once. It closes only after the operator confirms they are saved. */
-function RecoveryCodesDialog({ codes, onClose }: { codes: string[]; onClose: () => void }) {
-  const [saved, setSaved] = useState(false);
-  const dialog = useRef<HTMLDivElement>(null);
-  useEffect(() => dialog.current?.focus(), []);
+/**
+ * Every operator is a subject of the one `workforce_admin` realm of the server, where SEC-12 refuses to issue recovery
+ * codes and to take one. So there is nothing to press here, only what to do instead.
+ */
+function RecoveryPanel() {
+  const { t, rich } = useI18n();
   return (
-    <div className="fixed inset-0 z-10 grid place-items-center bg-slate-950/60 p-4">
-      <div
-        ref={dialog}
-        tabIndex={-1}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="recovery-title"
-        className="w-full max-w-md space-y-4 rounded-md border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-700 dark:bg-slate-900"
-      >
-        <h2 id="recovery-title" className="text-base font-semibold">
-          Save your new recovery codes
-        </h2>
-        <Notice tone="warn">These codes are shown only once. Each works a single time. Store them somewhere safe and offline.</Notice>
-        <ul aria-label="Recovery codes" className="grid grid-cols-2 gap-2 font-mono text-sm">
-          {codes.map((code) => (
-            <li key={code} className="rounded border border-slate-200 px-2 py-1 text-center dark:border-slate-700">
-              {code}
-            </li>
-          ))}
-        </ul>
-        <CopyButton text={codes.join("\n")} label="Copy all" />
-        <label className="flex items-center gap-2">
-          <input type="checkbox" checked={saved} onChange={(event) => setSaved(event.target.checked)} />I have saved these codes
-        </label>
-        <div className="flex justify-end">
-          <button type="button" className="btn btn-primary" disabled={!saved} onClick={onClose}>
-            Close
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function RecoveryPanel(props: { recovery: MySecurityResponse["recovery_codes"]; csrf: string; reload: () => void }) {
-  const { recovery, csrf, reload } = props;
-  const [confirming, setConfirming] = useState(false);
-  // Held in memory until the dialog closes; never written to web storage.
-  const [codes, setCodes] = useState<string[] | null>(null);
-  const regenerate = useMutation();
-  const tone: Tone = recovery.remaining_count === 0 ? "bad" : recovery.remaining_count <= 3 ? "warn" : "ok";
-
-  const closeConfirm = () => {
-    setConfirming(false);
-    regenerate.clear();
-  };
-  const onRegenerate = async () => {
-    const done = await regenerate.run(() => api<RecoveryCodesRegenerateResponse>("/me/recovery-codes/regenerate", { csrf }));
-    if (!done) return;
-    setConfirming(false);
-    setCodes(done.codes);
-  };
-  const closeCodes = () => {
-    setCodes(null);
-    reload();
-  };
-
-  return (
-    <Panel title="Recovery codes" action={<Badge tone={tone}>{recovery.remaining_count} remaining</Badge>}>
+    <Panel title={t("security.recovery")} action={<Badge>{t("security.recovery_unavailable")}</Badge>}>
       <div className="space-y-3 px-4 py-3">
-        <p className="muted">
-          Single-use codes for signing in when no passkey is at hand.{" "}
-          {recovery.last_generated_at ? `Last generated ${formatTime(recovery.last_generated_at)}.` : "None have been generated yet."}
-        </p>
-        <button type="button" className="btn" onClick={() => setConfirming(true)}>
-          Regenerate recovery codes
-        </button>
+        <Notice tone="neutral">{rich("security.recovery_restricted", { kind: <Mono>workforce_admin</Mono> })}</Notice>
+        <p>{rich("security.recovery_instead", { variable: <Mono>RUSTSSO_TOTP_ENCRYPTION_KEY</Mono> })}</p>
+        <p className="muted">{t("security.recovery_lost")}</p>
       </div>
-      {confirming && (
-        <ConfirmDialog
-          title="Regenerate recovery codes?"
-          confirmLabel="Regenerate"
-          danger
-          busy={regenerate.busy}
-          error={null}
-          onCancel={closeConfirm}
-          onConfirm={() => void onRegenerate()}
-        >
-          <p>
-            <strong>All previous unused codes will be invalidated immediately.</strong> The new codes are shown once, so be ready to
-            save them.
-          </p>
-          <FailureNotice failure={regenerate.failure} />
-        </ConfirmDialog>
-      )}
-      {codes && <RecoveryCodesDialog codes={codes} onClose={closeCodes} />}
     </Panel>
   );
 }
@@ -581,22 +501,21 @@ function Sections({ data, csrf, reload }: { data: MySecurityResponse; csrf: stri
     <>
       <PasskeysPanel passkeys={data.passkeys} csrf={csrf} reload={reload} />
       <TotpPanel totp={data.totp} csrf={csrf} reload={reload} />
-      <RecoveryPanel recovery={data.recovery_codes} csrf={csrf} reload={reload} />
+      <RecoveryPanel />
     </>
   );
 }
 
-/** Self-service sign-in methods of the signed-in operator: passkeys, TOTP, recovery codes. */
+/** Self-service sign-in methods of the signed-in operator: passkeys and TOTP. */
 export function Security() {
+  const { t } = useI18n();
   const session = useSession();
   const security = useApi<MySecurityResponse>("/me/security");
   return (
     <>
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">Security</h1>
-        <p className="muted mt-1">
-          Sign-in methods of your own account. Changes need a recently verified passkey; if one is refused, sign in again and retry.
-        </p>
+        <h1 className="text-xl font-semibold tracking-tight">{t("security.title")}</h1>
+        <p className="muted mt-1">{t("security.intro")}</p>
       </div>
       <ResourceView resource={security}>{(data) => <Sections data={data} csrf={session.csrf_token} reload={security.reload} />}</ResourceView>
     </>

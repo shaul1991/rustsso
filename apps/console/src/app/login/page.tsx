@@ -3,8 +3,10 @@
 import Link from "next/link";
 import { useState, useSyncExternalStore } from "react";
 import { api, ApiError, describeError } from "@/lib/api";
+import type { Translator } from "@/lib/i18n";
 import type { SessionStart } from "@/lib/types";
 import { serializeAssertion, toRequestOptions } from "@/lib/webauthn";
+import { LocaleSwitcher, useI18n } from "@/components/i18n";
 import { Notice } from "@/components/ui";
 
 const noSubscription = () => () => {};
@@ -18,27 +20,28 @@ async function signIn(): Promise<void> {
   });
 }
 
-function explain(err: unknown): string {
+function explain(err: unknown, t: Translator): string {
   if (err instanceof ApiError) {
-    if (err.code === "user_verification_required") return "Sign-in needs user verification (PIN or biometrics) on the passkey.";
+    if (err.code === "user_verification_required") return t("login.user_verification_required");
     return err.status === 401 || err.status === 403
-      ? "Sign-in was rejected. This passkey is not authorized for the console."
-      : describeError(err);
+      ? t("login.rejected")
+      : describeError(err, t);
   }
   if (err instanceof DOMException && err.name === "NotAllowedError") {
-    return "The passkey prompt was dismissed or timed out. Try again.";
+    return t("login.dismissed");
   }
-  return "Passkey sign-in failed on this device.";
+  return t("login.failed");
 }
 
 export default function LoginPage() {
+  const { t } = useI18n();
   const supported = useSyncExternalStore(
     noSubscription,
     () => typeof window.PublicKeyCredential === "function",
     () => true,
   );
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ err: unknown } | null>(null);
 
   const onSignIn = () => {
     setBusy(true);
@@ -46,7 +49,7 @@ export default function LoginPage() {
     signIn().then(
       () => window.location.assign("/"),
       (err: unknown) => {
-        setError(explain(err));
+        setError({ err });
         setBusy(false);
       },
     );
@@ -56,23 +59,21 @@ export default function LoginPage() {
     <main className="grid min-h-screen place-items-center p-6">
       <div className="w-full max-w-sm space-y-5 rounded-md border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
         <div>
-          <h1 className="text-lg font-semibold tracking-tight">rustsso console</h1>
-          <p className="muted mt-1">Workforce sign-in with a user-verified passkey.</p>
+          <div className="flex items-center justify-between gap-3">
+            <h1 className="text-lg font-semibold tracking-tight">rustsso console</h1>
+            <LocaleSwitcher />
+          </div>
+          <p className="muted mt-1">{t("login.intro")}</p>
         </div>
-        {!supported && (
-          <Notice tone="bad">
-            This browser does not support passkeys (WebAuthn). Use a current browser on a device with a platform
-            authenticator or security key.
-          </Notice>
-        )}
-        {error && <Notice tone="bad">{error}</Notice>}
+        {!supported && <Notice tone="bad">{t("common.passkeys_unsupported")}</Notice>}
+        {error && <Notice tone="bad">{explain(error.err, t)}</Notice>}
         <button type="button" className="btn btn-primary h-9 w-full justify-center" disabled={busy || !supported} onClick={onSignIn}>
-          {busy ? "Waiting for passkey…" : "Sign in with passkey"}
+          {busy ? t("common.waiting_for_passkey") : t("login.submit")}
         </button>
         <p className="muted text-xs">
-          Initial setup?{" "}
+          {t("login.initial_setup")}{" "}
           <Link className="link" href="/bootstrap">
-            Enroll first operator Passkey
+            {t("login.enroll_first")}
           </Link>
         </p>
       </div>

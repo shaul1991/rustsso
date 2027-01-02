@@ -34,7 +34,7 @@ Passkey가 `localhost`에 묶이므로 `127.0.0.1`로 열지 않는다. 이미�
 - **사람만 승인(`SEC-24`)**: `sso-mcp`의 도구 8개 중 7개는 읽기 전용, 1개는 변경 "제안"만 한다. 승인은 `diff_sha256`에 묶이고 NHI의 승인은 403이다. 예외는 아래의 직접 설정뿐이고, 이것도 사람인 운영자만 쓸 수 있다.
 - **AI 온보딩**: `sso-mcp`의 프롬프트 `connect_new_service`와 리소스 7개, 온보딩 도구 3개가 새 서비스의 YAML 생성, 검증, discovery 확인을 돕는다. 승인과 실행은 사람 몫이고, 전송 계층은 호스트가 붙인다(라이브러리).
 - **콘솔에서 직접 설정(1.5, 선택 기능)**: `RUSTSSO_ADMIN_DIRECT_SETUP_ENABLED`를 켜면 운영자가 `ecosystem` realm과 OIDC 클라이언트를 콘솔에서 만들고 고친다. 두 번째 승인자가 없으므로 보안을 완화하는 필드는 거부한다. 저장한 뒤에는 Git에 커밋할 YAML과 연동 정보(issuer, 환경 변수, PKCE 코드, AI 프롬프트)를 보여 준다. 화면의 **Setup guide** 버튼은 "가이드 다시 보기(재설명)"다. 닫은 뒤에도 언제든 1단계부터 다시 연다. → [`docs/architecture.md`](docs/architecture.md#직접-설정-15)
-- **운영 콘솔**: Next.js 16.5.3 standalone BFF(`apps/console`)가 별도 리스너의 `/admin/v1`(기본 꺼짐)만, 허용 목록의 메서드·경로 조합 40개로 호출한다. 첫 화면은 설정 체크리스트와 모든 realm의 현황을 보여 준다(1.4). `/security`에서 운영자가 본인의 Passkey와 TOTP를 관리하며, TOTP QR은 외부 의존성 없이 브라우저 안에서 SVG로 그린다.
+- **운영 콘솔**: Next.js 16.5.3 standalone BFF(`apps/console`)가 별도 리스너의 `/admin/v1`(기본 꺼짐)만, 허용 목록의 메서드·경로 조합 40개로 호출한다. 첫 화면은 설정 체크리스트와 모든 realm의 현황을 보여 준다(1.4). `/security`에서 운영자가 본인의 Passkey와 TOTP를 관리하며, TOTP QR은 외부 의존성 없이 브라우저 안에서 SVG로 그린다. 화면은 1.6.1부터 영어(`English`)와 한국어(`한국어`)를 지원하고, 한국어 화면에서 **Setup guide** 버튼은 "설정 가이드"로 표시된다.
 - **최종 사용자 포털**: Next.js 16.5.3 standalone 앱(`apps/account`)이 `/login`, `/signup`, `/mfa`, `/consent`, `/account/security` 화면을 제공한다. 짝이 되는 API와 대화형 OIDC 흐름은 `RUSTSSO_PORTAL_ENABLED=true`일 때 `serve`가 연다.
 
 ## 어디까지 연결되어 있는가
